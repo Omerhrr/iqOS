@@ -258,8 +258,10 @@ import { luxSmc, LUX_FIELDS } from './luxsmc'
 import { pmax, pmaxSource } from './pmax'
 import { maSeries, dema, t3, hema, vwapDaily, hullSeries } from './mamix'
 import { readEm, emUpper, emLower, emZ, emSigmaAt, emModeFromCode, emParams, EM_MIN_BARS } from './expectedmove'
-import { detectChartPatterns2, readAutoTrend, readElliott, CP_MIN_BARS, type CpHit, type AutoTrend, type EwRead } from './patternengine'
+import { detectChartPatterns2, readAutoTrend, readElliott, CP_MIN_BARS, CHART_PATTERN_NAMES, type CpHit, type AutoTrend, type EwRead } from './patternengine'
 import { readPmm } from './pmm'
+import { detectPatterns } from './patterns'
+import type { PatternHit } from '../types'
 import { stepSage, sageKey, sageRec, sageStats, sageText } from './sage'
 import { readSp, readSsp, type SpPoint, type ShockMode, type PressureMode } from './sp'
 import { stepLimit, limitKey, limitRec, limitText, buildLevelBook, type LimitMode } from './sagelimit'
@@ -3657,6 +3659,52 @@ function cpMethod(name: string, args: MslValue[], ctx: EvalEnv, tf: string | und
     default: throw new MslRuntimeError(`unknown cp method "cp.${name}(...)" - use ok/has(name)/dir(name)/broken(name)/age(name)/target(name)/upper(name)/lower(name)/count/bull/bear/net/best/bestDir/bestRel`)
   }
 }
+
+const CHART_PATTERN_NAMES_SET = new Set(CHART_PATTERN_NAMES.filter((n) => !n.startsWith('Elliott') && !n.startsWith('Auto Trend') && !n.includes('Trendline')))
+const patCache = new WeakMap<MslSeriesCtx, Map<number, PatternHit[]>>()
+const patKind = (n: string): number => ((n.startsWith('Elliott') || n.startsWith('Auto Trend') || n.includes('Trendline')) ? 3 : (CHART_PATTERN_NAMES_SET.has(n) ? 2 : 1))
+/** `pat.*` - the app's PATTERNS LIST as a script reads it (analytics/patterns.ts detectPatterns): all 74 candlestick patterns + chart patterns + Elliott + trendline reads, each with direction, reliability 1-3, bars ago and the note the Patterns panel shows. Candle-derived and backtestable; needs 60+ closed bars.
+ * hit(i [, maxAge [, kind]]) is the i-th hit (newest first, then most reliable) as a bundle {ok, name, dir, rel, age, note, kind}; kind 0 all, 1 candle, 2 chart pattern, 3 Elliott/trend. has/dir/age/rel/note take the pattern name first and an optional lookback (default 8, max 30). */
+function patMethod(name: string, args: MslValue[], ctx: EvalEnv, tf: string | undefined): MslValue {
+  const s = requireSeries(ctx, tf)
+  if (name === 'ok') return s.close.length >= 60
+  if (s.close.length < 60) throw new MslRuntimeError(`pat.${name}() needs at least 60 closed bars - history is too thin`)
+  const takesName = ['has', 'dir', 'age', 'rel', 'note'].includes(name)
+  const numArg = (k: number, d: number, lo: number, hi: number): number => { const v = args[k]; return typeof v === 'number' && isFinite(v) ? Math.max(lo, Math.min(hi, Math.round(v))) : d }
+  const lookback = takesName ? numArg(1, 8, 1, 30) : 30
+  let m = patCache.get(s)
+  if (!m) patCache.set(s, (m = new Map()))
+  let hits = m.get(lookback)
+  if (!hits) m.set(lookback, (hits = detectPatterns(candlesWithTime(s), lookback)))
+  const sgn = (h: PatternHit | undefined): number => (!h ? 0 : h.direction === 'bullish' ? 1 : h.direction === 'bearish' ? -1 : 0)
+  if (takesName) {
+    if (typeof args[0] !== 'string') throw new MslRuntimeError(`pat.${name}("pattern name") needs the pattern name as a quoted string, e.g. pat.${name}("Bullish Engulfing")`)
+    const k = args[0].toLowerCase()
+    const h = hits.find((x) => x.name.toLowerCase() === k)
+    switch (name) {
+      case 'has': return h !== undefined
+      case 'dir': return sgn(h)
+      case 'age': return h ? h.barsAgo : 99
+      case 'rel': return h ? h.reliability : 0
+      default: return h ? h.note ?? '' : ''
+    }
+  }
+  const maxAge = name === 'hit' ? numArg(1, 30, 0, 30) : numArg(0, 30, 0, 30)
+  const kind = name === 'hit' ? numArg(2, 0, 0, 3) : numArg(1, 0, 0, 3)
+  const list = hits.filter((h) => h.barsAgo <= maxAge && (kind === 0 || patKind(h.name) === kind))
+  switch (name) {
+    case 'count': return list.length
+    case 'bull': return list.filter((h) => h.direction === 'bullish').length
+    case 'bear': return list.filter((h) => h.direction === 'bearish').length
+    case 'net': return list.reduce((a, h) => a + sgn(h) * h.reliability, 0)
+    case 'hit': {
+      const i = typeof args[0] === 'number' ? Math.max(0, Math.round(args[0])) : 0
+      const h = list[i]
+      return bundleValue({ ok: h !== undefined, name: h ? h.name : '', dir: sgn(h), rel: h ? h.reliability : 0, age: h ? h.barsAgo : 99, note: h ? h.note ?? '' : '', kind: h ? patKind(h.name) : 0 })
+    }
+    default: throw new MslRuntimeError(`unknown pat method "pat.${name}(...)" - use ok/has(name)/dir(name)/age(name)/rel(name)/note(name)/count/bull/bear/net/hit(i, maxAge, kind)`)
+  }
+}
 /** `autotrend.*` - AUTO TREND DETECTOR: regression of the last 50 closes (slope in ATR per bar, R2) plus the pivot trendline (lows in an up-trend, highs in a down-trend). */
 function autotrendMethod(name: string, args: MslValue[], ctx: EvalEnv, tf: string | undefined): MslValue {
   void args
@@ -6687,6 +6735,12 @@ function evalExpr(e: Expr, env: Record<string, MslValue>, ctx: EvalEnv): MslValu
         const args = e.args.map((a) => evalExpr(a, env, ctx))
         const tf = args.length && typeof args[args.length - 1] === 'string' ? (args.pop() as string) : undefined
         return emMethod(e.name, args, ctx, tf)
+      }
+      if (e.obj.t === 'ident' && e.obj.name === 'pat' && !(e.obj.name in env)) {
+        const args = e.args.map((a) => evalExpr(a, env, ctx))
+        const takesName = ['has', 'dir', 'age', 'rel', 'note'].includes(e.name)
+        const tf = args.length && typeof args[args.length - 1] === 'string' && (!takesName || args.length >= 2) ? (args.pop() as string) : undefined
+        return patMethod(e.name, args, ctx, tf)
       }
       if (e.obj.t === 'ident' && (e.obj.name === 'cp' || e.obj.name === 'autotrend' || e.obj.name === 'ew') && !(e.obj.name in env)) {
         const args = e.args.map((a) => evalExpr(a, env, ctx))
