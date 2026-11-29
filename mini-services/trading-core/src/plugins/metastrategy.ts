@@ -23,6 +23,7 @@ import type { NextCandleService } from './nextcandle'
 import type { AccuteService } from './accute'
 import type { SignalService } from './signal'
 import type { Screener2Service } from './screener2'
+import type { RegimeScanService } from './regimescan'
 import type { SmcScanService } from './smcscan'
 import type { NextExpiryService } from './nextexpiry'
 import type { OtcFootprintService } from './otcfootprint'
@@ -75,7 +76,7 @@ import {
 } from '../analytics/metastrategy'
 import { BUILTIN_TV_SPECS } from './builtinTvSpecs'
 import { binanceDataBlock, binanceReaderScope } from './binancefeed'
-import { parseStrategyScript, evaluateStrategyScript, clearMslState, flattenStmts, listScriptInputs, sanitizeInputOverrides, type MslInputDecl, type MslInputValue, type MslEvalResult, type MslSourceRead, type MslSeriesCtx, type MslBarValue, type MslAst, setOtcFpReader } from '../analytics/strategylang'
+import { parseStrategyScript, evaluateStrategyScript, clearMslState, flattenStmts, listScriptInputs, sanitizeInputOverrides, type MslInputDecl, type MslInputValue, type MslEvalResult, type MslSourceRead, type MslSeriesCtx, type MslBarValue, type MslAst, setOtcFpReader, setRegimeBoardReader, type RegimeBoardLookup } from '../analytics/strategylang'
 import { getStrategy } from '../strategies/builtin'
 import { directionBreakdown } from '../strategies/backtest'
 import { sharpeRatio } from '../analytics/quant'
@@ -123,7 +124,7 @@ const SAFE_BACKTEST_SOURCES = new Set<MetaConditionSource>([
  * refusal. Kept in sync with META_CONDITION_SOURCES by the dev-time
  * assertion right below. */
 const UNSAFE_BACKTEST_SOURCES = new Set<MetaConditionSource>([
-  'oracle', 'hmaRocBullBear', 'momentumScore', 'accute', 'adxPatternBias', 'bestPairs', 'bestPairsRank', 'confluenceSignal', 'confluenceSignalAge',
+  'oracle', 'hmaRocBullBear', 'momentumScore', 'accute', 'adxPatternBias', 'bestPairs', 'bestPairsRank', 'regimeBoard', 'regimeBoardRank', 'confluenceSignal', 'confluenceSignalAge',
   'renkoSmc', 'renkoSmcMajority', 'tick', 'footprint', 'otcFootprint', 'tickSmc',
   'tickOracle', 'tickTechnical', 'tickFootprint', 'tempo', 'confluence', 'volArb',
   'cointegration', 'screenerRank', 'chartSignals', 'leadLag', 'yesterday', 'pulse',
@@ -1348,6 +1349,14 @@ export class MetaStrategyService {
           if (!dir) return { source, direction: 'none', confidence: 0, value: fit.composite, label: `ADX/Pattern not qualifying (ADX ${fit.adx.toFixed(0)}, composite ${fit.composite.toFixed(1)})` }
           return { source, direction: dir, confidence: Math.min(100, Math.round(50 + Math.abs(fit.composite) * 5)), value: fit.composite, label: `ADX/Pattern ${dir.toUpperCase()} (ADX ${fit.adx.toFixed(0)}, +DI ${fit.plusDI.toFixed(0)}/-DI ${fit.minusDI.toFixed(0)}, composite ${fit.composite.toFixed(1)}${fit.topPattern ? `, ${fit.topPattern}` : ''})` }
         }
+        case 'regimeBoard':
+        case 'regimeBoardRank': {
+          // The Regime tab's whole-universe board: which list THIS pair is on and its rank there (same lists the panel renders).
+          const lk = this.regimeBoardLookup(asset, tf)
+          if (!lk) return none('Regime board: no read for this pair yet')
+          const dir: 'call' | 'put' | 'none' = lk.kind === 'trend-up' ? 'call' : lk.kind === 'trend-down' ? 'put' : 'none'
+          return { source, direction: dir, confidence: dir === 'none' ? 0 : Math.round(lk.score), value: lk.rank, label: lk.rank ? `Regime board: ${lk.kind} #${lk.rank} of ${lk.size} (score ${lk.score.toFixed(0)}, ${lk.classified} pairs classified)` : `Regime board: ${asset} is unlisted on ${tf}` }
+        }
         case 'bestPairs':
         case 'bestPairsRank': {
           // The Signal tab's Best pairs board: this pair's row on SignalService.best()'s leaderboard (same list the panel renders, top 12 of the Regime shortlist run through the Signal clock).
@@ -2244,6 +2253,8 @@ export class MetaStrategyService {
       adxPatternBias: () => this.readSource('adxPatternBias', asset, tf),
       bestPairs: () => this.readSource('bestPairs', asset, tf),
       bestPairsRank: () => this.readSource('bestPairsRank', asset, tf),
+      regimeBoard: () => this.readSource('regimeBoard', asset, tf),
+      regimeBoardRank: () => this.readSource('regimeBoardRank', asset, tf),
       accute: () => this.readSource('accute', asset, tf),
       renko: () => this.readSource('renko', asset, tf, undefined, undefined, undefined, cfg),
       smc: () => this.readSource('smc', asset, tf),
@@ -2683,14 +2694,41 @@ export class MetaStrategyService {
     inputs?: Record<string, MslInputValue>,
   ): MetaEvalResult {
     const mode = this.dataSourceFor(script, inputs)
-    if (mode === 'iq') return /\bbinance\./.test(script) ? binanceReaderScope(asset, () => this.otcfpScope(asset, script, () => this.evaluateScriptInner(specId, script, asset, tf, live, inputs))) : this.otcfpScope(asset, script, () => this.evaluateScriptInner(specId, script, asset, tf, live, inputs))
+    if (mode === 'iq') return /\bbinance\./.test(script) ? binanceReaderScope(asset, () => this.otcfpScope(asset, script, () => this.evaluateScriptInner(specId, script, asset, tf, live, inputs), tf)) : this.otcfpScope(asset, script, () => this.evaluateScriptInner(specId, script, asset, tf, live, inputs), tf)
     const block = binanceDataBlock(asset)
     if (block) return { direction: 'none', score: 0, confidence: 0, conditions: [], notes: `no trade: ${block}` }
-    return this.market.withDataSource(mode, () => binanceReaderScope(asset, () => this.otcfpScope(asset, script, () => this.evaluateScriptInner(specId, script, asset, tf, live, inputs))))
+    return this.market.withDataSource(mode, () => binanceReaderScope(asset, () => this.otcfpScope(asset, script, () => this.evaluateScriptInner(specId, script, asset, tf, live, inputs), tf)))
+  }
+
+  /** Regime-board lookup for one pair/tf, with a 5s per-tf memo of the whole board so a universe scan does not rebuild it per pair. */
+  private regimeBoardMemo = new Map<string, { ts: number; board: ReturnType<RegimeScanService['global']> }>()
+  private regimeBoardLookup(asset: string, tf: string): RegimeBoardLookup | null {
+    const now = Date.now()
+    let m = this.regimeBoardMemo.get(tf)
+    if (!m || now - m.ts > 5_000) {
+      m = { ts: now, board: this.ctx.use<RegimeScanService>('regimescan').global({ tf }) }
+      this.regimeBoardMemo.set(tf, m)
+    }
+    const b = m.board
+    if (!b.ok) return null
+    const lists: [string, typeof b.up][] = [['trend-up', b.up], ['trend-down', b.down], ['ranging', b.ranging], ['noise', b.noise]]
+    for (const [kind, rows] of lists) {
+      const i = rows.findIndex((r) => r.asset === asset)
+      if (i >= 0) return { tf, universe: b.universe, classified: b.classified, counts: b.counts as unknown as Record<string, number>, kind, rank: i + 1, size: rows.length, score: rows[i].score, position: rows[i].position }
+    }
+    return { tf, universe: b.universe, classified: b.classified, counts: b.counts as unknown as Record<string, number>, kind: 'unlisted', rank: 0, size: 0, score: 0, position: 0.5 }
+  }
+
+  /** `regimeboard.*` scope: while a script that mentions regimeboard runs, the Regime tab's board is readable for THIS pair (live only). */
+  private regimeBoardScope<T>(asset: string, tf: string, script: string, fn: () => T): T {
+    if (!/\bregimeboard\./.test(script)) return fn()
+    setRegimeBoardReader({ asset, tf, lookup: (t) => this.regimeBoardLookup(asset, t) })
+    try { return fn() } finally { setRegimeBoardReader(null) }
   }
 
   /** `otcfp.*` scope: while a script that mentions otcfp runs, the OTC footprint collector's tick buffer for THIS pair is readable through buildFootprint (same function as the panel). Memoised per call. */
-  private otcfpScope<T>(asset: string, script: string, fn: () => T): T {
+  private otcfpScope<T>(asset: string, script: string, fn: () => T, tf = '1m'): T {
+    fn = ((inner) => () => this.regimeBoardScope(asset, tf, script, inner))(fn)
     if (!/\botcfp\./.test(script)) return fn()
     let ticks: ReturnType<OtcFootprintService['ticksFor']> = []
     try { ticks = this.ctx.use<OtcFootprintService>('otcFootprint').ticksFor(asset) } catch { ticks = [] }
@@ -2784,10 +2822,10 @@ export class MetaStrategyService {
    * script's preferred expiryMin when it set one. */
   testScript(script: string, asset: string, tf: Timeframe, inputs?: Record<string, MslInputValue>): ReturnType<MetaStrategyService['testScriptInner']> {
     const mode = this.dataSourceFor(script, inputs)
-    if (mode === 'iq') return /\bbinance\./.test(script) ? binanceReaderScope(asset, () => this.otcfpScope(asset, script, () => this.testScriptInner(script, asset, tf, inputs))) : this.otcfpScope(asset, script, () => this.testScriptInner(script, asset, tf, inputs))
+    if (mode === 'iq') return /\bbinance\./.test(script) ? binanceReaderScope(asset, () => this.otcfpScope(asset, script, () => this.testScriptInner(script, asset, tf, inputs), tf)) : this.otcfpScope(asset, script, () => this.testScriptInner(script, asset, tf, inputs), tf)
     const block = binanceDataBlock(asset)
     if (block) return { ok: false, error: `dataSource "${mode}": ${block}` }
-    return this.market.withDataSource(mode, () => binanceReaderScope(asset, () => this.otcfpScope(asset, script, () => this.testScriptInner(script, asset, tf, inputs))))
+    return this.market.withDataSource(mode, () => binanceReaderScope(asset, () => this.otcfpScope(asset, script, () => this.testScriptInner(script, asset, tf, inputs), tf)))
   }
 
   private testScriptInner(script: string, asset: string, tf: Timeframe, inputs?: Record<string, MslInputValue>): { ok: boolean; direction?: 'call' | 'put' | 'none'; confidence?: number; expiryMin?: number; trace?: string[]; price?: number; error?: string } {

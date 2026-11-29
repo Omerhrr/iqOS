@@ -35,6 +35,8 @@ export type MetaConditionSource =
   | 'confluenceSignal' // the CONFLUENCE SIGNAL tab (plugins/screener2.ts: the full 14-factor engine - EMA stack, ADX/DI, regression slope, Supertrend, RSI, MACD, Stochastic, Bollinger %B, Z-score, Williams %R, Markov, Hurst, Kalman/OU, pattern bias) for THIS pair + tf. NOT the same as 'confluence' (that is the cheaper Screener tab). Direction/confidence straight off the row, .value = signed score (-100..100). Direction counts ONLY while the signal is fresh (standing <= the sweep's freshBars closed bars, default 3, and the row not lagging the newest candle) - a stale CALL/PUT reads none. Live-only: reads the service's swept row
   | 'confluenceSignalAge' // VALUE-ONLY companion to 'confluenceSignal': .value = how many closed bars the current CALL/PUT has been standing (0 = just appeared, -1 = no signal); direction/confidence as 'confluenceSignal' (fresh only)
   | 'bestPairs' // the Signal tab's BEST PAIRS board (plugins/signal.ts best(): the Regime scan's best trending / range-edge pairs, each run through the Signal clock, strongest actionable first, top 12). Reads THIS pair's row on that board: direction = its Signal action (buy -> call, sell -> put) when it is actionable AND listed, else none; confidence = signal strength; .value = signed needle (-100..100). Not on the board -> none. Live-only (the board is a live cross-pair scan)
+  | 'regimeBoard' // the Regime tab's whole-universe board (plugins/regimescan.ts): where THIS pair sits among every open pair on the strategy's timeframe. direction = call when it is on the Trending-up list, put on Trending-down, none for Ranging / Noise / unlisted; confidence = the tab's rank score; .value = its 1-based rank within its list (0 = unlisted). Descriptive (a regime is not a forecast). Live-only (a live cross-pair scan)
+  | 'regimeBoardRank' // VALUE-ONLY companion to 'regimeBoard': same read, .value = the 1-based rank within the pair's list (0 = unlisted). Lets a script say 'only the top 5 trenders'
   | 'bestPairsRank' // VALUE-ONLY companion to 'bestPairs': .value = this pair's 1-based rank on the board (1 = the panel's top pick, 0 = not listed), direction/confidence as 'bestPairs'. Lets a script say 'only the top 3'
   | 'accute' // Accute's fused multi-driver prediction (plugins/accute.ts)
   | 'renko' // Renko brick trend/streak (analytics/renko.ts, same read Accute's own renko leg uses)
@@ -160,6 +162,8 @@ export const META_CONDITION_SOURCES: readonly MetaConditionSource[] = [
   'confluenceSignalAge',
   'bestPairs',
   'bestPairsRank',
+  'regimeBoard',
+  'regimeBoardRank',
   'accute',
   'renko',
   'smc',

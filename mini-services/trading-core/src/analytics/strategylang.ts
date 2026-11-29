@@ -188,6 +188,7 @@
 // itself) purely to keep this module's own helper names (rsi/ema/sma/...
 // would otherwise shadow nothing here, but the alias makes "this came from
 // indicators.ts, unmodified" unmistakable at every call site below).
+import { classifyRegimeRow, MIN_BARS, REGIME_WINDOW, type RegimeRow } from './regimescan'
 import {
   rsi as rsiInd,
   ema as emaInd,
@@ -6030,6 +6031,126 @@ function nearExpiryMethod(name: string, args: MslValue[], ctx: EvalEnv, tf: stri
 // delta is the true aggressor split when footShare() is 1 (the feed saw every trade of the bar), otherwise the kline taker split.
 export interface BinanceReader { asset: string; at: (timeSec: number, tfSec: number) => import('./binancedata').BinanceAgg | undefined; /** the bar still forming (LIVE ONLY: absent in a replay/backtest) */ now?: (tfSec: number) => import('./binancedata').BinanceNow | undefined; /** Binance-vs-IQ lead/lag view (LIVE ONLY) */ lead?: () => { leader: 'binance' | 'iq' | 'none'; lagMs: number; corr: number; stable: number; gapBps: number; fresh: boolean; ok: boolean } | undefined }
 
+/** `regime.*` - the REGIME TAB's classifier (analytics/regimescan.ts classifyRegimeRow, the exact function the tab runs: trend-up / trend-down / ranging / noise from the last 40 closed bars) for ANY timeframe, plus how long it has held.
+ * A trailing "<tf>" string argument reads another timeframe ("15m trending while this 1m pulls back"); without it the script's own chart is read. Candle-derived, so it works in a backtest too.
+ *   ok([tf])                        enough closed bars (60+) to classify
+ *   kind([tf])                      "trend-up" | "trend-down" | "ranging" | "noise" | "unreadable"
+ *   up()/down()/trending()/ranging()/noise()   booleans
+ *   score()/er()/adx()/plusDI()/minusDI()/tStat()/r2()/position()/rangeAtr()/crossings()/flipRate()   the tab's metrics (position: 0 = box bottom, 1 = box top)
+ *   age([maxScan], [tf])            CLOSED BARS the current label has held (1 = it just appeared on the last bar). Counted by re-classifying earlier bars, capped at maxScan (default 30, max 60) - a value equal to the cap means "at least that long"
+ *   from([maxScan], [tf])           the label it replaced ("trend-up" | ... | "unknown" when history ran out first)
+ *   flipped([bars], [tf])           true when the label changed within the last `bars` bars (default 3)
+ *   reason([tf])                    the tab's plain-language reason string
+ * Every method except ok() fails the script closed on too little history. */
+const REGIME_MAX_SCAN = 60
+const regimeCache = new WeakMap<MslSeriesCtx, { row: RegimeRow | null; ages: Map<number, { age: number; from: string }> }>()
+function regimeCandles(s: MslSeriesCtx, upto: number): Candle[] {
+  const n = s.close.length
+  const from = Math.max(0, upto - (REGIME_WINDOW + 100))
+  const out: Candle[] = []
+  for (let i = from; i < upto; i++) out.push({ time: s.time?.[i] ?? i, open: s.open[i], high: s.high[i], low: s.low[i], close: s.close[i], volume: s.volume[i] })
+  void n
+  return out
+}
+function regimeMethod(name: string, args: MslValue[], ctx: EvalEnv, tf: string | undefined): MslValue {
+  const s = requireSeries(ctx, tf)
+  let c = regimeCache.get(s)
+  if (!c) { c = { row: classifyRegimeRow(regimeCandles(s, s.close.length)), ages: new Map() }; regimeCache.set(s, c) }
+  if (name === 'ok') return c.row !== null
+  const row = c.row
+  if (!row) {
+    if (name === 'kind') return 'unreadable'
+    throw new MslRuntimeError(`regime.${name}() needs at least ${MIN_BARS} closed bars - history is too thin to classify`)
+  }
+  const ageOf = (scan: number) => {
+    const cap = Math.max(1, Math.min(REGIME_MAX_SCAN, Math.round(scan)))
+    let hit = c!.ages.get(cap)
+    if (!hit) {
+      let age = 1
+      let from = 'unknown'
+      const n = s.close.length
+      for (let k = 1; k <= cap; k++) {
+        const r = n - k >= MIN_BARS ? classifyRegimeRow(regimeCandles(s, n - k)) : null
+        if (!r) break
+        if (r.regime !== row.regime) { from = r.regime; break }
+        age++
+      }
+      hit = { age, from }
+      c!.ages.set(cap, hit)
+    }
+    return hit
+  }
+  const scan = args[0] !== undefined && typeof args[0] === 'number' ? (args[0] as number) : 30
+  switch (name) {
+    case 'kind': return row.regime
+    case 'up': return row.regime === 'trend-up'
+    case 'down': return row.regime === 'trend-down'
+    case 'trending': return row.regime === 'trend-up' || row.regime === 'trend-down'
+    case 'ranging': return row.regime === 'ranging'
+    case 'noise': return row.regime === 'noise'
+    case 'score': return row.score
+    case 'er': return row.er
+    case 'adx': return row.adx
+    case 'plusDI': return row.plusDI
+    case 'minusDI': return row.minusDI
+    case 'tStat': return row.tStat
+    case 'r2': return row.r2
+    case 'position': return row.position
+    case 'rangeAtr': return row.rangeAtr
+    case 'crossings': return row.crossings
+    case 'flipRate': return row.flipRate
+    case 'reason': return row.reason
+    case 'age': return ageOf(scan).age
+    case 'from': return ageOf(scan).from
+    case 'flipped': { const bars = args[0] !== undefined && typeof args[0] === 'number' ? Math.max(1, Math.round(args[0] as number)) : 3; return ageOf(Math.max(bars + 1, 4)).age <= bars }
+    default: throw new MslRuntimeError(`unknown regime method "regime.${name}(...)" - use ok/kind/up/down/trending/ranging/noise/score/er/adx/plusDI/minusDI/tStat/r2/position/rangeAtr/crossings/flipRate/reason/age/from/flipped`)
+  }
+}
+
+/** `regimeboard.*` - the REGIME TAB's WHOLE-UNIVERSE BOARD as reads (plugins/regimescan.ts RegimeScanService.global, the same lists the tab renders): where THIS pair stands among every open pair on one timeframe. LIVE ONLY (a live cross-pair scan: fails closed in a backtest / replay).
+ * An optional trailing "<tf>" string picks the timeframe (default: the strategy's own timeframe).
+ *   ok([tf])           the board has scanned this pair
+ *   kind([tf])         the list this pair sits on: "trend-up" | "trend-down" | "ranging" | "noise" | "unlisted"
+ *   rank([tf])         1-based place within that list (1 = the tab's top row of the list; 0 = unlisted)
+ *   size([tf])         how many pairs are on that same list
+ *   score()/position() the tab's rank score / where price sits in its box (0 bottom .. 1 top)
+ *   inTop(n,[tf])      true when this pair is within the top n of its list
+ *   up()/down()/trending()/ranging()/noise()   booleans for the list kind
+ *   count("trend-up"|"trend-down"|"ranging"|"noise", [tf])   how many pairs are on a list    universe([tf])   pairs classified */
+export interface RegimeBoardLookup { tf: string; universe: number; classified: number; counts: Record<string, number>; kind: string; rank: number; size: number; score: number; position: number }
+export interface RegimeBoardReader { asset: string; tf: string; lookup: (tf: string) => RegimeBoardLookup | null }
+let regimeBoardReader: RegimeBoardReader | null = null
+export function setRegimeBoardReader(r: RegimeBoardReader | null): void { regimeBoardReader = r }
+function regimeBoardMethod(name: string, args: MslValue[], tfArg: string | undefined): MslValue {
+  const r = regimeBoardReader
+  if (!r) throw new MslRuntimeError('regimeboard.*() reads the live Regime tab board (a whole-universe scan), which is not available here (live only: not in a backtest or replay)')
+  const known = ['ok', 'kind', 'rank', 'size', 'score', 'position', 'inTop', 'up', 'down', 'trending', 'ranging', 'noise', 'count', 'universe']
+  if (!known.includes(name)) throw new MslRuntimeError(`unknown regimeboard method "regimeboard.${name}(...)" - use ${known.join('/')}`)
+  const b = r.lookup(tfArg ?? r.tf)
+  if (name === 'ok') return b !== null
+  if (!b) throw new MslRuntimeError(`regimeboard.${name}() - the Regime board has no read for ${r.asset} on ${tfArg ?? r.tf} (not scanned yet, or too little history)`)
+  switch (name) {
+    case 'kind': return b.kind
+    case 'rank': return b.rank
+    case 'size': return b.size
+    case 'score': return b.score
+    case 'position': return b.position
+    case 'inTop': { const n = Math.max(1, Math.round(Number(args[0] ?? 3))); return b.rank >= 1 && b.rank <= n }
+    case 'up': return b.kind === 'trend-up'
+    case 'down': return b.kind === 'trend-down'
+    case 'trending': return b.kind === 'trend-up' || b.kind === 'trend-down'
+    case 'ranging': return b.kind === 'ranging'
+    case 'noise': return b.kind === 'noise'
+    case 'universe': return b.classified
+    case 'count': {
+      const k = String(args[0] ?? '')
+      if (!(k in b.counts)) throw new MslRuntimeError(`regimeboard.count("${k}") - use "trend-up", "trend-down", "ranging" or "noise"`)
+      return b.counts[k]
+    }
+    default: return false
+  }
+}
+
 /** `otcfp.*` - the OTC VELOCITY FOOTPRINT panel (analytics/otcfootprint.ts buildFootprint, the same function the panel's /otc_footprint route runs) as MSL reads. LIVE ONLY: it reads the OTC tick buffer the footprint collector records
  * (sidecar 100ms prints), so it works on OTC pairs the collector has ticks for and fails closed in a backtest / replay. `minutes` = the window (the panel's selector, default 30), `bucketSec` = the bar length (default 60).
  *   otcfp.summary([minutes], [bucketSec])  the panel's header: ok, signal ("call"|"put"|"none"), score (0-100, the "CALL 67"), netDelta (up-ticks minus down-ticks), ratio (avg speed ratio, >1 = up faster), poc (dominant point of control), up, dn, buckets, cadenceMs, source, note
@@ -6331,6 +6452,18 @@ function evalExpr(e: Expr, env: Record<string, MslValue>, ctx: EvalEnv): MslValu
       if (e.obj.t === 'ident' && e.obj.name === 'foot' && !(e.obj.name in env)) {
         const args = e.args.map((a) => evalExpr(a, env, ctx))
         return footMethod(e.name, args, requireTicks(ctx), ctx.liveNowMs ?? Date.now())
+      }
+      // `regime.kind("15m")` / `regime.age()` - the Regime tab's classifier on any timeframe (see regimeMethod above).
+      if (e.obj.t === 'ident' && e.obj.name === 'regime' && !(e.obj.name in env)) {
+        const args = e.args.map((a) => evalExpr(a, env, ctx))
+        const tf = args.length && typeof args[args.length - 1] === 'string' ? (args.pop() as string) : undefined
+        return regimeMethod(e.name, args, ctx, tf)
+      }
+      // `regimeboard.rank()` / `regimeboard.kind("15m")` - the Regime tab's whole-universe lists (live only, see regimeBoardMethod above).
+      if (e.obj.t === 'ident' && e.obj.name === 'regimeboard' && !(e.obj.name in env)) {
+        const args = e.args.map((a) => evalExpr(a, env, ctx))
+        const tf = args.length && typeof args[args.length - 1] === 'string' && !['trend-up', 'trend-down', 'ranging', 'noise'].includes(args[args.length - 1] as string) ? (args.pop() as string) : undefined
+        return regimeBoardMethod(e.name, args, tf)
       }
       // `otcfp.summary()` / `otcfp.bucket(back)` - the OTC Velocity Footprint panel as reads (live only, see otcfpMethod).
       if (e.obj.t === 'ident' && e.obj.name === 'otcfp' && !(e.obj.name in env)) {

@@ -941,6 +941,8 @@ export type MetaConditionSource =
   | 'confluenceSignalAge'
   | 'bestPairs'
   | 'bestPairsRank'
+  | 'regimeBoard'
+  | 'regimeBoardRank'
   | 'confluence'
   | 'volArb'
   | 'cointegration'
@@ -987,6 +989,8 @@ export const META_CONDITION_SOURCE_LABELS: Record<MetaConditionSource, string> =
   confluenceSignalAge: 'Confluence Signal age (bars)',
   bestPairs: 'Signal Best Pairs',
   bestPairsRank: 'Signal Best Pairs rank',
+  regimeBoard: 'Regime tab board (trend list)',
+  regimeBoardRank: 'Regime tab board rank',
   confluence: 'Confluence Screener',
   volArb: 'Volatility Arbitrage',
   cointegration: 'Cointegration Scanner',
