@@ -261,6 +261,7 @@ import { readEm, emUpper, emLower, emZ, emSigmaAt, emModeFromCode, emParams, EM_
 import { detectChartPatterns2, readAutoTrend, readElliott, CP_MIN_BARS, CHART_PATTERN_NAMES, type CpHit, type AutoTrend, type EwRead } from './patternengine'
 import { readPmm } from './pmm'
 import { detectPatterns } from './patterns'
+import { readSr, SR_MIN_BARS, type SrRead } from './mslsr'
 import type { PatternHit } from '../types'
 import { stepSage, sageKey, sageRec, sageStats, sageText } from './sage'
 import { readSp, readSsp, type SpPoint, type ShockMode, type PressureMode } from './sp'
@@ -3705,6 +3706,55 @@ function patMethod(name: string, args: MslValue[], ctx: EvalEnv, tf: string | un
     default: throw new MslRuntimeError(`unknown pat method "pat.${name}(...)" - use ok/has(name)/dir(name)/age(name)/rel(name)/note(name)/count/bull/bear/net/hit(i, maxAge, kind)`)
   }
 }
+
+const srCache = new WeakMap<MslSeriesCtx, Map<string, SrRead | null>>()
+/** `sr.*` - SUPPORT / RESISTANCE levels (analytics/mslsr.ts): clusters of confirmed fractal swing highs and lows (w bars each side, so no look-ahead), tol x ATR14 wide, with touches, age, rejections and breaks over the last 6 closed bars.
+ * Candle-derived and backtestable; 60+ closed bars. A level is support below the close and resistance above it (a broken level changes side). Optional trailing numbers in order: minTouches (default 2), tol (ATR, default 0.25), w (swing width, default 3).
+ * Level getters take n first (1 = nearest): support(n) resistance(n) supDist(n) resDist(n) (ATR) supTouches(n) resTouches(n) supAge(n) resAge(n) (bars since the level's last swing).
+ * ok() count() above() below() near() (ATR to the nearest level either side); rejDir() +1 bounce off support / -1 rejection at resistance (0 none), rejAge() rejLevel() rejTouches(); brokeDir() +1 closed up through a level / -1 down, brokeAge() brokeLevel() brokeTouches().
+ * A rejection: the bar wicked into the level (within tol ATR) and closed back on its side with a candle in that direction. A break: closed 0.3 ATR beyond it after the previous close was on the other side. */
+function srMethod(name: string, args: MslValue[], ctx: EvalEnv, tf: string | undefined): MslValue {
+  const s = requireSeries(ctx, tf)
+  if (name === 'ok') return s.close.length >= SR_MIN_BARS
+  if (s.close.length < SR_MIN_BARS) throw new MslRuntimeError(`sr.${name}() needs at least ${SR_MIN_BARS} closed bars - history is too thin`)
+  const getters = ['support', 'resistance', 'supDist', 'resDist', 'supTouches', 'resTouches', 'supAge', 'resAge']
+  const own = getters.includes(name) ? 1 : 0
+  const tn = (i: number, d: number, lo: number): number => { const v = args[own + i]; if (v === undefined) return d; if (typeof v !== 'number' || !isFinite(v) || v < lo) throw new MslRuntimeError(`sr.${name}(): tuning argument ${i + 1} must be a number >= ${lo}`); return v }
+  const mt = tn(0, 2, 1), tol = tn(1, 0.25, 0.05), w = tn(2, 3, 1)
+  const key = `${mt}|${tol}|${w}`
+  let m = srCache.get(s)
+  if (!m) srCache.set(s, (m = new Map()))
+  let r = m.get(key)
+  if (r === undefined) { r = readSr(candlesWithTime(s), mt, tol, w); m.set(key, r) }
+  if (!r) throw new MslRuntimeError(`sr.${name}() - flat prices, no levels to read`)
+  const nth = (): number => { const v = args[0]; if (v === undefined) return 1; if (typeof v !== 'number' || !(v >= 1)) throw new MslRuntimeError(`sr.${name}(n): n must be 1 or more (1 = nearest)`); return Math.round(v) }
+  const lv = (side: 'below' | 'above') => r![side][nth() - 1]
+  const ev = (kind: 'reject' | 'break') => r!.events.find((e) => e.kind === kind)
+  const nBars = (idx: number): number => Math.max(0, (s.close.length - 1) - (idx + Math.max(0, s.close.length - Math.max(SR_MIN_BARS, 300))))
+  switch (name) {
+    case 'count': return r.levels.length
+    case 'above': return r.above.length
+    case 'below': return r.below.length
+    case 'near': { const d = [...r.below.slice(0, 1), ...r.above.slice(0, 1)].map((l) => Math.abs(l.price - r!.last) / r!.atr); return d.length ? Math.min(...d) : 99 }
+    case 'support': return lv('below')?.price ?? 0
+    case 'resistance': return lv('above')?.price ?? 0
+    case 'supDist': { const l = lv('below'); return l ? (r.last - l.price) / r.atr : 99 }
+    case 'resDist': { const l = lv('above'); return l ? (l.price - r.last) / r.atr : 99 }
+    case 'supTouches': return lv('below')?.touches ?? 0
+    case 'resTouches': return lv('above')?.touches ?? 0
+    case 'supAge': { const l = lv('below'); return l ? nBars(l.lastIdx) : 99 }
+    case 'resAge': { const l = lv('above'); return l ? nBars(l.lastIdx) : 99 }
+    case 'rejDir': return ev('reject')?.dir ?? 0
+    case 'rejAge': return ev('reject')?.age ?? 99
+    case 'rejLevel': return ev('reject')?.level ?? 0
+    case 'rejTouches': return ev('reject')?.touches ?? 0
+    case 'brokeDir': return ev('break')?.dir ?? 0
+    case 'brokeAge': return ev('break')?.age ?? 99
+    case 'brokeLevel': return ev('break')?.level ?? 0
+    case 'brokeTouches': return ev('break')?.touches ?? 0
+    default: throw new MslRuntimeError(`unknown sr method "sr.${name}(...)" - use ok/count/above/below/near/support(n)/resistance(n)/supDist(n)/resDist(n)/supTouches(n)/resTouches(n)/supAge(n)/resAge(n)/rejDir/rejAge/rejLevel/rejTouches/brokeDir/brokeAge/brokeLevel/brokeTouches`)
+  }
+}
 /** `autotrend.*` - AUTO TREND DETECTOR: regression of the last 50 closes (slope in ATR per bar, R2) plus the pivot trendline (lows in an up-trend, highs in a down-trend). */
 function autotrendMethod(name: string, args: MslValue[], ctx: EvalEnv, tf: string | undefined): MslValue {
   void args
@@ -6735,6 +6785,11 @@ function evalExpr(e: Expr, env: Record<string, MslValue>, ctx: EvalEnv): MslValu
         const args = e.args.map((a) => evalExpr(a, env, ctx))
         const tf = args.length && typeof args[args.length - 1] === 'string' ? (args.pop() as string) : undefined
         return emMethod(e.name, args, ctx, tf)
+      }
+      if (e.obj.t === 'ident' && e.obj.name === 'sr' && !(e.obj.name in env)) {
+        const args = e.args.map((a) => evalExpr(a, env, ctx))
+        const tf = args.length && typeof args[args.length - 1] === 'string' ? (args.pop() as string) : undefined
+        return srMethod(e.name, args, ctx, tf)
       }
       if (e.obj.t === 'ident' && e.obj.name === 'pat' && !(e.obj.name in env)) {
         const args = e.args.map((a) => evalExpr(a, env, ctx))
