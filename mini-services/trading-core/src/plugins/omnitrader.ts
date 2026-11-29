@@ -50,6 +50,7 @@ import type { OsMode } from './os-mode'
 import { SweepEdgeMemory } from '../analytics/edge'
 import { correlatedWith, ScanRotation } from '../analytics/correlation'
 import { scanSetups, excludeHeld, SetupCache } from '../analytics/setupscan'
+import type { SignalService } from './signal'
 
 /** Same liquid-first default watchlist Meta Trader's own candidatePool()
  * uses - duplicated rather than imported, same dependency-isolation
@@ -111,7 +112,7 @@ export interface OmniTraderConfig {
   correlationGuard?: boolean
   /** 'all' = every open pair is a candidate (shuffled windows); 'setups' = the TRADING PLAN scan decides the pool: only pairs in a favourable setup (trend not gone too far, away from avoid zones) are given to the strategy,
    * and after every trade the scan is redone without the pair just traded or anything that duplicates its exposure. */
-  poolMode?: 'all' | 'setups'
+  poolMode?: 'all' | 'setups' | 'best'
   /** how long a setup scan is reused (seconds) before it is redone; a trade always forces a rescan. */
   setupScanSec?: number
   /** only setups at or above this quality (0-100) enter the pool */
@@ -230,7 +231,7 @@ export class OmniTraderService {
         globalCooldownSec: Math.max(0, num(saved.globalCooldownSec, DEFAULT_OMNI_TRADER.globalCooldownSec)),
         scanBatch: Math.min(150, Math.max(6, Math.round(num(saved.scanBatch, MAX_TICK_ASSETS)))),
         correlationGuard: saved.correlationGuard !== false,
-        poolMode: saved.poolMode === 'setups' ? 'setups' : 'all',
+        poolMode: saved.poolMode === 'setups' ? 'setups' : saved.poolMode === 'best' ? 'best' : 'all',
         setupScanSec: Math.min(600, Math.max(5, Math.round(num(saved.setupScanSec, 30)))),
         setupMinQuality: Math.min(100, Math.max(0, Math.round(num(saved.setupMinQuality, 0)))),
         useScriptExpiry: saved.useScriptExpiry === true,
@@ -306,7 +307,7 @@ export class OmniTraderService {
     this.config.expiryMin = (([1, 2, 3, 4, 5, 15, 30, 45, 60]).includes(Number(this.config.expiryMin)) ? Number(this.config.expiryMin) : undefined)
     this.config.scanBatch = Math.min(150, Math.max(6, Math.round(Number(this.config.scanBatch) || MAX_TICK_ASSETS)))
     this.config.correlationGuard = this.config.correlationGuard !== false
-    this.config.poolMode = this.config.poolMode === 'setups' ? 'setups' : 'all'
+    this.config.poolMode = this.config.poolMode === 'setups' ? 'setups' : this.config.poolMode === 'best' ? 'best' : 'all'
     this.config.setupScanSec = Math.min(600, Math.max(5, Math.round(Number(this.config.setupScanSec) || 30)))
     this.config.setupMinQuality = Math.min(100, Math.max(0, Math.round(Number(this.config.setupMinQuality) || 0)))
     if (patch.poolMode !== undefined || patch.setupMinQuality !== undefined || patch.tf !== undefined) this.setups.invalidate()
@@ -348,6 +349,7 @@ export class OmniTraderService {
    * every open instrument is evaluated (a watchlist of 12 or fewer is unchanged - the window is the whole list). */
   private candidatePool(): string[] {
     if (this.config.poolMode === 'setups') return this.setupPool()
+    if (this.config.poolMode === 'best') return this.bestPool()
     // sub-minute script (story.sp/ssp, tick.*, timing.*): scan a small STABLE pair set that the live feed keeps warm, not the rotating universe (see pinnedAssets)
     const pool = this.subMinuteScan() ? this.orderedPool().slice(0, SUB_MINUTE_CAP) : this.orderedPool()
     const window = this.rotation.current(pool, this.scanBatch())
@@ -369,6 +371,19 @@ export class OmniTraderService {
     try { open = this.store.listPositions('open', 500).filter((p) => p.note?.startsWith(OMNI_TRADER_NOTE)).map((p) => ({ asset: p.asset, side: p.side })) } catch { open = [] }
     const left = this.config.correlationGuard === false ? rows.filter((r) => !open.some((o) => o.asset === r.asset)) : excludeHeld(rows, open)
     return left.map((r) => r.asset).slice(0, this.scanBatch())
+      .filter((a) => !this.hasOpenOn(a))
+      .filter((a) => (this.assetCooldownUntil.get(a) ?? 0) <= this.now())
+      .filter((a) => (this.rejectedUntil.get(a) ?? 0) <= this.now())
+  }
+  /** the SIGNAL TAB's BEST PAIRS board as the pool (plugins/signal.ts best(): the Regime scan's best trending / range-edge pairs, each run through the Signal clock, actionable first). The watchlist override is ignored: the board supplies the pairs. */
+  private bestPool(): string[] {
+    let names: string[] = []
+    try {
+      const board = this.ctx.use<SignalService>('signal').best(this.config.tf)
+      if (board.ok) names = board.leaderboard.map((r) => r.asset)
+    } catch { names = [] }
+    const open = new Set(this.market.listAssets().filter((a) => a.open && (this.config.marketScope === 'all' || (this.config.marketScope === 'otc') === Boolean(a.otc))).map((a) => a.ticker))
+    return names.filter((a) => open.has(a)).slice(0, this.scanBatch())
       .filter((a) => !this.hasOpenOn(a))
       .filter((a) => (this.assetCooldownUntil.get(a) ?? 0) <= this.now())
       .filter((a) => (this.rejectedUntil.get(a) ?? 0) <= this.now())
@@ -493,6 +508,7 @@ export class OmniTraderService {
     }
 
     const assets = this.candidatePool()
+    if (this.config.poolMode === 'best' && !assets.length) this.rt.lastRejection = 'the Signal tab Best pairs board has no tradable pair right now (none listed, or all already held / cooling down) - re-reading every tick'
     if (this.config.poolMode === 'setups' && !assets.length) { const st = this.setups.stats; this.rt.lastRejection = `no pair is in a favourable plan setup right now (${st.scanned} scanned, ${st.withTrend} in a trend, ${st.ready} ready before exclusions) - rescanning every ${this.config.setupScanSec}s`; this.sweepEdge.beginSweep(`omni:${this.config.metaStrategyId}`); return }
     const nowMs = Date.now()
     const evaluated = new Set<string>()
@@ -521,7 +537,7 @@ export class OmniTraderService {
       if (this.config.direction !== 'both' && direction !== this.config.direction) continue
       const key = SweepEdgeMemory.key(asset, direction)
       qualifying.add(key)
-      if (this.config.poolMode !== 'setups' && firstLook && !this.sweepEdge.armedCold) { this.sweepEdge.backfill(key, this.now()); continue } // first look at a rotated-in asset: a signal already standing predates us
+      if (this.config.poolMode !== 'setups' && this.config.poolMode !== 'best' && firstLook && !this.sweepEdge.armedCold) { this.sweepEdge.backfill(key, this.now()); continue } // first look at a rotated-in asset: a signal already standing predates us
       if (this.sweepEdge.gate(key) !== 'trade') continue // cold sweep or already-held - not a fresh edge
       rows.push({ asset, direction, confidence, note: notes, ...(result.result.expiryMin !== undefined ? { expiryMin: result.result.expiryMin } : {}) })
     }

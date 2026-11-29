@@ -79,6 +79,7 @@ import { renkoBricks } from '../analytics/renko'
 import { SweepEdgeMemory } from '../analytics/edge'
 import { correlatedWith, ScanRotation } from '../analytics/correlation'
 import { scanSetups, excludeHeld, SetupCache } from '../analytics/setupscan'
+import type { SignalService } from './signal'
 
 const clamp = (v: number, lo: number, hi: number) => Math.min(hi, Math.max(lo, v))
 const finGte = (v: number, floor: number): boolean => Number.isFinite(v) && v >= floor
@@ -276,7 +277,7 @@ export interface MetaTraderConfig {
   /** don't open a trade that duplicates the exposure of one Meta Trader already has open (analytics/correlation.ts). Default on. */
   correlationGuard?: boolean
   /** 'all' = every open pair (shuffled windows); 'setups' = only pairs the TRADING PLAN scan says are in a favourable setup (rescanned every setupScanSec and right after a trade, without the pair just traded or anything duplicating it) */
-  poolMode?: 'all' | 'setups'
+  poolMode?: 'all' | 'setups' | 'best'
   setupScanSec?: number
   setupMinQuality?: number
   /** when true, an order uses the expiry the STRATEGY asked for (`expiry = <minutes>` in its script) instead of the fixed expiry below; a signal whose script set none falls back to the fixed one. Off by default. */
@@ -462,7 +463,7 @@ export class MetaTraderService {
         globalCooldownSec: Math.max(0, Math.round(num(saved.globalCooldownSec, DEFAULT_META_TRADER.globalCooldownSec))),
         scanBatch: Math.min(150, Math.max(10, Math.round(num(saved.scanBatch, MAX_TICK_CANDIDATES)))),
         correlationGuard: (saved as { correlationGuard?: unknown }).correlationGuard !== false,
-        poolMode: (saved as { poolMode?: unknown }).poolMode === 'setups' ? 'setups' : 'all',
+        poolMode: (saved as { poolMode?: unknown }).poolMode === 'setups' ? 'setups' : (saved as { poolMode?: unknown }).poolMode === 'best' ? 'best' : 'all',
         setupScanSec: Math.min(600, Math.max(5, Math.round(num((saved as { setupScanSec?: unknown }).setupScanSec, 30)))),
         setupMinQuality: Math.min(100, Math.max(0, Math.round(num((saved as { setupMinQuality?: unknown }).setupMinQuality, 0)))),
         useScriptExpiry: saved.useScriptExpiry === true,
@@ -843,7 +844,7 @@ export class MetaTraderService {
     if (patch.useScriptExpiry !== undefined) this.config.useScriptExpiry = patch.useScriptExpiry === true
     if (patch.scanBatch !== undefined) this.config.scanBatch = Math.min(150, Math.max(10, Math.round(num(patch.scanBatch, this.config.scanBatch ?? MAX_TICK_CANDIDATES))))
     if (patch.correlationGuard !== undefined) this.config.correlationGuard = patch.correlationGuard !== false
-    if (patch.poolMode !== undefined) { this.config.poolMode = patch.poolMode === 'setups' ? 'setups' : 'all'; this.setups.invalidate() }
+    if (patch.poolMode !== undefined) { this.config.poolMode = patch.poolMode === 'setups' ? 'setups' : patch.poolMode === 'best' ? 'best' : 'all'; this.setups.invalidate() }
     if (patch.setupScanSec !== undefined) this.config.setupScanSec = Math.min(600, Math.max(5, Math.round(num(patch.setupScanSec, this.config.setupScanSec ?? 30))))
     if (patch.setupMinQuality !== undefined) { this.config.setupMinQuality = Math.min(100, Math.max(0, Math.round(num(patch.setupMinQuality, this.config.setupMinQuality ?? 0)))); this.setups.invalidate() }
     if (patch.stakePlan !== undefined) {
@@ -906,6 +907,20 @@ export class MetaTraderService {
       .filter((a) => (this.rejectedUntil.get(a) ?? 0) <= this.now())
   }
 
+  /** the SIGNAL TAB's BEST PAIRS board as the pool (plugins/signal.ts best(): the Regime scan's best trending / range-edge pairs, each run through the Signal clock, actionable first). The watchlist override is ignored: the board supplies the pairs. */
+  private bestPool(): string[] {
+    let names: string[] = []
+    try {
+      const board = this.ctx.use<SignalService>('signal').best(this.config.tf)
+      if (board.ok) names = board.leaderboard.map((r) => r.asset)
+    } catch { names = [] }
+    const open = new Set(this.market.listAssets().filter((a) => a.open && (this.config.marketScope === 'all' || (this.config.marketScope === 'otc') === Boolean(a.otc))).map((a) => a.ticker))
+    return names.filter((a) => open.has(a)).slice(0, this.scanBatch())
+      .filter((a) => !this.hasOpenOn(a))
+      .filter((a) => (this.assetCooldownUntil.get(a) ?? 0) <= this.now())
+      .filter((a) => (this.rejectedUntil.get(a) ?? 0) <= this.now())
+  }
+
   private candidatePool(): string[] {
     const open = this.market.listAssets().filter((a) => a.open && (this.config.marketScope === 'all' || (this.config.marketScope === 'otc') === Boolean(a.otc)))
     const tickers = open.map((a) => a.ticker)
@@ -919,6 +934,7 @@ export class MetaTraderService {
     // rotating through ~100 pairs that have no 5s/tick data - they were skipped silently before
     if (this.subMinuteScan()) ordered = ordered.slice(0, SUB_MINUTE_CAP)
     if (this.config.poolMode === 'setups') return this.setupPool(ordered)
+    if (this.config.poolMode === 'best') return this.bestPool()
     return this.rotation
       .current(ordered, this.scanBatch())
       .filter((a) => !this.hasOpenOn(a))

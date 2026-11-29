@@ -60,6 +60,7 @@ import { classifySession } from '../analytics/session'
 import { SweepEdgeMemory } from '../analytics/edge'
 import { relatedAssets, ScanRotation } from '../analytics/correlation'
 import { scanSetups, excludeHeld, SetupCache } from '../analytics/setupscan'
+import type { SignalService } from './signal'
 import { fitLeadLag, projectLeadLagSignal, LEADLAG_GROUPS, LEADLAG_MIN_ABS_CORRELATION, LEADLAG_MIN_TRIGGER_Z, LEADLAG_LOOKBACK_BARS } from '../analytics/leadlag'
 import { fitCointegration, COINTEGRATION_WINDOW, COINTEGRATION_MIN_R2, COINTEGRATION_MIN_TSTAT, COINTEGRATION_MAX_HALFLIFE } from '../analytics/cointegration'
 import { findTriangles, fitTriangulationFromCandles, TRIANGULATION_WINDOW, TRIANGULATION_Z_ENTRY, type TriangleCandidate } from '../analytics/triangulation'
@@ -292,7 +293,7 @@ export interface AutoTraderConfig {
    * occasionally standing aside for a pair with no open slot. */
   correlationGuard?: boolean
   /** 'all' (default) = every open pair is a candidate; 'setups' = only pairs the TRADING PLAN scan finds in a favourable setup (trend not gone too far, away from avoid zones), minus pairs/exposure already held. Rescanned every setupScanSec and whenever a position opens/closes. */
-  poolMode?: 'all' | 'setups'
+  poolMode?: 'all' | 'setups' | 'best'
   setupScanSec?: number
   setupMinQuality?: number
   /** Benches a (strategy, pair) combo after a run of consecutive losses -
@@ -692,7 +693,7 @@ export class ModeService {
           marketScope: c.marketScope === 'real' || c.marketScope === 'otc' ? c.marketScope : 'all',
           smartStaking: typeof c.smartStaking === 'boolean' ? c.smartStaking : false,
           correlationGuard: typeof c.correlationGuard === 'boolean' ? c.correlationGuard : true,
-          poolMode: c.poolMode === 'setups' ? 'setups' : 'all',
+          poolMode: c.poolMode === 'setups' ? 'setups' : c.poolMode === 'best' ? 'best' : 'all',
           setupScanSec: clamp(num(c.setupScanSec, 30), 5, 600),
           setupMinQuality: clamp(num(c.setupMinQuality, 0), 0, 100),
           streakBreaker: typeof c.streakBreaker === 'boolean' ? c.streakBreaker : true,
@@ -3313,6 +3314,8 @@ export class ModeService {
    * Same semantics assetBlocked enforces per-asset below, applied once so a
    * candidate loop isn't wasting cycles on assets it can never trade. */
   private candidatePool(open: string[]): string[] {
+    // 'best' = the Signal tab's Best pairs board supplies the pairs; the watchlist is ignored
+    if (this.config.poolMode === 'best') return this.bestPool(open)
     let base = open
     if (this.config.watchlist.length) {
       const exclude = this.config.watchlistMode === 'exclude'
@@ -3323,6 +3326,16 @@ export class ModeService {
     const ordered = this.poolRotation.ordered(base)
     if (this.config.poolMode === 'setups') return this.setupPool(ordered)
     return ordered
+  }
+  /** the SIGNAL TAB's BEST PAIRS board as the pool (plugins/signal.ts best(): Regime-scan shortlist run through the Signal clock, actionable first), minus pairs this trader already holds. */
+  private bestPool(open: string[]): string[] {
+    let names: string[] = []
+    try {
+      const board = this.ctx.use<SignalService>('signal').best(this.config.tf)
+      if (board.ok) names = board.leaderboard.map((r) => r.asset)
+    } catch { names = [] }
+    const ok = new Set(open)
+    return names.filter((a) => ok.has(a)).filter((a) => !this.hasOpenAutoOn(a))
   }
   private poolRotation = new ScanRotation()
   private setups = new SetupCache()
@@ -3876,7 +3889,7 @@ export class ModeService {
         : []
     if (patch.smartStaking !== undefined) this.config.smartStaking = Boolean(patch.smartStaking)
     if (patch.correlationGuard !== undefined) this.config.correlationGuard = Boolean(patch.correlationGuard)
-    if (patch.poolMode !== undefined) { this.config.poolMode = patch.poolMode === 'setups' ? 'setups' : 'all'; this.setups.invalidate() }
+    if (patch.poolMode !== undefined) { this.config.poolMode = patch.poolMode === 'setups' ? 'setups' : patch.poolMode === 'best' ? 'best' : 'all'; this.setups.invalidate() }
     if (patch.setupScanSec !== undefined) this.config.setupScanSec = Math.min(600, Math.max(5, Math.round(Number(patch.setupScanSec) || 30)))
     if (patch.setupMinQuality !== undefined) { this.config.setupMinQuality = Math.min(100, Math.max(0, Math.round(Number(patch.setupMinQuality) || 0))); this.setups.invalidate() }
     if (patch.streakBreaker !== undefined) this.config.streakBreaker = Boolean(patch.streakBreaker)

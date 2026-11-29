@@ -21,6 +21,8 @@ import type { MarketDataService } from './market-data'
 import { fitAdxPatternBias, PATTERN_BIAS_LOOKBACK, higherTimeframe } from '../analytics/adxpatternbias'
 import type { NextCandleService } from './nextcandle'
 import type { AccuteService } from './accute'
+import type { SignalService } from './signal'
+import type { Screener2Service } from './screener2'
 import type { SmcScanService } from './smcscan'
 import type { NextExpiryService } from './nextexpiry'
 import type { OtcFootprintService } from './otcfootprint'
@@ -73,7 +75,7 @@ import {
 } from '../analytics/metastrategy'
 import { BUILTIN_TV_SPECS } from './builtinTvSpecs'
 import { binanceDataBlock, binanceReaderScope } from './binancefeed'
-import { parseStrategyScript, evaluateStrategyScript, clearMslState, flattenStmts, listScriptInputs, sanitizeInputOverrides, type MslInputDecl, type MslInputValue, type MslEvalResult, type MslSourceRead, type MslSeriesCtx, type MslBarValue, type MslAst } from '../analytics/strategylang'
+import { parseStrategyScript, evaluateStrategyScript, clearMslState, flattenStmts, listScriptInputs, sanitizeInputOverrides, type MslInputDecl, type MslInputValue, type MslEvalResult, type MslSourceRead, type MslSeriesCtx, type MslBarValue, type MslAst, setOtcFpReader } from '../analytics/strategylang'
 import { getStrategy } from '../strategies/builtin'
 import { directionBreakdown } from '../strategies/backtest'
 import { sharpeRatio } from '../analytics/quant'
@@ -121,7 +123,7 @@ const SAFE_BACKTEST_SOURCES = new Set<MetaConditionSource>([
  * refusal. Kept in sync with META_CONDITION_SOURCES by the dev-time
  * assertion right below. */
 const UNSAFE_BACKTEST_SOURCES = new Set<MetaConditionSource>([
-  'oracle', 'hmaRocBullBear', 'momentumScore', 'accute', 'adxPatternBias',
+  'oracle', 'hmaRocBullBear', 'momentumScore', 'accute', 'adxPatternBias', 'bestPairs', 'bestPairsRank', 'confluenceSignal', 'confluenceSignalAge',
   'renkoSmc', 'renkoSmcMajority', 'tick', 'footprint', 'otcFootprint', 'tickSmc',
   'tickOracle', 'tickTechnical', 'tickFootprint', 'tempo', 'confluence', 'volArb',
   'cointegration', 'screenerRank', 'chartSignals', 'leadLag', 'yesterday', 'pulse',
@@ -1346,6 +1348,18 @@ export class MetaStrategyService {
           if (!dir) return { source, direction: 'none', confidence: 0, value: fit.composite, label: `ADX/Pattern not qualifying (ADX ${fit.adx.toFixed(0)}, composite ${fit.composite.toFixed(1)})` }
           return { source, direction: dir, confidence: Math.min(100, Math.round(50 + Math.abs(fit.composite) * 5)), value: fit.composite, label: `ADX/Pattern ${dir.toUpperCase()} (ADX ${fit.adx.toFixed(0)}, +DI ${fit.plusDI.toFixed(0)}/-DI ${fit.minusDI.toFixed(0)}, composite ${fit.composite.toFixed(1)}${fit.topPattern ? `, ${fit.topPattern}` : ''})` }
         }
+        case 'bestPairs':
+        case 'bestPairsRank': {
+          // The Signal tab's Best pairs board: this pair's row on SignalService.best()'s leaderboard (same list the panel renders, top 12 of the Regime shortlist run through the Signal clock).
+          const board = this.ctx.use<SignalService>('signal').best(tf)
+          if (!board.ok) return none(`Best pairs: ${board.error}`)
+          const idx = board.leaderboard.findIndex((r) => r.asset === asset)
+          if (idx < 0) return { source, direction: 'none', confidence: 0, value: 0, label: `Best pairs: ${asset} is not on the board (${board.leaderboard.length} listed)` }
+          const row = board.leaderboard[idx]
+          const dir: 'call' | 'put' | 'none' = row.action === 'buy' ? 'call' : row.action === 'sell' ? 'put' : 'none'
+          const rank = idx + 1
+          return { source, direction: dir, confidence: dir === 'none' ? 0 : Math.round(row.strength), value: source === 'bestPairsRank' ? rank : row.needle, label: `Best pairs #${rank}: ${row.action.toUpperCase()} (needle ${row.needle.toFixed(0)}, strength ${row.strength.toFixed(0)}, ${row.regime}, ${row.setup})` }
+        }
         case 'accute': {
           const accute = this.ctx.use<AccuteService>('accute')
           const sig = accute.signal(asset, tf)
@@ -1784,6 +1798,20 @@ export class MetaStrategyService {
           if (row.direction === 'none') return none(`Tempo: fire without a direction - ${row.decisionReason}`)
           return { source, direction: row.direction, confidence: Math.min(100, Math.round(row.conviction)), value: row.conviction, label: `Tempo FIRE ${row.direction.toUpperCase()} (conviction ${row.conviction.toFixed(0)} vs ${row.threshold.toFixed(0)}, ${row.barsRemaining} bar(s) left)` }
         }
+        case 'confluenceSignal':
+        case 'confluenceSignalAge': {
+          // The Confluence Signal tab's read for THIS pair+tf (plugins/screener2.ts, the 14-factor engine) - distinct from 'confluence' below, which reads the cheaper Screener tab.
+          // The direction counts only while the signal is FRESH (standing at most the sweep's freshBars closed bars, row not lagging the newest candle): a CALL that has been up for an hour is a stale signal, not a trigger.
+          const scr2 = this.ctx.use<Screener2Service>('screener2')
+          if (!scr2.hasRow(asset, tf)) return none('Confluence Signal: not scored yet (sweep warming up)')
+          const row = scr2.evaluate(asset, tf)
+          const ageBars = row.age + row.behind
+          if (source === 'confluenceSignalAge') return { source, direction: row.fresh ? row.direction : 'none', confidence: row.fresh ? row.confidence : 0, value: row.direction === 'none' ? -1 : ageBars, label: row.direction === 'none' ? 'Confluence Signal: no signal' : `Confluence Signal ${row.direction.toUpperCase()} has been standing ${ageBars} bar(s)${row.fresh ? ' (fresh)' : ' (stale)'}` }
+          if (row.direction === 'none') return { source, direction: 'none', confidence: 0, value: row.score, label: `Confluence Signal: no lean (score ${row.score.toFixed(0)})` }
+          if (!row.fresh) return { source, direction: 'none', confidence: 0, value: row.score, label: `Confluence Signal ${row.direction.toUpperCase()} is STALE (standing ${ageBars} bars, score ${row.score.toFixed(0)}) - not a fresh signal` }
+          const agree = row.factors.filter((f) => f.vote * (row.direction === 'call' ? 1 : -1) > 0).length
+          return { source, direction: row.direction, confidence: row.confidence, value: row.score, label: `Confluence Signal ${row.direction.toUpperCase()} ${row.confidence.toFixed(0)}% (score ${row.score.toFixed(0)}, ${agree}/${row.factors.length} factors agree, ${ageBars} bar(s) old)` }
+        }
         case 'confluence': {
           // The Confluence Screener's composite read for THIS pair+tf (the
           // same ScreenRow its own panel and the auto-trader's 'screener'
@@ -2214,6 +2242,8 @@ export class MetaStrategyService {
       hmaRocBullBear: () => this.readSource('hmaRocBullBear', asset, tf),
       momentumScore: () => this.readSource('momentumScore', asset, tf),
       adxPatternBias: () => this.readSource('adxPatternBias', asset, tf),
+      bestPairs: () => this.readSource('bestPairs', asset, tf),
+      bestPairsRank: () => this.readSource('bestPairsRank', asset, tf),
       accute: () => this.readSource('accute', asset, tf),
       renko: () => this.readSource('renko', asset, tf, undefined, undefined, undefined, cfg),
       smc: () => this.readSource('smc', asset, tf),
@@ -2243,6 +2273,8 @@ export class MetaStrategyService {
       reversal: () => this.readSource('reversal', asset, tf),
       tempo: () => this.readSource('tempo', asset, tf),
       confluence: () => this.readSource('confluence', asset, tf),
+      confluenceSignal: () => this.readSource('confluenceSignal', asset, tf),
+      confluenceSignalAge: () => this.readSource('confluenceSignalAge', asset, tf),
       volArb: () => this.readSource('volArb', asset, tf),
       cointegration: () => this.readSource('cointegration', asset, tf),
       screenerRank: () => this.readSource('screenerRank', asset, tf),
@@ -2651,10 +2683,29 @@ export class MetaStrategyService {
     inputs?: Record<string, MslInputValue>,
   ): MetaEvalResult {
     const mode = this.dataSourceFor(script, inputs)
-    if (mode === 'iq') return /\bbinance\./.test(script) ? binanceReaderScope(asset, () => this.evaluateScriptInner(specId, script, asset, tf, live, inputs)) : this.evaluateScriptInner(specId, script, asset, tf, live, inputs)
+    if (mode === 'iq') return /\bbinance\./.test(script) ? binanceReaderScope(asset, () => this.otcfpScope(asset, script, () => this.evaluateScriptInner(specId, script, asset, tf, live, inputs))) : this.otcfpScope(asset, script, () => this.evaluateScriptInner(specId, script, asset, tf, live, inputs))
     const block = binanceDataBlock(asset)
     if (block) return { direction: 'none', score: 0, confidence: 0, conditions: [], notes: `no trade: ${block}` }
-    return this.market.withDataSource(mode, () => binanceReaderScope(asset, () => this.evaluateScriptInner(specId, script, asset, tf, live, inputs)))
+    return this.market.withDataSource(mode, () => binanceReaderScope(asset, () => this.otcfpScope(asset, script, () => this.evaluateScriptInner(specId, script, asset, tf, live, inputs))))
+  }
+
+  /** `otcfp.*` scope: while a script that mentions otcfp runs, the OTC footprint collector's tick buffer for THIS pair is readable through buildFootprint (same function as the panel). Memoised per call. */
+  private otcfpScope<T>(asset: string, script: string, fn: () => T): T {
+    if (!/\botcfp\./.test(script)) return fn()
+    let ticks: ReturnType<OtcFootprintService['ticksFor']> = []
+    try { ticks = this.ctx.use<OtcFootprintService>('otcFootprint').ticksFor(asset) } catch { ticks = [] }
+    const memo = new Map<string, ReturnType<typeof buildFootprint> | null>()
+    const label = this.market.mode === 'live' ? 'sidecar-tick-100ms' : 'sim-tick-1s'
+    setOtcFpReader({
+      asset,
+      build: (minutes, bucketSec) => {
+        if (!ticks.length) return null
+        const k = `${minutes}|${bucketSec}`
+        if (!memo.has(k)) memo.set(k, buildFootprint(ticks, { minutes, bucketSec, asset, dataSourceLabel: label }))
+        return memo.get(k) ?? null
+      },
+    })
+    try { return fn() } finally { setOtcFpReader(null) }
   }
 
   private evaluateScriptInner(
@@ -2733,10 +2784,10 @@ export class MetaStrategyService {
    * script's preferred expiryMin when it set one. */
   testScript(script: string, asset: string, tf: Timeframe, inputs?: Record<string, MslInputValue>): ReturnType<MetaStrategyService['testScriptInner']> {
     const mode = this.dataSourceFor(script, inputs)
-    if (mode === 'iq') return /\bbinance\./.test(script) ? binanceReaderScope(asset, () => this.testScriptInner(script, asset, tf, inputs)) : this.testScriptInner(script, asset, tf, inputs)
+    if (mode === 'iq') return /\bbinance\./.test(script) ? binanceReaderScope(asset, () => this.otcfpScope(asset, script, () => this.testScriptInner(script, asset, tf, inputs))) : this.otcfpScope(asset, script, () => this.testScriptInner(script, asset, tf, inputs))
     const block = binanceDataBlock(asset)
     if (block) return { ok: false, error: `dataSource "${mode}": ${block}` }
-    return this.market.withDataSource(mode, () => binanceReaderScope(asset, () => this.testScriptInner(script, asset, tf, inputs)))
+    return this.market.withDataSource(mode, () => binanceReaderScope(asset, () => this.otcfpScope(asset, script, () => this.testScriptInner(script, asset, tf, inputs))))
   }
 
   private testScriptInner(script: string, asset: string, tf: Timeframe, inputs?: Record<string, MslInputValue>): { ok: boolean; direction?: 'call' | 'put' | 'none'; confidence?: number; expiryMin?: number; trace?: string[]; price?: number; error?: string } {

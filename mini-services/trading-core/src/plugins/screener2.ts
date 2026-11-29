@@ -12,6 +12,7 @@
 // meter + factor list, not a data-table row.
 
 import type { AssetCategory, Factor, Timeframe } from '../types'
+import { TIMEFRAME_SECONDS } from '../types'
 import type { KernelContext, Plugin } from '../kernel'
 import type { MarketDataService } from './market-data'
 import { confluenceSignalOnly } from '../analytics/engine'
@@ -33,6 +34,16 @@ export interface ConfluenceRow {
   payout: number
   ts: number // candle time the row was computed on
   computedTs: number // wall clock when computed
+  /** closed bars this CALL/PUT has been standing as of the bar the row was scored on (0 = it just appeared). When the row had to be rebuilt without history the count is a lower bound capped at freshBars + 1, which is already "stale". */
+  age: number
+}
+
+/** A row as served: the stored row plus how far it lags the newest closed candle and whether it still counts as a FRESH signal. */
+export interface ConfluenceRowOut extends ConfluenceRow {
+  /** closed bars between the candle this row was scored on and the newest closed candle (0 = current) */
+  behind: number
+  /** CALL/PUT that has been standing no more than `freshBars` bars (age + behind), i.e. a signal that is still new */
+  fresh: boolean
 }
 
 export interface Screener2Config {
@@ -40,6 +51,8 @@ export interface Screener2Config {
   category: 'all' | AssetCategory | 'otc'
   batch: number // small - each pair re-fits the full engine on 1500 deep candles
   minCandles: number
+  /** a signal older than this many closed bars is stale, not fresh */
+  freshBars: number
 }
 
 export const DEFAULT_SCREENER2_CONFIG: Screener2Config = {
@@ -47,6 +60,7 @@ export const DEFAULT_SCREENER2_CONFIG: Screener2Config = {
   category: 'all',
   batch: 3,
   minCandles: 240,
+  freshBars: 3,
 }
 
 /** Deep-read depth, matching AnalyticsService.analyze()'s getCandlesDeep call
@@ -65,6 +79,8 @@ export class Screener2Service {
   private rows = new Map<string, ConfluenceRow>()
   private queue: { asset: string; tf: Timeframe }[] = []
   private stale = new Set<string>()
+  /** per pair+tf: the direction last seen, the candle it was seen on and how many closed bars it has held */
+  private dirState = new Map<string, { dir: 'call' | 'put' | 'none'; ts: number; age: number }>()
   private timer: ReturnType<typeof setTimeout> | null = null
   private stopped = false
   private lastSweepTs = 0
@@ -113,6 +129,7 @@ export class Screener2Service {
       this.resetSweep()
     }
     if (patch.batch !== undefined) this.config.batch = Math.min(12, Math.max(1, Math.round(Number(patch.batch) || DEFAULT_SCREENER2_CONFIG.batch)))
+    if (patch.freshBars !== undefined) { this.config.freshBars = Math.min(30, Math.max(1, Math.round(Number(patch.freshBars) || DEFAULT_SCREENER2_CONFIG.freshBars))); this.dirState.clear(); this.rows.clear() }
     if (patch.minCandles !== undefined) this.config.minCandles = Math.min(700, Math.max(60, Math.round(Number(patch.minCandles) || DEFAULT_SCREENER2_CONFIG.minCandles)))
     this.ctx.log('screener2', `config updated - tfs ${this.config.tfs.join('/')} category ${this.config.category}`)
     return { ok: true, config: { ...this.config } }
@@ -191,6 +208,26 @@ export class Screener2Service {
     ] as const) {
       if (!Number.isFinite(v)) throw new Error(`non-finite core ${asset} ${tf}: ${k}`)
     }
+    const key = `${asset}|${tf}`
+    const tfSec = TIMEFRAME_SECONDS[tf]
+    const prev = this.dirState.get(key)
+    let age = 0
+    if (sig.direction !== 'none') {
+      const gap = prev ? Math.round((sig.ts - prev.ts) / tfSec) : -1
+      if (prev && gap >= 0 && gap <= 1) {
+        age = prev.dir === sig.direction ? prev.age + gap : 0
+      } else {
+        // no continuous history (first look, or the sweep skipped bars): walk back bar by bar until the direction differs, far enough to tell fresh from stale
+        const cap = this.config.freshBars + 1
+        for (let k = 1; k <= cap && candles.length - k >= this.config.minCandles; k++) {
+          let d: 'call' | 'put' | 'none' = 'none'
+          try { d = confluenceSignalOnly(candles.slice(0, candles.length - k), asset, tf).direction } catch { d = 'none' }
+          if (d === sig.direction) age = k
+          else break
+        }
+      }
+    }
+    this.dirState.set(key, { dir: sig.direction, ts: sig.ts, age })
     const inst = this.market.assets.find((a) => a.ticker === asset)
     const row: ConfluenceRow = {
       asset,
@@ -206,6 +243,7 @@ export class Screener2Service {
       payout: this.market.payoutFor(asset, 'binary'),
       ts: sig.ts,
       computedTs: Math.floor(Date.now() / 1000),
+      age,
     }
     this.rows.set(`${asset}|${tf}`, row)
     this.stale.delete(`${asset}|${tf}`)
@@ -214,13 +252,21 @@ export class Screener2Service {
 
   // ---------- public API ----------
 
-  evaluate(asset: string, tf: Timeframe): ConfluenceRow {
+  /** how far a row lags the newest closed candle, and whether its signal is still fresh */
+  private enrich(r: ConfluenceRow): ConfluenceRowOut {
+    const tfSec = TIMEFRAME_SECONDS[r.tf]
+    const latestClosed = Math.floor(Date.now() / 1000 / tfSec) * tfSec - tfSec
+    const behind = Math.max(0, Math.round((latestClosed - r.ts) / tfSec))
+    return { ...r, behind, fresh: r.direction !== 'none' && r.age + behind <= this.config.freshBars }
+  }
+
+  evaluate(asset: string, tf: Timeframe): ConfluenceRowOut {
     const key = `${asset}|${tf}`
     if (!this.stale.has(key)) {
       const cached = this.rows.get(key)
-      if (cached) return cached
+      if (cached) return this.enrich(cached)
     }
-    return this.scorePair(asset, tf)
+    return this.enrich(this.scorePair(asset, tf))
   }
 
   hasRow(asset: string, tf: Timeframe): boolean {
@@ -234,9 +280,12 @@ export class Screener2Service {
     minScore?: number
     q?: string
     limit?: number
-  }): { rows: ConfluenceRow[]; total: number } {
+    /** only CALL/PUT signals that are still fresh (standing <= freshBars bars, row not lagging the newest candle) */
+    freshOnly?: boolean
+  }): { rows: ConfluenceRowOut[]; total: number } {
     const q = (opts.q ?? '').toLowerCase().trim()
-    let rows = [...this.rows.values()]
+    let rows = [...this.rows.values()].map((r) => this.enrich(r))
+    if (opts.freshOnly) rows = rows.filter((r) => r.fresh)
     if (opts.tf) rows = rows.filter((r) => r.tf === opts.tf)
     if (opts.category && opts.category !== 'all') {
       if (opts.category === 'otc') rows = rows.filter((r) => r.otc)

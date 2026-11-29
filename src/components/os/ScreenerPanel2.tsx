@@ -52,6 +52,7 @@ export default function ScreenerPanel2({ onSelectSetup, onError }: ScreenerPanel
   const [minScore, setMinScore] = useState(0)
   const [q, setQ] = useState('')
   const [limit, setLimit] = useState(40)
+  const [freshOnly, setFreshOnly] = useState(true)
   const [expanded, setExpanded] = useState<Set<string>>(new Set())
   const [flash, setFlash] = useState<Set<string>>(new Set())
   const prevScores = useRef<Map<string, number>>(new Map())
@@ -63,6 +64,7 @@ export default function ScreenerPanel2({ onSelectSetup, onError }: ScreenerPanel
       if (cat !== 'all') params.category = cat
       if (dir !== 'all') params.direction = dir
       if (minScore > 0) params.minScore = minScore
+      if (freshOnly) params.fresh = 1
       if (q.trim()) params.q = q.trim()
       const [d, s] = await Promise.all([
         osGet<{ ok: boolean; rows: ConfluenceRow[] }>('/screener2', params),
@@ -83,7 +85,7 @@ export default function ScreenerPanel2({ onSelectSetup, onError }: ScreenerPanel
     } catch (err) {
       onError((err as Error).message)
     }
-  }, [tf, cat, dir, minScore, q, onError])
+  }, [tf, cat, dir, minScore, q, freshOnly, onError])
 
   useEffect(() => {
     void load()
@@ -173,6 +175,15 @@ export default function ScreenerPanel2({ onSelectSetup, onError }: ScreenerPanel
           />
           <span className="w-5 text-violet-300">{minScore}</span>
         </div>
+        <button
+          onClick={() => setFreshOnly((v) => !v)}
+          className={`rounded border px-2 py-0.5 font-mono text-[10px] uppercase transition-colors ${
+            freshOnly ? 'border-violet-500/40 bg-violet-500/20 text-violet-300' : 'border-[#1c2739] text-[#4b5a72] hover:text-[#aab6cc]'
+          }`}
+          title="on: only CALL/PUT signals that just appeared (a few bars old at most). off: every signal, including ones that have been standing for a long time"
+        >
+          fresh only
+        </button>
         <Input
           value={q}
           onChange={(e) => setQ(e.target.value)}
@@ -190,7 +201,7 @@ export default function ScreenerPanel2({ onSelectSetup, onError }: ScreenerPanel
       <div className="min-h-0 flex-1 space-y-1.5 overflow-auto p-2">
         {shown.length === 0 ? (
           <div className="flex h-full min-h-[100px] items-center justify-center font-mono text-[11px] text-[#3d4d66]">
-            {status?.pairs ? 'no setups match the filters' : 'first sweep in progress - ranking the universe…'}
+            {status?.pairs ? (freshOnly ? 'no fresh signal right now - switch off "fresh only" to see standing ones' : 'no setups match the filters') : 'first sweep in progress - ranking the universe…'}
           </div>
         ) : (
           shown.map((r) => {
@@ -221,6 +232,14 @@ export default function ScreenerPanel2({ onSelectSetup, onError }: ScreenerPanel
                       >
                         {r.direction === 'call' ? 'CALL' : r.direction === 'put' ? 'PUT' : 'NEUTRAL'}
                       </span>
+                      {r.direction !== 'none' && typeof r.age === 'number' && (
+                        <span
+                          className={`rounded px-1 py-0.5 font-mono text-[9px] ${r.fresh ? 'bg-emerald-500/10 text-emerald-400' : 'bg-[#101828] text-[#4b5a72]'}`}
+                          title={`this ${r.direction.toUpperCase()} has been standing ${(r.age ?? 0) + (r.behind ?? 0)}${(r.age ?? 0) + (r.behind ?? 0) > 3 && !r.fresh ? '+' : ''} bar(s)${r.behind ? ` (the row lags the newest candle by ${r.behind})` : ''}`}
+                        >
+                          {r.fresh ? 'new' : 'stale'} {(r.age ?? 0) + (r.behind ?? 0)}b
+                        </span>
+                      )}
                       <Button
                         onClick={(e) => {
                           e.stopPropagation()

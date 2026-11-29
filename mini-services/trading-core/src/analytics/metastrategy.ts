@@ -32,6 +32,10 @@ export type MetaConditionSource =
   | 'momentumScore' // the Oracle panel's second secondary read, the user's own Market Momentum Score formula (analytics/momentumscore.ts)
   | 'nextExpiry' // Next-Expiry Oracle's own fused read (plugins/nextexpiry.ts) - minute-native (1/2/3/5/15m over the 1m base), so this read ignores the condition's tf exactly like its own panel does. By default it reads the oracle's single best pick (already gated by the engine's pWin>=0.56 AND confidence>=25 floors, honest "wait" -> none); a condition may pin ONE rung via its expiryMin field instead
   | 'adxPatternBias' // the ADX/DI + Pattern Bias panel's own composite (analytics/adxpatternbias.ts fitAdxPatternBias - the exact call index.ts's scanAdxPatternBias and Accute's first driver make, optional HTF veto included). Direction = the panel's row direction (only when its own `qualifies` bar clears, else none), confidence from |composite|, .value = signed composite (-10..10). Live-only: the fit carries live honesty-loop penalties that a replay cannot reconstruct
+  | 'confluenceSignal' // the CONFLUENCE SIGNAL tab (plugins/screener2.ts: the full 14-factor engine - EMA stack, ADX/DI, regression slope, Supertrend, RSI, MACD, Stochastic, Bollinger %B, Z-score, Williams %R, Markov, Hurst, Kalman/OU, pattern bias) for THIS pair + tf. NOT the same as 'confluence' (that is the cheaper Screener tab). Direction/confidence straight off the row, .value = signed score (-100..100). Direction counts ONLY while the signal is fresh (standing <= the sweep's freshBars closed bars, default 3, and the row not lagging the newest candle) - a stale CALL/PUT reads none. Live-only: reads the service's swept row
+  | 'confluenceSignalAge' // VALUE-ONLY companion to 'confluenceSignal': .value = how many closed bars the current CALL/PUT has been standing (0 = just appeared, -1 = no signal); direction/confidence as 'confluenceSignal' (fresh only)
+  | 'bestPairs' // the Signal tab's BEST PAIRS board (plugins/signal.ts best(): the Regime scan's best trending / range-edge pairs, each run through the Signal clock, strongest actionable first, top 12). Reads THIS pair's row on that board: direction = its Signal action (buy -> call, sell -> put) when it is actionable AND listed, else none; confidence = signal strength; .value = signed needle (-100..100). Not on the board -> none. Live-only (the board is a live cross-pair scan)
+  | 'bestPairsRank' // VALUE-ONLY companion to 'bestPairs': .value = this pair's 1-based rank on the board (1 = the panel's top pick, 0 = not listed), direction/confidence as 'bestPairs'. Lets a script say 'only the top 3'
   | 'accute' // Accute's fused multi-driver prediction (plugins/accute.ts)
   | 'renko' // Renko brick trend/streak (analytics/renko.ts, same read Accute's own renko leg uses)
   | 'smc' // Smart Money Concepts BLENDED structure summary (analytics/smc.ts's scanSmc().summary - mixes in older hits, not just this candle)
@@ -152,6 +156,10 @@ export const META_CONDITION_SOURCES: readonly MetaConditionSource[] = [
   'momentumScore',
   'nextExpiry',
   'adxPatternBias',
+  'confluenceSignal',
+  'confluenceSignalAge',
+  'bestPairs',
+  'bestPairsRank',
   'accute',
   'renko',
   'smc',

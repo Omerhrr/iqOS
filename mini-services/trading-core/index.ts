@@ -4563,6 +4563,7 @@ const httpServer = createServer(async (req, res) => {
           direction: ['all', 'call', 'put'].includes(direction) ? direction : 'all',
           minScore: Number(q.get('minScore') ?? 0),
           q: q.get('q') ?? undefined,
+          freshOnly: q.get('fresh') === '1',
           limit: Math.min(Number(q.get('limit') ?? 40), 200),
         })
         return json(200, { ok: true, tf: q.get('tf') ?? 'all', ...out })

@@ -6029,6 +6029,35 @@ function nearExpiryMethod(name: string, args: MslValue[], ctx: EvalEnv, tf: stri
 // The numbers are BINANCE's market merged by the minute onto the chart candle: they say how the exchange traded, not what IQ Option's own quote did.
 // delta is the true aggressor split when footShare() is 1 (the feed saw every trade of the bar), otherwise the kline taker split.
 export interface BinanceReader { asset: string; at: (timeSec: number, tfSec: number) => import('./binancedata').BinanceAgg | undefined; /** the bar still forming (LIVE ONLY: absent in a replay/backtest) */ now?: (tfSec: number) => import('./binancedata').BinanceNow | undefined; /** Binance-vs-IQ lead/lag view (LIVE ONLY) */ lead?: () => { leader: 'binance' | 'iq' | 'none'; lagMs: number; corr: number; stable: number; gapBps: number; fresh: boolean; ok: boolean } | undefined }
+
+/** `otcfp.*` - the OTC VELOCITY FOOTPRINT panel (analytics/otcfootprint.ts buildFootprint, the same function the panel's /otc_footprint route runs) as MSL reads. LIVE ONLY: it reads the OTC tick buffer the footprint collector records
+ * (sidecar 100ms prints), so it works on OTC pairs the collector has ticks for and fails closed in a backtest / replay. `minutes` = the window (the panel's selector, default 30), `bucketSec` = the bar length (default 60).
+ *   otcfp.summary([minutes], [bucketSec])  the panel's header: ok, signal ("call"|"put"|"none"), score (0-100, the "CALL 67"), netDelta (up-ticks minus down-ticks), ratio (avg speed ratio, >1 = up faster), poc (dominant point of control), up, dn, buckets, cadenceMs, source, note
+ *   otcfp.bucket([back], [minutes], [bucketSec])  one bar's card: back 0 = the newest (still forming) bar, 1 = the last COMPLETE bar (default), 2 = the one before ... Fields: ok, barTime, open, high, low, close, delta (up - dn ticks), ratio (dn avg ms / up avg ms, >1 = pushing up faster), stagnation (POC density vs the median row, >= 3 = the script is looping there), closePos (0 low .. 1 high),
+ *     poc, pocTicks, closeOnPoc (the bar closed exactly on its POC), divergence ("put-trap" heavy up-delta closing at the low | "call-trap" heavy down-delta closing at the high | "none"), exhaustion ("up"|"down"|"none": one side ticking >= 3x faster), up, dn (tick counts), upMs, dnMs (avg ms between prints), forming (true for back 0)
+ * Descriptive reads of the tick generator's behaviour, not volume. Run your own check before trading them. */
+export interface OtcFpReader { asset: string; build: (minutes: number, bucketSec: number) => import('./otcfootprint').FootprintResult | null }
+let otcfpReader: OtcFpReader | null = null
+export function setOtcFpReader(r: OtcFpReader | null): void { otcfpReader = r }
+function otcfpMethod(name: string, args: MslValue[]): MslValue {
+  if (name !== 'summary' && name !== 'bucket') throw new MslRuntimeError(`unknown otcfp method "otcfp.${name}(...)" - use summary([minutes],[bucketSec]) or bucket([back],[minutes],[bucketSec])`)
+  const r = otcfpReader
+  if (!r) throw new MslRuntimeError('otcfp.*() reads the live OTC tick buffer, which is not available here (live only: not in a backtest or replay)')
+  const nums = args.filter((a): a is number => typeof a === 'number')
+  const clampN = (v: number | undefined, d: number, lo: number, hi: number) => (v !== undefined && Number.isFinite(v) ? Math.min(hi, Math.max(lo, Math.round(v))) : d)
+  if (name === 'summary') {
+    const fp = r.build(clampN(nums[0], 30, 1, 240), clampN(nums[1], 60, 5, 3600))
+    if (!fp || !fp.buckets.length) return bundleValue({ ok: false, signal: 'none', score: 0, netDelta: 0, ratio: 1, poc: 0, up: 0, dn: 0, buckets: 0, cadenceMs: 0, source: 'none', note: 'tick buffer cold' })
+    const s = fp.summary
+    return bundleValue({ ok: true, signal: s.signal, score: s.score, netDelta: s.netDelta, ratio: s.avgSpeedRatio, poc: s.dominantPoc, up: s.totalUp, dn: s.totalDn, buckets: fp.buckets.length, cadenceMs: fp.cadenceMs ?? 0, source: fp.dataSource, note: s.note })
+  }
+  const back = clampN(nums[0], 1, 0, 60)
+  const fp = r.build(clampN(nums[1], 30, 1, 240), clampN(nums[2], 60, 5, 3600))
+  const b = fp && fp.buckets.length > back ? fp.buckets[fp.buckets.length - 1 - back] : null
+  if (!b) return bundleValue({ ok: false, barTime: 0, open: 0, high: 0, low: 0, close: 0, delta: 0, ratio: 1, stagnation: 0, closePos: 0.5, poc: 0, pocTicks: 0, closeOnPoc: false, divergence: 'none', exhaustion: 'none', up: 0, dn: 0, upMs: 0, dnMs: 0, forming: back === 0 })
+  return bundleValue({ ok: true, barTime: b.time, open: b.open, high: b.high, low: b.low, close: b.close, delta: b.velDelta, ratio: b.speedRatio, stagnation: b.stagnation, closePos: b.closePos, poc: b.pocPrice, pocTicks: b.pocTicks, closeOnPoc: Math.abs(b.close - b.pocPrice) < 1e-12,
+    divergence: b.divergence ?? 'none', exhaustion: b.exhaustion ?? 'none', up: b.upTicks, dn: b.dnTicks, upMs: b.upAvgMs, dnMs: b.dnAvgMs, forming: back === 0 })
+}
 let binanceReader: BinanceReader | null = null
 export function setBinanceReader(r: BinanceReader | null): void { binanceReader = r }
 const BINANCE_LEAD_METHODS = new Set(['gap', 'leadMs', 'leadCorr', 'leadStable', 'leadOk'])
@@ -6302,6 +6331,11 @@ function evalExpr(e: Expr, env: Record<string, MslValue>, ctx: EvalEnv): MslValu
       if (e.obj.t === 'ident' && e.obj.name === 'foot' && !(e.obj.name in env)) {
         const args = e.args.map((a) => evalExpr(a, env, ctx))
         return footMethod(e.name, args, requireTicks(ctx), ctx.liveNowMs ?? Date.now())
+      }
+      // `otcfp.summary()` / `otcfp.bucket(back)` - the OTC Velocity Footprint panel as reads (live only, see otcfpMethod).
+      if (e.obj.t === 'ident' && e.obj.name === 'otcfp' && !(e.obj.name in env)) {
+        const args = e.args.map((a) => evalExpr(a, env, ctx))
+        return otcfpMethod(e.name, args)
       }
       // `tickfp.poc(...)` etc - the 'tickfootprint' chart type's own engine
       // (tickdesk.ts#computeTickFootprint), same omni-trader-only contract

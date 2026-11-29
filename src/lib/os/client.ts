@@ -937,6 +937,10 @@ export type MetaConditionSource =
   | 'reversal'
   | 'tempo'
   | 'adxPatternBias'
+  | 'confluenceSignal'
+  | 'confluenceSignalAge'
+  | 'bestPairs'
+  | 'bestPairsRank'
   | 'confluence'
   | 'volArb'
   | 'cointegration'
@@ -979,6 +983,10 @@ export const META_CONDITION_SOURCE_LABELS: Record<MetaConditionSource, string> =
   reversal: 'Reversal Radar',
   tempo: 'Tempo Shot License',
   adxPatternBias: 'ADX/DI + Pattern Bias',
+  confluenceSignal: 'Confluence Signal (14-factor, fresh only)',
+  confluenceSignalAge: 'Confluence Signal age (bars)',
+  bestPairs: 'Signal Best Pairs',
+  bestPairsRank: 'Signal Best Pairs rank',
   confluence: 'Confluence Screener',
   volArb: 'Volatility Arbitrage',
   cointegration: 'Cointegration Scanner',
@@ -5448,6 +5456,12 @@ export interface ConfluenceRow {
   payout: number
   ts: number
   computedTs: number
+  /** closed bars this CALL/PUT has been standing when the row was scored (0 = just appeared) */
+  age?: number
+  /** closed bars the row lags the newest closed candle */
+  behind?: number
+  /** CALL/PUT still new: age + behind within the server's freshBars */
+  fresh?: boolean
 }
 
 export interface ScreenerStatus {
