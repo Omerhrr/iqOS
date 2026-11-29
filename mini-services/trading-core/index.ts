@@ -5987,6 +5987,15 @@ const httpServer = createServer(async (req, res) => {
           return json(400, { ok: false, error: String(err instanceof Error ? err.message : err) })
         }
       }
+      if (path === '/script_panel_live') {
+        // POST /script_panel_live {id, tf?, inputs?, reset?} - the panel's live controls become its saved settings (so MSL `panels.*` readers follow them).
+        try {
+          const b = body as { id?: string; tf?: string; inputs?: Record<string, number | boolean | string>; reset?: boolean }
+          return json(200, { ok: true, panel: kernel.context().use<ScriptPanelService>('scriptpanel').updateLive(String(b.id ?? ''), { tf: b.tf, inputs: b.inputs, reset: b.reset }) })
+        } catch (err) {
+          return json(400, { ok: false, error: String(err instanceof Error ? err.message : err) })
+        }
+      }
       if (path === '/script_panel_delete') {
         try {
           return json(200, { ok: kernel.context().use<ScriptPanelService>('scriptpanel').remove(String(body.id ?? '')) })

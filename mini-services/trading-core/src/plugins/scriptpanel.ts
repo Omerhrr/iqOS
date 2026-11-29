@@ -188,6 +188,24 @@ export class ScriptPanelService {
     return spec
   }
 
+  /** The viewer's LIVE settings made the panel's own: timeframe chip + input values are written onto the saved spec, so everything that reads the panel (MSL `panels.*` in a strategy / bot) uses exactly what the panel shows now. `reset` clears the input overrides back to the script's defaults. */
+  updateLive(id: string, patch: { tf?: string; inputs?: Record<string, MslInputValue>; reset?: boolean }): ScriptPanelSpec {
+    const cur = this.panels.get(id)
+    if (!cur) throw new Error(`no saved panel "${id}"`)
+    const spec: ScriptPanelSpec = { ...cur }
+    if (patch.tf && (ALL_TIMEFRAMES as string[]).includes(patch.tf)) spec.tf = patch.tf as Timeframe
+    if (patch.reset) spec.inputs = {}
+    else if (patch.inputs && typeof patch.inputs === 'object') {
+      const decls = listScriptInputs(cur.script)
+      if (!decls.ok) throw new Error(decls.error)
+      spec.inputs = sanitizeInputOverrides(decls.inputs, { ...cur.inputs, ...patch.inputs }).values
+    }
+    spec.updatedAt = Date.now()
+    this.panels.set(id, spec)
+    this.persist()
+    return spec
+  }
+
   remove(id: string): boolean {
     const had = this.panels.delete(id)
     if (had) this.persist()

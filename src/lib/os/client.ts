@@ -770,6 +770,11 @@ export async function saveScriptPanel(spec: Partial<ScriptPanelSpec>): Promise<{
 export async function deleteScriptPanel(id: string): Promise<{ ok: boolean }> {
   return osPost('/script_panel_delete', { id })
 }
+/** Make the panel's live controls (timeframe chip, input values) its saved settings, so MSL `panels.*` readers (strategies, bots) use exactly what the panel shows. `reset` clears the input overrides. */
+export async function saveScriptPanelLive(id: string, patch: { tf?: string; inputs?: Record<string, number | boolean | string>; reset?: boolean }): Promise<{ ok: boolean; panel?: ScriptPanelSpec; error?: string }> {
+  return osPost('/script_panel_live', { id, ...patch })
+}
+
 export async function runScriptPanel(id: string, asset: string, force?: boolean, ctl?: Pick<PanelControls, 'tf' | 'source' | 'otc' | 'inputs'>): Promise<PanelRun | { ok: false; error: string }> {
   return osGet('/script_panel_run', {
     id,

@@ -70,7 +70,15 @@ export default function ScriptPanelTab({ asset, onChanged, onPick, editId, onOpe
   const doSave = async () => {
     setBusy(true); setMsg(null)
     try {
-      const r = await saveScriptPanel(draft)
+      // the panel's live controls (timeframe chip, input values) may have changed since this editor loaded it: keep them unless the user edited the timeframe here
+      let toSave: Draft = draft
+      if (draft.id) {
+        const fresh = await getScriptPanels().catch(() => null)
+        const latest = fresh?.panels.find((x) => x.id === draft.id)
+        const loaded = panels.find((x) => x.id === draft.id)
+        if (latest) toSave = { ...draft, inputs: latest.inputs, tf: loaded && draft.tf === loaded.tf ? latest.tf : draft.tf }
+      }
+      const r = await saveScriptPanel(toSave)
       if (r.ok && r.panel) {
         setDraft(r.panel); await reload(); onChanged?.()
         setMsg({ kind: 'ok', text: `Saved "${r.panel.name}"${r.panel.tab ? ' - it is now a tab in this dock' : ''}` })

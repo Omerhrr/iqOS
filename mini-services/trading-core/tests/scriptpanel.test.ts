@@ -249,3 +249,72 @@ describe('panels.* reads', () => {
     } finally { setPanelReader(null) }
   })
 })
+
+describe('ScriptPanelService.readFor', () => {
+  const calls: { asset: string; tf: string }[] = []
+  const meta = {
+    testScript: (_s: string, asset: string, tf: string) => {
+      calls.push({ asset, tf })
+      const pn = emptyPanelOut()
+      pn.cols.push({ label: 'Score', value: 70, fmt: 'int' }, { label: 'Trend', value: [1, 2, 9], fmt: 'spark' })
+      pn.items.push({ k: 'card', label: 'Regime', value: 'trend-up', fmt: 'text' })
+      pn.aggs.push({ label: 'Trending', value: 0.4, fn: 'pct', fmt: 'pct' })
+      pn.group = { name: 'Up' }
+      return { ok: true, direction: 'call', confidence: 66, panel: pn }
+    },
+  }
+  const ctx: any = { log() {}, use: (n: string) => (n === 'metaStrategy' ? meta : null) }
+  const svc = new ScriptPanelService()
+  ;(svc as any).ctx = ctx
+  const saved = svc.draft({ name: 'Regime board', script: 'call when true', tf: '1m', source: 'open' })
+  ;(saved as any).id = 'panel:rb'
+  ;(svc as any).panels.set('panel:rb', saved)
+  test('finds by name or id, reads cols/cards/aggs/group/verdict, caches, tf override, no nesting, unknown name', () => {
+    const r: any = svc.readFor('regime board', 'EURUSD')
+    expect(r.ok).toBe(true)
+    expect(r.cols.Score).toBe(70)
+    expect(r.cols.Trend).toEqual([1, 2, 9])
+    expect(r.cards.Regime).toBe('trend-up')
+    expect(r.aggs.Trending).toBe(0.4)
+    expect(r.group).toBe('Up')
+    expect(r.direction).toBe('call')
+    expect(r.confidence).toBe(66)
+    const n = calls.length
+    svc.readFor('panel:rb', 'EURUSD') // same pair/tf inside the refresh window -> cached
+    expect(calls.length).toBe(n)
+    svc.readFor('Regime board', 'EURUSD', '5m')
+    expect(calls[calls.length - 1].tf).toBe('5m')
+    const bad: any = svc.readFor('nope', 'EURUSD')
+    expect(bad.ok).toBe(false)
+    expect(bad.error).toContain('Regime board')
+    ;(svc as any).readNest = 1
+    expect(() => svc.readFor('Regime board', 'EURUSD')).toThrow('cannot be used inside a panel script')
+    ;(svc as any).readNest = 0
+  })
+})
+
+describe('ScriptPanelService.updateLive', () => {
+  const calls: { inputs?: object; tf: string }[] = []
+  const meta = { testScript: (_s: string, _a: string, tf: string, inputs?: object) => { calls.push({ inputs, tf }); const pn = emptyPanelOut(); pn.cols.push({ label: 'V', value: 1, fmt: 'int' }); return { ok: true, panel: pn } } }
+  const ctx: any = { log() {}, use: (n: string) => (n === 'metaStrategy' ? meta : null) }
+  const svc = new ScriptPanelService()
+  ;(svc as any).ctx = ctx
+  ;(svc as any).persist = () => {}
+  const saved = svc.draft({ name: 'Live', script: 'input minAdx = 20 min 0 max 60 "Min ADX"\ncall when true', tf: '1m', source: 'open' })
+  ;(saved as any).id = 'panel:live'
+  ;(svc as any).panels.set('panel:live', saved)
+  test('live tf + inputs become the saved settings that readFor (strategies) uses; reset clears; bad values ignored', () => {
+    svc.readFor('Live', 'AAA')
+    expect(calls[calls.length - 1].tf).toBe('1m')
+    const u = svc.updateLive('panel:live', { tf: '5m', inputs: { minAdx: 35, ghost: 9 } })
+    expect(u.tf).toBe('5m')
+    expect((u.inputs as any).minAdx).toBe(35)
+    expect((u.inputs as any).ghost).toBeUndefined()
+    svc.readFor('Live', 'AAA')
+    expect(calls[calls.length - 1].tf).toBe('5m')
+    expect((calls[calls.length - 1].inputs as any).minAdx).toBe(35)
+    expect(svc.updateLive('panel:live', { tf: 'nope' }).tf).toBe('5m')
+    expect(svc.updateLive('panel:live', { reset: true }).inputs).toEqual({})
+    expect(() => svc.updateLive('panel:missing', {})).toThrow('no saved panel')
+  })
+})

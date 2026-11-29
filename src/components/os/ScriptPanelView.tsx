@@ -7,7 +7,7 @@
 
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import type { PanelAction, PanelAgg, PanelCell, PanelControls, PanelFmt, PanelGroup, PanelItem, PanelRun, PanelSource, ScriptPanelSpec, Timeframe } from '@/lib/os/client'
-import { runScriptPanel } from '@/lib/os/client'
+import { runScriptPanel, saveScriptPanelLive } from '@/lib/os/client'
 
 type PanelCard = { label: string; value: number | string; fmt: PanelFmt; color?: string; sub?: string }
 const NAMED: Record<string, string> = { green: 'text-emerald-300', red: 'text-rose-300', amber: 'text-amber-300', blue: 'text-sky-300', muted: 'text-[#7c8aa5]' }
@@ -516,6 +516,12 @@ export function ScriptPanelRunner({ panel, asset, onPick, onEdit, onOpenTab }: {
     }
   }, [panel.id, asset])
   useEffect(() => { try { localStorage.setItem(ctlKey(panel.id), JSON.stringify({ tf: ctl.tf, source: ctl.source, otc: ctl.otc, inputs: ctl.inputs, filter: ctl.filter })) } catch { /* storage blocked */ } }, [ctl, panel.id])
+  // the controls ARE the panel's settings: push the timeframe chip + input values to the kernel (debounced) so strategies / bots reading this panel with MSL panels.* follow them
+  useEffect(() => {
+    if (!ctl.tf && !Object.keys(ctl.inputs).length) return
+    const t = setTimeout(() => { void saveScriptPanelLive(panel.id, { tf: ctl.tf, inputs: ctl.inputs }).catch(() => undefined) }, 700)
+    return () => clearTimeout(t)
+  }, [ctl.tf, ctl.inputs, panel.id])
   // a control change re-runs right away (the kernel result for the old settings is stale)
   const ctlSig = JSON.stringify([ctl.tf, ctl.source, ctl.otc, ctl.inputs])
   useEffect(() => { void load(true) }, [ctlSig, load])
@@ -529,7 +535,7 @@ export function ScriptPanelRunner({ panel, asset, onPick, onEdit, onOpenTab }: {
         <span className="font-mono text-[11px] font-bold uppercase tracking-wider text-cyan-300">{run?.title ?? panel.name}</span>
         <span className="font-mono text-[8.5px] text-[#4b5a72]">focus {asset}</span>
         <span className="ml-auto flex gap-1">
-          {(ctl.tf || ctl.source || ctl.otc !== undefined || Object.keys(ctl.inputs).length > 0) && <button type="button" onClick={() => setCtl(emptyControls())} className="rounded border border-[#2a3750] px-1.5 py-0.5 font-mono text-[8.5px] uppercase text-[#aab6cc] hover:border-cyan-500/50">reset controls</button>}
+          {(ctl.tf || ctl.source || ctl.otc !== undefined || Object.keys(ctl.inputs).length > 0) && <button type="button" onClick={() => { setCtl(emptyControls()); void saveScriptPanelLive(panel.id, { reset: true }).catch(() => undefined) }} className="rounded border border-[#2a3750] px-1.5 py-0.5 font-mono text-[8.5px] uppercase text-[#aab6cc] hover:border-cyan-500/50">reset controls</button>}
           <button type="button" onClick={() => void load(true)} className="rounded border border-[#2a3750] px-1.5 py-0.5 font-mono text-[8.5px] uppercase text-[#aab6cc] hover:border-cyan-500/50">refresh</button>
           {onEdit && <button type="button" onClick={() => onEdit(panel.id)} className="rounded border border-[#2a3750] px-1.5 py-0.5 font-mono text-[8.5px] uppercase text-[#aab6cc] hover:border-cyan-500/50">edit</button>}
         </span>
