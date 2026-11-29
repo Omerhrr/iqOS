@@ -76,7 +76,7 @@ import {
 } from '../analytics/metastrategy'
 import { BUILTIN_TV_SPECS } from './builtinTvSpecs'
 import { binanceDataBlock, binanceReaderScope } from './binancefeed'
-import { parseStrategyScript, evaluateStrategyScript, clearMslState, flattenStmts, listScriptInputs, sanitizeInputOverrides, type MslInputDecl, type MslInputValue, type MslEvalResult, type MslSourceRead, type MslSeriesCtx, type MslBarValue, type MslAst, setOtcFpReader, setRegimeBoardReader, type RegimeBoardLookup, type MslPanelOut } from '../analytics/strategylang'
+import { parseStrategyScript, evaluateStrategyScript, clearMslState, flattenStmts, listScriptInputs, sanitizeInputOverrides, type MslInputDecl, type MslInputValue, type MslEvalResult, type MslSourceRead, type MslSeriesCtx, type MslBarValue, type MslAst, setOtcFpReader, setRegimeBoardReader, setPanelReader, getPanelReader, type RegimeBoardLookup, type MslPanelOut } from '../analytics/strategylang'
 import { getStrategy } from '../strategies/builtin'
 import { directionBreakdown } from '../strategies/backtest'
 import { sharpeRatio } from '../analytics/quant'
@@ -2726,9 +2726,17 @@ export class MetaStrategyService {
     try { return fn() } finally { setRegimeBoardReader(null) }
   }
 
+  /** `panels.*` scope: while a script that mentions panels. runs, a saved Panel Builder panel is readable for THIS pair (live only). Saves/restores the previous reader so a nested panel evaluation cannot clear the outer one. */
+  private panelsScope<T>(asset: string, tf: string, script: string, fn: () => T): T {
+    if (!/\bpanels\./.test(script)) return fn()
+    const prev = getPanelReader()
+    setPanelReader({ asset, tf, read: (name, t) => this.ctx.use<import('./scriptpanel').ScriptPanelService>('scriptpanel').readFor(name, asset, t) })
+    try { return fn() } finally { setPanelReader(prev) }
+  }
+
   /** `otcfp.*` scope: while a script that mentions otcfp runs, the OTC footprint collector's tick buffer for THIS pair is readable through buildFootprint (same function as the panel). Memoised per call. */
   private otcfpScope<T>(asset: string, script: string, fn: () => T, tf = '1m'): T {
-    fn = ((inner) => () => this.regimeBoardScope(asset, tf, script, inner))(fn)
+    fn = ((inner) => () => this.panelsScope(asset, tf, script, () => this.regimeBoardScope(asset, tf, script, inner)))(fn)
     if (!/\botcfp\./.test(script)) return fn()
     let ticks: ReturnType<OtcFootprintService['ticksFor']> = []
     try { ticks = this.ctx.use<OtcFootprintService>('otcFootprint').ticksFor(asset) } catch { ticks = [] }

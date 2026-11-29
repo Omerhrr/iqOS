@@ -725,6 +725,7 @@ export type PanelItem = PanelPlace & (
   | { k: 'text'; text: string; color?: string; style: 'h' | 'p' | 'small' }
   | { k: 'series'; label: string; kind: 'spark' | 'bars' | 'line'; values: number[]; color?: string }
   | { k: 'gauge'; label: string; value: number; min: number; max: number; color?: string; sub?: string }
+  | { k: 'dial'; label: string; value: number; text: string; sub?: string }
   | { k: 'ladder'; label: string; labels: string[]; values: number[]; values2?: number[]; color?: string; color2?: string }
   | { k: 'candles'; label: string; o: number[]; h: number[]; l: number[]; c: number[]; overlays: { values: number[]; color?: string }[]; levels: { price: number; color?: string; text?: string }[] }
   | { k: 'button'; label: string; act: PanelAction; color?: string }

@@ -1,7 +1,7 @@
 // Starter scripts for the Script Panel editor (MSL `panel.*`, see analytics/strategylang.ts panelMethod).
 import type { PanelSource, Timeframe } from '@/lib/os/client'
 
-export interface PanelTemplate { id: string; label: string; tf: Timeframe; source: PanelSource; script: string }
+export interface PanelTemplate { id: string; label: string; tf: Timeframe; source: PanelSource; script: string; limit?: number }
 
 export const PANEL_TEMPLATES: PanelTemplate[] = [
   {
@@ -146,6 +146,103 @@ panel.ladder("Regime metrics", ["Score", "ADX", "In box %"], [regime.score(), re
 panel.text(regime.reason())
 panel.button("Open Regime tab", "tab", "regime")
 panel.button("Refresh", "refresh")
+`,
+  },
+  {
+    id: 'regime-tab-clone',
+    label: 'Regime tab clone (4 ranked lists, 7 tf chips)',
+    tf: '1m',
+    source: 'open',
+    limit: 250,
+    script: `# Regime tab clone: four ranked lists by regime, tf chips, filter box, OTC toggle, row = price + score + regime-specific stats.
+panel.title("Regime")
+panel.controls("tf", "otc", "filter")
+panel.tfs("30s", "1m", "2m", "5m", "15m", "30m", "1h")
+panel.layout("columns", 4)
+panel.limit(60)
+let k = regime.kind()
+let c = "muted"
+let nm = "Noise"
+let sb = "no direction and no box"
+if k == "trend-up"
+  c = "green"
+  nm = "Trending up"
+  sb = "steady climb, ADX and slope agree"
+elseif k == "trend-down"
+  c = "red"
+  nm = "Trending down"
+  sb = "steady fall, ADX and slope agree"
+elseif k == "ranging"
+  c = "blue"
+  nm = "Ranging"
+  sb = "swinging inside a tested box"
+end
+if k == "unreadable"
+  panel.hide()
+end
+panel.group(nm, c, sb)
+let bar = ohlc(-1)
+panel.col("Price", bar.close, "num")
+panel.col("Score", regime.score(), "bar", c)
+panel.col("Eff", regime.er(), "pct")
+panel.col("ADX", regime.adx(), "int")
+if k == "ranging"
+  panel.col("Crossed", regime.crossings(), "int")
+  panel.col("Box ATR", regime.rangeAtr(), "num")
+  panel.col("In box", regime.position(), "pct")
+elseif k == "noise"
+  panel.col("Flip", regime.flipRate(), "pct")
+else
+  panel.col("t", regime.tStat(), "num")
+  panel.col("R2", regime.r2(), "pct")
+end
+panel.detail(regime.reason())
+panel.sort(regime.score())
+`,
+  },
+  {
+    id: 'signal-tab-clone',
+    label: 'Signal tab clone (dial, readers, best pairs)',
+    tf: '1m',
+    source: 'best',
+    script: `# Signal tab clone: the clock, the call, expiry, the six readers, and a ranked board of pairs (Best pairs source).
+panel.title("Signal")
+panel.controls("tf", "source", "filter")
+panel.tfs("30s", "1m", "2m", "5m", "15m", "30m", "1h")
+panel.layout("stack")
+panel.limit(30)
+let act = signal.action()
+let ac = "amber"
+let al = "WAIT"
+if signal.buy()
+  ac = "green"
+  al = "BUY"
+elseif signal.sell()
+  ac = "red"
+  al = "SELL"
+end
+let hold = "none (wait)"
+if signal.hold() > 0
+  hold = join(signal.hold(), " bars / ", signal.holdMin(), " min")
+end
+panel.section("Clock")
+panel.dial("Signal", signal.needle(), al, join("regime ", signal.regime(), " (", signal.regimeScore(), ")"))
+panel.card("Call", al, "badge", ac, join("strength ", signal.strength()))
+panel.card("Suggested expiry", hold, "text", "blue")
+panel.card("Readers", join(signal.calls(), " call / ", signal.puts(), " put / ", signal.flats(), " flat"), "text", "muted")
+panel.section("Analysis")
+panel.ladder("Reader lean x strength", ["SMC", "Candle", "MRC", "Swing", "Technical", "Effort"], [signal.smcLean() * signal.smcStrength(), signal.candleLean() * signal.candleStrength(), signal.mrcLean() * signal.mrcStrength(), signal.swingLean() * signal.swingStrength(), signal.technicalLean() * signal.technicalStrength(), signal.effortLean() * signal.effortStrength()], "green")
+panel.text(join("Regime: ", signal.regime(), "  ADX ", signal.adx(), "  t ", signal.tStat(), "  in box ", signal.position()), "muted", "small")
+panel.button("Copy call", "copy", join(al, " ", signal.hold(), " bars"))
+panel.section("Best pairs")
+panel.group("Pairs", "blue", "ranked by signal strength")
+panel.col("Call", al, "badge", ac)
+panel.col("Needle", signal.needle(), "signed")
+panel.col("Strength", signal.strength(), "bar", ac)
+panel.col("Regime", signal.regime(), "text", "muted")
+panel.col("Hold", signal.hold(), "int")
+panel.rowbtn("Chart", "load")
+panel.sort(signal.strength())
 `,
   },
 ]

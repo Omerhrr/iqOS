@@ -717,6 +717,7 @@ export type MslPanelItem = MslPanelPlace & (
   | { k: 'text'; text: string; color?: string; style: 'h' | 'p' | 'small' }
   | { k: 'series'; label: string; kind: 'spark' | 'bars' | 'line'; values: number[]; color?: string }
   | { k: 'gauge'; label: string; value: number; min: number; max: number; color?: string; sub?: string }
+  | { k: 'dial'; label: string; value: number; text: string; sub?: string }
   | { k: 'ladder'; label: string; labels: string[]; values: number[]; values2?: number[]; color?: string; color2?: string }
   | { k: 'candles'; label: string; o: number[]; h: number[]; l: number[]; c: number[]; overlays: { values: number[]; color?: string }[]; levels: { price: number; color?: string; text?: string }[] }
   | { k: 'button'; label: string; act: MslPanelAction; color?: string }
@@ -6194,6 +6195,48 @@ function regimeBoardMethod(name: string, args: MslValue[], tfArg: string | undef
   }
 }
 
+/** `panels.*` - read what a SAVED Panel Builder panel shows for THIS pair (live only; the panel's script is evaluated for the pair, cached for its refresh window).
+ *   panels.ok("Panel")              1 when the panel exists and evaluates for this pair
+ *   panels.col("Panel", "Column")   the panel's table column value for this pair (a spark column returns its last point)
+ *   panels.card("Panel", "Label")   a stat tile / card this pair's run declared     panels.agg("Panel", "Label")   a cross-pair stat tile (over the panel's scanned pairs)
+ *   panels.shown("Panel")           0 when the panel's script hid this pair (panel.hide())    panels.group("Panel")   the table group this pair fell into
+ *   panels.sort("Panel")  panels.heat("Panel")  the sort / heat value     panels.call("Panel")  "call"|"put"|"none" and panels.conf("Panel") its call/put/confidence verdict
+ * A trailing tf string reads the panel at another timeframe (default = the panel's saved timeframe). A panel script cannot read panels (no nesting). */
+export interface PanelReadResult { ok: boolean; error?: string; hidden: boolean; cols: Record<string, number | string | number[]>; cards: Record<string, number | string>; aggs: Record<string, number>; group?: string; sort?: number; heat?: number; direction?: string; confidence?: number }
+export interface PanelReader { asset: string; tf: string; read: (panel: string, tf?: string) => PanelReadResult | null; nested?: boolean }
+let panelReader: PanelReader | null = null
+export function getPanelReader(): PanelReader | null { return panelReader }
+export function setPanelReader(r: PanelReader | null): void { panelReader = r }
+function panelsMethod(name: string, args: MslValue[], tfArg: string | undefined): MslValue {
+  const r = panelReader
+  if (!r) throw new MslRuntimeError('panels.*() reads a saved Panel Builder panel, which is not available here (live only: not in a backtest or replay)')
+  const known = ['ok', 'col', 'card', 'agg', 'shown', 'group', 'sort', 'heat', 'call', 'conf']
+  if (!known.includes(name)) throw new MslRuntimeError(`unknown panels method "panels.${name}(...)" - use ${known.join('/')}`)
+  const pn = String(args[0] ?? '')
+  if (!pn) throw new MslRuntimeError(`panels.${name}(): the first argument is the saved panel's name`)
+  let res: PanelReadResult | null
+  try { res = r.read(pn, tfArg) } catch (e) { if (name === 'ok') return false; throw e }
+  if (name === 'ok') return !!res && res.ok
+  if (!res || !res.ok) throw new MslRuntimeError(`panels.${name}("${pn}"): ${res?.error ?? 'no such saved panel'}`)
+  const pick = <T,>(m: Record<string, T>, what: string): T => {
+    const l = String(args[1] ?? '')
+    if (!(l in m)) throw new MslRuntimeError(`panels.${name}("${pn}", "${l}"): no ${what} with that label${Object.keys(m).length ? ` - this panel has: ${Object.keys(m).slice(0, 12).join(', ')}` : ' (the panel declares none for this pair)'}`)
+    return m[l]
+  }
+  switch (name) {
+    case 'col': { const v = pick(res.cols, 'column'); return Array.isArray(v) ? (v.length ? v[v.length - 1] : NaN) : v }
+    case 'card': return pick(res.cards, 'card')
+    case 'agg': return pick(res.aggs, 'cross-pair tile')
+    case 'shown': return !res.hidden
+    case 'group': return res.group ?? ''
+    case 'sort': return res.sort ?? NaN
+    case 'heat': return res.heat ?? NaN
+    case 'call': return res.direction ?? 'none'
+    case 'conf': return res.confidence ?? 0
+    default: return 0
+  }
+}
+
 /** `otcfp.*` - the OTC VELOCITY FOOTPRINT panel (analytics/otcfootprint.ts buildFootprint, the same function the panel's /otc_footprint route runs) as MSL reads. LIVE ONLY: it reads the OTC tick buffer the footprint collector records
  * (sidecar 100ms prints), so it works on OTC pairs the collector has ticks for and fails closed in a backtest / replay. `minutes` = the window (the panel's selector, default 30), `bucketSec` = the bar length (default 60).
  *   otcfp.summary([minutes], [bucketSec])  the panel's header: ok, signal ("call"|"put"|"none"), score (0-100, the "CALL 67"), netDelta (up-ticks minus down-ticks), ratio (avg speed ratio, >1 = up faster), poc (dominant point of control), up, dn, buckets, cadenceMs, source, note
@@ -6507,6 +6550,13 @@ function evalExpr(e: Expr, env: Record<string, MslValue>, ctx: EvalEnv): MslValu
         const args = e.args.map((a) => evalExpr(a, env, ctx))
         const tf = args.length && typeof args[args.length - 1] === 'string' && !['trend-up', 'trend-down', 'ranging', 'noise'].includes(args[args.length - 1] as string) ? (args.pop() as string) : undefined
         return regimeBoardMethod(e.name, args, tf)
+      }
+      // `panels.col("Regime tab", "Score")` - read a saved Panel Builder panel for this pair (live only, see panelsMethod above).
+      if (e.obj.t === 'ident' && e.obj.name === 'panels' && !(e.obj.name in env)) {
+        const args = e.args.map((a) => evalExpr(a, env, ctx))
+        const minArgs = e.name === 'col' || e.name === 'card' || e.name === 'agg' ? 2 : 1
+        const tf = args.length > minArgs && typeof args[args.length - 1] === 'string' && /^\d{1,3}[smhd]$/.test(args[args.length - 1] as string) ? (args.pop() as string) : undefined
+        return panelsMethod(e.name, args, tf)
       }
       // `otcfp.summary()` / `otcfp.bucket(back)` - the OTC Velocity Footprint panel as reads (live only, see otcfpMethod).
       if (e.obj.t === 'ident' && e.obj.name === 'otcfp' && !(e.obj.name in env)) {
@@ -7450,6 +7500,7 @@ function panelMethod(name: string, args: MslValue[], ctx: EvalEnv): MslValue {
     case 'card': push({ k: 'card', ...place(), label: label(0), value: scalar(1), fmt: fmt(2, typeof scalar(1) === 'string' ? 'text' : 'num', PANEL_FMT.filter((x) => x !== 'spark')), color: color(3), sub: args[4] === undefined ? undefined : String(args[4]).slice(0, 80) }); return 1
     case 'text': { const st = args[2]; push({ k: 'text', ...place(), text: String(args[0] ?? '').slice(0, 200), color: color(1), style: st === 'h' || st === 'small' ? st : 'p' }); return 1 }
     case 'spark': case 'bars': case 'line': push({ k: 'series', ...place(), label: label(0), kind: name, values: nums(1), color: color(2) }); return 1
+    case 'dial': push({ k: 'dial', ...place(), label: label(0), value: Math.max(-100, Math.min(100, num(1))), text: String(args[2] ?? '').slice(0, 12), sub: args[3] === undefined ? undefined : String(args[3]).slice(0, 80) }); return 1
     case 'gauge': push({ k: 'gauge', ...place(), label: label(0), value: num(1), min: num(2), max: num(3), color: color(4), sub: args[5] === undefined ? undefined : String(args[5]).slice(0, 80) }); return 1
     case 'ladder': {
       const labels = strs(1, 40); const values = nums(2, 40)
@@ -7480,7 +7531,7 @@ function panelMethod(name: string, args: MslValue[], ctx: EvalEnv): MslValue {
       c.levels.push({ price: num(0), color: color(1), text: args[2] === undefined ? undefined : String(args[2]).slice(0, 20) }); return 1
     }
     case 'button': push({ k: 'button', ...place(), label: label(0), act: action(1), color: color(4) }); return 1
-    default: throw new MslRuntimeError(`unknown panel method "panel.${name}(...)" - use title/col/sort/hide/group/detail/heat/heatscale/agg/rowbtn/layout/limit/controls/tfs/section/tab/card/text/spark/bars/line/gauge/ladder/candles/level/button`)
+    default: throw new MslRuntimeError(`unknown panel method "panel.${name}(...)" - use title/col/sort/hide/group/detail/heat/heatscale/agg/rowbtn/layout/limit/controls/tfs/section/tab/card/text/spark/bars/line/gauge/ladder/candles/level/button/dial`)
   }
 }
 

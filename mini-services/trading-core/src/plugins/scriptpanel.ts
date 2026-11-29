@@ -6,6 +6,7 @@
 // namespace and source a trading script can read, a panel can read), cache each result for the panel's refresh interval, and return rows, tiles, notes and charts.
 // Nothing here trades. Closed candles + live reads only, same contract as a script's dry run.
 
+import type { PanelReadResult } from '../analytics/strategylang'
 import { mkdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import type { KernelContext, Plugin } from '../kernel'
@@ -99,7 +100,7 @@ export interface PanelRunResult {
 }
 
 const MAX_PANELS = 40
-const MAX_LIMIT = 80
+const MAX_LIMIT = 250
 const RUN_BUDGET_MS = 8_000
 const HISTORY_CAP = 120
 const ALL_TFS_UI = ['30s', '1m', '2m', '5m', '15m', '30m', '1h']
@@ -191,6 +192,41 @@ export class ScriptPanelService {
     const had = this.panels.delete(id)
     if (had) this.persist()
     return had
+  }
+
+  /** `panels.*` reads (MSL): what a SAVED panel shows for ONE pair - the panel's script evaluated for that pair at its saved (or a given) timeframe, with the saved inputs, cached for the panel's refresh window. No nesting: a panel script cannot read panels. */
+  private readNest = 0
+  readFor(nameOrId: string, asset: string, tf?: string): PanelReadResult | null {
+    if (this.readNest > 0) throw new Error('panels.*() cannot be used inside a panel script (panels do not read panels)')
+    const q = nameOrId.trim().toLowerCase()
+    const saved = [...this.panels.values()].find((p) => p.id.toLowerCase() === q || p.name.trim().toLowerCase() === q)
+    if (!saved) return { ok: false, error: `no saved panel "${nameOrId}" (saved: ${[...this.panels.values()].map((p) => p.name).slice(0, 10).join(', ') || 'none'})`, hidden: false, cols: {}, cards: {}, aggs: {} }
+    const useTf = (tf && (ALL_TIMEFRAMES as string[]).includes(tf) ? tf : saved.tf) as Timeframe
+    const declRes = listScriptInputs(saved.script)
+    if (!declRes.ok) return { ok: false, error: declRes.error, hidden: false, cols: {}, cards: {}, aggs: {} }
+    const inputs = sanitizeInputOverrides(declRes.inputs, { ...saved.inputs }).values
+    const sig = hashStr(saved.script + '|' + JSON.stringify(inputs))
+    const key = `${sig}|${asset}|${useTf}`
+    const ttl = Math.max(5, saved.refreshSec) * 1000
+    let hit = this.cache.get(key)
+    if (!hit || Date.now() - hit.ts >= ttl) {
+      const meta = this.ctx.use<MetaStrategyService>('metaStrategy')
+      let res: Evaluated['res']
+      this.readNest++
+      try { res = meta.testScript(saved.script, asset, useTf, inputs, saved.id.startsWith('panel:') ? saved.id : 'draft') } catch (err) { res = { ok: false, error: err instanceof Error ? err.message : String(err) } } finally { this.readNest-- }
+      hit = { ts: Date.now(), res }
+      this.cache.set(key, hit)
+    }
+    const res = hit.res
+    if (!res.ok) return { ok: false, error: res.error ?? 'the panel script failed for this pair', hidden: false, cols: {}, cards: {}, aggs: {} }
+    const pn = res.panel
+    const cols: PanelReadResult['cols'] = {}
+    for (const c of pn?.cols ?? []) if (!(c.label in cols)) cols[c.label] = c.value as number | string | number[]
+    const cards: PanelReadResult['cards'] = {}
+    for (const it of pn?.items ?? []) if (it.k === 'card' && !(it.label in cards)) cards[it.label] = it.value
+    const aggs: PanelReadResult['aggs'] = {}
+    for (const a of pn?.aggs ?? []) aggs[a.label] = a.value
+    return { ok: true, hidden: !!pn?.hide, cols, cards, aggs, group: pn?.group?.name, sort: pn?.sort?.value, heat: pn?.heat?.value, direction: res.direction ?? 'none', confidence: res.confidence ?? 0 }
   }
 
   /** Resolve the tickers a panel scans (open pairs only). */

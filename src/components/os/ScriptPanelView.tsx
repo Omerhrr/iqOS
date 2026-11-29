@@ -105,6 +105,35 @@ function Gauge({ g }: { g: Extract<PanelItem, { k: 'gauge' }> }) {
   )
 }
 
+function Dial({ d }: { d: Extract<PanelItem, { k: 'dial' }> }) {
+  // half-dial like the Signal tab clock: SELL arc left (-100..-30), WAIT arc top (-30..30), BUY arc right (30..100); the needle ticks in steps
+  const R = 44, cx = 60, cy = 56
+  const ang = (v: number) => Math.PI * (1 - (v + 100) / 200)
+  const pt = (v: number, r = R) => `${(cx + r * Math.cos(ang(v))).toFixed(2)},${(cy - r * Math.sin(ang(v))).toFixed(2)}`
+  const arc = (a: number, b: number, col: string) => <path d={`M${pt(a)} A${R},${R} 0 0 1 ${pt(b)}`} fill="none" stroke={col} strokeWidth={8} opacity={0.85} />
+  const stepped = Math.round(d.value / 5) * 5
+  const rot = -90 + ((stepped + 100) / 200) * 180
+  const t = d.text.toUpperCase()
+  const tone = t === 'BUY' ? 'text-emerald-300' : t === 'SELL' ? 'text-rose-300' : 'text-amber-300'
+  return (
+    <div className="min-w-[170px] flex-1 rounded border border-[#1c2739] bg-[#080d16] px-2.5 py-1.5">
+      <div className="font-mono text-[8.5px] uppercase tracking-wider text-[#4b5a72]">{d.label}</div>
+      <svg viewBox="0 0 120 66" className="mx-auto block h-auto w-[170px]">
+        {arc(-100, -31, '#fb7185')}{arc(-29, 29, '#fbbf24')}{arc(31, 100, '#34d399')}
+        <g style={{ transform: `rotate(${rot}deg)`, transformOrigin: `${cx}px ${cy}px`, transition: 'transform 0.35s steps(6, end)' }}>
+          <line x1={cx} y1={cy} x2={cx} y2={cy - R + 6} stroke="#e8eef8" strokeWidth={2} strokeLinecap="round" />
+        </g>
+        <circle cx={cx} cy={cy} r={3.5} fill="#e8eef8" />
+        <text x={cx - R} y={cy + 8} textAnchor="middle" fontSize={7} fill="#4b5a72">SELL</text>
+        <text x={cx} y={cy - R - 6} textAnchor="middle" fontSize={7} fill="#4b5a72">WAIT</text>
+        <text x={cx + R} y={cy + 8} textAnchor="middle" fontSize={7} fill="#4b5a72">BUY</text>
+      </svg>
+      <div className="text-center font-mono"><span className={`text-[15px] font-bold ${tone}`}>{t || '-'}</span><span className="ml-2 text-[11px] text-[#aab6cc]">{d.value > 0 ? '+' : ''}{Math.round(d.value)}</span></div>
+      {d.sub && <div className="text-center font-mono text-[8.5px] text-[#7c8aa5]">{d.sub}</div>}
+    </div>
+  )
+}
+
 function Ladder({ l }: { l: Extract<PanelItem, { k: 'ladder' }> }) {
   const two = !!l.values2
   const max = Math.max(1e-9, ...l.values.map((v) => Math.abs(v) || 0), ...(l.values2 ?? []).map((v) => Math.abs(v) || 0))
@@ -389,10 +418,10 @@ export function PanelViewer({ run, ctl, onCtl, onPick, onOpenTab, onRefresh }: {
     let i = 0
     while (i < items.length) {
       const it = items[i]
-      if (it.k === 'card' || it.k === 'gauge') {
+      if (it.k === 'card' || it.k === 'gauge' || it.k === 'dial') {
         const row: PanelItem[] = []
-        while (i < items.length && (items[i].k === 'card' || items[i].k === 'gauge')) row.push(items[i++])
-        out.push(<div key={'t' + i} className="flex flex-wrap gap-1.5">{row.map((r, k) => (r.k === 'card' ? <Tile key={k} c={r} /> : r.k === 'gauge' ? <Gauge key={k} g={r} /> : null))}</div>)
+        while (i < items.length && (items[i].k === 'card' || items[i].k === 'gauge' || items[i].k === 'dial')) row.push(items[i++])
+        out.push(<div key={'t' + i} className="flex flex-wrap gap-1.5">{row.map((r, k) => (r.k === 'card' ? <Tile key={k} c={r} /> : r.k === 'gauge' ? <Gauge key={k} g={r} /> : r.k === 'dial' ? <Dial key={k} d={r} /> : null))}</div>)
       } else if (it.k === 'series') {
         const row: PanelItem[] = []
         while (i < items.length && items[i].k === 'series') row.push(items[i++])

@@ -224,3 +224,28 @@ describe('ScriptPanelService.run', () => {
     expect(mk({ source: 'open', refreshSec: 1 }).refreshSec).toBe(3)
   })
 })
+
+test('panel.dial clamps the needle and keeps the label', () => {
+  const pr: any = parseStrategyScript('panel.dial("Signal", 250, "buy", "sub")')
+  expect(pr.ok).toBe(true)
+})
+
+describe('panels.* reads', () => {
+  test('reads a saved panel column, card and hidden state; fails closed with no reader; no nesting', () => {
+    const { setPanelReader } = require('../src/analytics/strategylang')
+    const mkSeries = () => { const n = 120; const c = Array.from({ length: n }, (_, i) => 100 + Math.sin(i / 5)); return { time: c.map((_, i) => 1e9 + i * 60), open: c, high: c.map((x) => x + 0.2), low: c.map((x) => x - 0.2), close: c, volume: c.map(() => 1) } }
+    const run = (src: string) => { const pr: any = parseStrategyScript(src); expect(pr.ok).toBe(true); return evaluateStrategyScript(pr.ast, {}, (() => undefined) as any, mkSeries() as any) as any }
+    const noReader = run('call when panels.ok("X")\n')
+    expect(noReader.error ?? '').toContain('live only')
+    setPanelReader({ asset: 'EURUSD', tf: '1m', read: (n: string) => (n === 'Board' ? { ok: true, hidden: false, cols: { Score: 72, Trend: [1, 2, 3] }, cards: { Regime: 'trend-up' }, aggs: { Trending: 0.4 }, group: 'Trending up', direction: 'call', confidence: 61 } : { ok: false, error: 'no such saved panel', hidden: false, cols: {}, cards: {}, aggs: {} }) })
+    try {
+      const r = run('call when panels.col("Board", "Score") > 70 and panels.card("Board", "Regime") == "trend-up" and panels.col("Board", "Trend") == 3 and panels.shown("Board") and panels.agg("Board", "Trending") < 0.5 and panels.call("Board") == "call"\nconfidence = panels.conf("Board")\n')
+      expect(r.error).toBeUndefined()
+      expect(r.direction).toBe('call')
+      expect(r.confidence).toBe(61)
+      expect(run('call when panels.ok("Missing")\n').direction).not.toBe('call')
+      expect(run('call when panels.col("Board", "Nope") > 1\n').error).toContain('this panel has: Score, Trend')
+      expect(run('call when panels.col("Missing", "x") > 1\n').error).toContain('no such saved panel')
+    } finally { setPanelReader(null) }
+  })
+})

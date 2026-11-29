@@ -104,7 +104,7 @@ export default function ScriptPanelTab({ asset, onChanged, onPick, editId, onOpe
             <select className={field} value={draft.tf} onChange={(e) => set('tf', e.target.value as Timeframe)}>{TFS.map((t) => <option key={t}>{t}</option>)}</select></label>
           <label className="flex flex-col gap-0.5"><span className={label}>Pairs</span>
             <select className={field} value={draft.source} onChange={(e) => set('source', e.target.value as PanelSource)}>{SOURCES.map((s) => <option key={s.id} value={s.id}>{s.label}</option>)}</select></label>
-          {draft.source !== 'current' && <label className="flex flex-col gap-0.5"><span className={label}>Max pairs</span><input type="number" min={1} max={80} className={`${field} w-16`} value={draft.limit} onChange={(e) => set('limit', Number(e.target.value))} /></label>}
+          {draft.source !== 'current' && <label className="flex flex-col gap-0.5"><span className={label}>Max pairs</span><input type="number" min={1} max={250} className={`${field} w-16`} value={draft.limit} onChange={(e) => set('limit', Number(e.target.value))} /></label>}
           {draft.source === 'open' && <label className="flex flex-col gap-0.5"><span className={label}>Category</span><input className={`${field} w-24`} value={draft.category} onChange={(e) => set('category', e.target.value || 'all')} placeholder="all" /></label>}
           {draft.source !== 'current' && <label className="flex items-center gap-1 pb-1 font-mono text-[9.5px] text-[#aab6cc]"><input type="checkbox" checked={draft.includeOtc} onChange={(e) => set('includeOtc', e.target.checked)} />include OTC</label>}
           <label className="flex flex-col gap-0.5"><span className={label}>Refresh (s)</span><input type="number" min={3} max={600} className={`${field} w-16`} value={draft.refreshSec} onChange={(e) => set('refreshSec', Number(e.target.value))} /></label>
@@ -117,7 +117,7 @@ export default function ScriptPanelTab({ asset, onChanged, onPick, editId, onOpe
         )}
         <div className="flex flex-wrap items-center gap-2">
           <span className={label}>Starter</span>
-          <select className={field} value="" onChange={(e) => { const t = PANEL_TEMPLATES.find((x) => x.id === e.target.value); if (t) setDraft((d) => ({ ...d, script: t.script, tf: t.tf, source: t.source, name: d.id ? d.name : t.label.split(' (')[0] })) }}>
+          <select className={field} value="" onChange={(e) => { const t = PANEL_TEMPLATES.find((x) => x.id === e.target.value); if (t) setDraft((d) => ({ ...d, script: t.script, tf: t.tf, source: t.source, name: d.id ? d.name : t.label.split(' (')[0], ...(t.limit ? { limit: t.limit } : {}) })) }}>
             <option value="">load a template...</option>
             {PANEL_TEMPLATES.map((t) => <option key={t.id} value={t.id}>{t.label}</option>)}
           </select>
