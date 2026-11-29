@@ -1,6 +1,6 @@
 import { NextRequest, NextResponse } from 'next/server'
 import { chatComplete, enabledProviders, type ChatMessage } from '@/lib/llm'
-import { AI_LEARNING_AGENT_KNOWLEDGE, AI_TRADER_KNOWLEDGE, META_STRATEGY_MSL_KNOWLEDGE, MSL_RAW_PRIMITIVES_KNOWLEDGE, MSL_MODEL_NAMESPACES_KNOWLEDGE, BRAIN_TRADER_KNOWLEDGE } from '@/lib/copilotKnowledge'
+import { AI_LEARNING_AGENT_KNOWLEDGE, AI_TRADER_KNOWLEDGE, META_STRATEGY_MSL_KNOWLEDGE, MSL_RAW_PRIMITIVES_KNOWLEDGE, MSL_MODEL_NAMESPACES_KNOWLEDGE, BRAIN_TRADER_KNOWLEDGE, SCRIPT_PANEL_KNOWLEDGE } from '@/lib/copilotKnowledge'
 
 // IQAIR//OS - Copilot v2: a streaming agent harness.
 // The LLM drives the trading-core kernel through a 20-tool loop and the run is
@@ -2430,6 +2430,65 @@ const TOOLS: ToolSpec[] = [
     run: (a) => corePost('/meta_strategy_delete', { id: String(a.id) }),
   },
   {
+    name: 'script_panel_list',
+    description:
+      'List every saved Script Panel (a dock tab built from an MSL script that uses panel.*): id ("panel:<slug>"), name, the full script, tf, source (current|open|best|list), category, limit, pairs, includeOtc, inputs, refreshSec, tab (shown as a dock tab) and updatedAt. Call this before editing or deleting a panel, and to read an existing panel\'s script. See the SCRIPT PANELS knowledge block for the panel.* language.',
+    args: '{}',
+    run: () => coreGet('/script_panels'),
+  },
+  {
+    name: 'script_panel_preview',
+    description:
+      'Run a panel script WITHOUT saving it and get the real result back: {ok, title, groups[] (each: name, columns[], rows[] with asset, dir, conf, cells{label:{value,fmt,color}}, detail[]), aggs[] (cross-pair tiles), items[] (focus widgets: card/text/series/gauge/ladder/candles/button with sec/tab), heat, controls, tfs, inputs, scanned, evaluated, hidden, failed, errors[], truncated, ms} or {ok:false, error} with the script\'s own error (line-numbered). ALWAYS call this on a new or changed panel script before script_panel_save, read the rows/tiles back to check they say what the user asked for, and fix any error. Args: script (MSL using panel.*), asset (the focus pair for tiles/notes/charts - default the user\'s chart pair, e.g. EURUSD), tf, source (current|open|best|list; default current), category (source open; default all), limit (pairs scanned, 1-80, default 30 - use a small limit like 10 while previewing), pairs[] (source list), includeOtc (default true), inputs ({name: value} overrides for the script\'s `input` lines), name. Panels are display only and never place trades; they support groups, heatmaps, agg tiles, gauges, ladders, candles, sections/tabs, live controls and safe buttons (load pair, open tab, copy, refresh, set input) - see SCRIPT PANELS knowledge.',
+    args: '{"script": "panel.title(\\"Regime scan\\")\\npanel.col(\\"Regime\\", regime.kind(), \\"badge\\", \\"blue\\")\\npanel.col(\\"ADX\\", regime.adx(), \\"int\\")\\npanel.sort(regime.adx())", "asset": "EURUSD", "tf": "1m", "source": "open", "limit": 10}',
+    run: (a) =>
+      corePost('/script_panel_run', {
+        name: a.name,
+        script: String(a.script ?? ''),
+        asset: String(a.asset ?? 'EURUSD'),
+        tf: String(a.tf ?? '1m'),
+        source: a.source,
+        category: a.category,
+        limit: a.limit,
+        pairs: a.pairs,
+        includeOtc: a.includeOtc,
+        inputs: a.inputs,
+      }),
+  },
+  {
+    name: 'script_panel_run',
+    description: 'Run a SAVED Script Panel by id (from script_panel_list) and return the same result shape as script_panel_preview - use it to read what a panel currently shows ("what does my regime scanner say?") or to answer questions from a panel\'s rows. asset = the focus pair for the panel\'s tiles/notes/charts (default the user\'s chart pair). force=true bypasses the refresh cache.',
+    args: '{"id": "panel:abc123", "asset": "EURUSD"}',
+    run: (a) => coreGet(`/script_panel_run?id=${encodeURIComponent(String(a.id ?? ''))}&asset=${encodeURIComponent(String(a.asset ?? 'EURUSD'))}${a.force ? '&force=1' : ''}`),
+  },
+  {
+    name: 'script_panel_save',
+    description:
+      'Create or update a Script Panel; with tab=true (default) it appears immediately as its own tab in the bottom dock (the user may need to look at the tab row). Test it with script_panel_preview FIRST. Omit id to create, pass an existing id (from script_panel_list) to overwrite it. Fields: name (<=40 chars), script (MSL using panel.*), tf, source (current|open|best|list), category, limit (1-80), pairs[], includeOtc, inputs, refreshSec (3-600), tab. Display only - saving a panel never trades or arms anything, so no deployment confirmation is needed, but tell the user the panel name and what it shows. Returns {ok, panel}.',
+    args: '{"name": "Regime scanner", "script": "panel.title(\\"Regime scanner\\")\\npanel.col(\\"Regime\\", regime.kind(), \\"badge\\", \\"blue\\")", "tf": "1m", "source": "open", "limit": 30, "tab": true}',
+    run: (a) =>
+      corePost('/script_panel_save', {
+        id: a.id,
+        name: a.name,
+        script: String(a.script ?? ''),
+        tf: a.tf,
+        source: a.source,
+        category: a.category,
+        limit: a.limit,
+        pairs: a.pairs,
+        includeOtc: a.includeOtc,
+        inputs: a.inputs,
+        refreshSec: a.refreshSec,
+        tab: a.tab,
+      }),
+  },
+  {
+    name: 'script_panel_delete',
+    description: 'Delete a saved Script Panel by id (its dock tab disappears). Confirm with the user in plain words first - name the panel - because the script is lost.',
+    args: '{"id": "panel:abc123"}',
+    run: (a) => corePost('/script_panel_delete', { id: String(a.id ?? '') }),
+  },
+  {
     name: 'meta_source_code',
     description:
       'View the ACTUAL TypeScript source of one of Meta Trader\'s built-in signal sources (the pickXxx() method on the kernel\'s MetaTraderService that implements it): ids meta-strategy, oracle, accute, smc, renko-smc, renko-smc-majority, and every smc-<KIND> (e.g. smc-FVG, smc-BOS - all 15 share the ONE pickSmc() method, which dispatches on kind internally, so viewing/editing any smc-<KIND> id shows/edits the exact same code as plain "smc"). This is DIFFERENT from a saved Meta-Strategy spec (that\'s data in meta_strategy_list) - these are hardcoded dispatcher methods in metatrader.ts, real compiled logic, not a spec. Returns {source, method} - method is the actual method name that was read (useful to confirm which shared method you are about to touch before editing it).',
@@ -2500,6 +2559,7 @@ SYNTHETIC-DATA TRAP: asset_sweep rows carry liveDataPct - the % of the tested wi
 - ${META_STRATEGY_MSL_KNOWLEDGE}
 - ${MSL_RAW_PRIMITIVES_KNOWLEDGE}
 - ${MSL_MODEL_NAMESPACES_KNOWLEDGE}
+- ${SCRIPT_PANEL_KNOWLEDGE}
 - ${BRAIN_TRADER_KNOWLEDGE}
 - When the user asks to be notified/watch an instrument ("alert me when...", "let me know if..."), create an alert rule with alert_rule_create and confirm the trigger in plain words. NEVER use alert rules to trade - they only notify.
 - NEVER promise profits. Always frame outputs as probabilistic analysis, not certainty.

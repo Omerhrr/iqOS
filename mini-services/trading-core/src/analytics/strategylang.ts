@@ -552,6 +552,7 @@ export interface EvalEnv {
   varRec?: { committed: Map<string, PV>; pending: Map<string, PV> }
   draws?: MslDraw[]
   drawKeys?: Set<string>
+  panel?: MslPanelOut
   positions?: MslPosView[]
   posUpdates?: Map<number, Record<string, number>>
   exits?: { id: number; frac: number }[]
@@ -691,6 +692,8 @@ export interface MslEvalResult {
   error?: string
   /** `draw.*` output of this evaluation (chart overlays), deduplicated */
   draws?: MslDraw[]
+  /** `panel.*` output of this evaluation (dock-panel row / tiles / notes / mini charts); absent when the script never calls panel.* */
+  panel?: MslPanelOut
   /** managed-trade directives evaluated at entry when a side fired (`pos.stop = ...` etc.) */
   entry?: { stop?: number; target?: number; trail?: number; breakeven?: number; size?: number; max?: number }
   /** per-open-position level updates (`pos.stop = ...` re-evaluated on each later bar) and exit orders (`exit when ...`) */
@@ -700,6 +703,46 @@ export interface MslEvalResult {
 
 /** One open managed position as a script sees it through `pos.*` (see backtestMslManaged). */
 export interface MslPosView { id: number; dir: 1 | -1; entry: number; bars: number; best: number; worst: number; left: number; stop: number; target: number; trail: number; size: number; initStop: number; breakeven?: number }
+
+/** `panel.*` output (see panelMethod): what a script wants shown in a dock panel. One evaluation = one pair. Per-pair parts: `cols` (that pair's table row), `group` (which list it joins), `detail` (expandable row lines), `heat` (its heatmap cell), `aggs` (its contribution to cross-pair stats), `sort`/`hide`.
+ * Focus-pair parts (the pair on the user's chart): `items` (tiles, notes, charts, gauges, ladders, candles, buttons) plus `layout`/`limit`/`controls`/`tfs`. */
+export type MslPanelFmt = 'num' | 'int' | 'pct' | 'signed' | 'text' | 'badge' | 'bar' | 'dir' | 'spark' | 'button'
+/** a SAFE panel button action: navigation / clipboard / re-run / set one of the script's own inputs. Nothing here touches money, orders or trader config. */
+export interface MslPanelAction { do: 'load' | 'tab' | 'copy' | 'refresh' | 'set'; a?: string; b?: string | number }
+export interface MslPanelBtn { text: string; act: MslPanelAction; color?: string }
+export interface MslPanelCell { label: string; value: number | string | number[]; fmt: MslPanelFmt; color?: string; btns?: MslPanelBtn[] }
+export interface MslPanelPlace { sec?: string; tab?: string }
+export type MslPanelItem = MslPanelPlace & (
+  | { k: 'card'; label: string; value: number | string; fmt: MslPanelFmt; color?: string; sub?: string }
+  | { k: 'text'; text: string; color?: string; style: 'h' | 'p' | 'small' }
+  | { k: 'series'; label: string; kind: 'spark' | 'bars' | 'line'; values: number[]; color?: string }
+  | { k: 'gauge'; label: string; value: number; min: number; max: number; color?: string; sub?: string }
+  | { k: 'ladder'; label: string; labels: string[]; values: number[]; values2?: number[]; color?: string; color2?: string }
+  | { k: 'candles'; label: string; o: number[]; h: number[]; l: number[]; c: number[]; overlays: { values: number[]; color?: string }[]; levels: { price: number; color?: string; text?: string }[] }
+  | { k: 'button'; label: string; act: MslPanelAction; color?: string }
+)
+export type MslPanelAggFn = 'count' | 'sum' | 'avg' | 'min' | 'max' | 'pct'
+export interface MslPanelAgg { label: string; value: number; fn: MslPanelAggFn; fmt: MslPanelFmt; color?: string }
+export interface MslPanelOut {
+  title?: string
+  cols: MslPanelCell[]
+  sort?: { value: number; dir: 'asc' | 'desc' }
+  hide?: boolean
+  group?: { name: string; color?: string; sub?: string }
+  detail: string[]
+  heat?: { value: number; text?: string; color?: string }
+  heatScale?: { lo: number; hi: number }
+  aggs: MslPanelAgg[]
+  items: MslPanelItem[]
+  secs: { name: string; closed: boolean }[]
+  layout?: { mode: 'stack' | 'columns' | 'tabs'; n?: number }
+  limit?: number
+  controls?: string[]
+  tfs?: string[]
+  /** the placement the NEXT item gets (set by panel.section / panel.tab) */
+  cur: MslPanelPlace
+}
+export function emptyPanelOut(): MslPanelOut { return { cols: [], detail: [], aggs: [], items: [], secs: [], cur: {} } }
 
 export type MslDrawKind = 'line' | 'hline' | 'zone' | 'label' | 'marker'
 export interface MslDraw { kind: MslDrawKind; p1?: number; t1?: number; b1?: number; p2?: number; t2?: number; b2?: number; top?: number; bottom?: number; text?: string; color?: string; style?: string }
@@ -6584,6 +6627,9 @@ function evalExpr(e: Expr, env: Record<string, MslValue>, ctx: EvalEnv): MslValu
         const tf = args.length && typeof args[args.length - 1] === 'string' ? (args.pop() as string) : undefined
         return e.obj.name === 'sw' ? swMethod(e.name, args, ctx, tf) : ew2Method(e.name, args, ctx, tf)
       }
+      if (e.obj.t === 'ident' && e.obj.name === 'panel' && !(e.obj.name in env)) {
+        return panelMethod(e.name, e.args.map((a) => evalExpr(a, env, ctx)), ctx)
+      }
       if (e.obj.t === 'ident' && e.obj.name === 'draw' && !(e.obj.name in env)) {
         return drawMethod(e.name, e.args.map((a) => evalExpr(a, env, ctx)), ctx)
       }
@@ -6900,6 +6946,19 @@ function evalExpr(e: Expr, env: Record<string, MslValue>, ctx: EvalEnv): MslValu
           if (isSeriesValue(a0)) return a0.values.length
           if (isMapValue(a0)) return Object.keys(a0.fields).length
           throw new MslRuntimeError('len(x) needs an array, a map or a series')
+        }
+        case 'join': {
+          // join("held ", regime.age(), " bars") - builds a string for panel.text / panel.card sub text and string compares. Numbers print to at most 2 decimals, booleans as yes/no, series as their last value.
+          let out = ''
+          for (const a of args) {
+            let v: unknown = a
+            if (isSeriesValue(a)) v = a.values.length ? a.values[a.values.length - 1] : NaN
+            if (typeof v === 'number') out += Number.isFinite(v) ? String(Math.round(v * 100) / 100) : '-'
+            else if (typeof v === 'boolean') out += v ? 'yes' : 'no'
+            else if (typeof v === 'string') out += v
+            else throw new MslRuntimeError('join() takes numbers, strings, booleans or series (read one field of a composite value)')
+          }
+          return out.slice(0, 200)
         }
         case 'array': {
           const n = args.length ? Math.trunc(asNum(args[0])) : 0
@@ -7259,8 +7318,173 @@ function arrayMethod(name: string, args: MslValue[], a: MslArrayValue, ctx: Eval
 }
 
 const DRAW_COLOR = /^(#[0-9a-fA-F]{3,8}|[a-zA-Z]{3,20})$/
-/** `draw.*` - chart overlays from a script. barsAgo 0 = the latest closed bar. A NaN/missing coordinate silently draws nothing (so a missing swing never errors).
- * line(p1, barsAgo1, p2, barsAgo2 [, color [, text [, "right"]]]) / hline(price [, color [, text]]) / zone(top, bottom, barsAgoFrom [, barsAgoTo [, color [, text]]]) / label(price, barsAgo, text [, color]) / marker(barsAgo, "up"|"down" [, color [, text]]) */
+/** `panel.*` - build a DOCK PANEL from a script. Nothing here trades: a panel script declares what to show, and the Panel tab renders it for every pair the panel scans (tables, heatmap, cross-pair stats) plus the focus pair (tiles, charts, ladders, candles, buttons).
+ * Colors: "green" "red" "amber" "blue" "muted" or any #hex. Formats (fmt): "num" "int" "pct" (0.25 -> 25%) "signed" "text" "badge" (colored pill) "bar" (0..100 gauge bar) "dir" ("call"/"put"/"none" arrow) "spark" (a tiny line from a series/array, columns only).
+ * PER-PAIR (the script runs once per scanned pair - declare the same labels for every pair):
+ *   panel.col("RSI", value [, fmt [, color]])         a table column        panel.sort(value [, "desc"|"asc"])   row order        panel.hide()   leave this pair out
+ *   panel.group("Trending up" [, color [, "sub"]])     put THIS pair's row in a named LIST (one table per group, like the Regime tab's four lists)
+ *   panel.rowbtn("text", action [, a [, b [, color]]])   a button in this pair's row (see actions)         panel.detail("line")   a line shown when the row is expanded (max 8)
+ *   panel.heat(value [, "text" [, color]])             this pair's cell in a HEATMAP grid (colored by value; panel.heatscale(lo, hi) sets the range, default = the data)
+ *   panel.agg("Trending", value [, fn [, fmt [, color]]])   this pair's contribution to a CROSS-PAIR stat tile: fn = count (how many are non-zero/true) | sum | avg | min | max | pct (share that are true, as a fraction). The tile also keeps a short history sparkline
+ * PANEL-WIDE (taken from the focus pair = the pair on the user's chart; call them in every run, they are cheap):
+ *   panel.title("text")   panel.layout("stack"|"columns"|"tabs" [, n])   how groups lay out (columns: n side by side)   panel.limit(n)   keep the top n rows of every group
+ *   panel.controls("tf","source","filter","otc")   show live controls: timeframe chips, pair-source switch, a name filter box, an OTC toggle      panel.tfs("1m","5m","15m")   the timeframe chips offered
+ *   (every `input` line in the script is ALSO a live control: sliders, dropdown chips, toggles; the viewer's choice is remembered)
+ * FOCUS WIDGETS (stacked in the order declared; panel.section("Title" [, "closed"]) starts a collapsible section, panel.tab("Name") starts an inner tab; panel.section("") / panel.tab("") end them):
+ *   panel.card("Label", value [, fmt [, color [, "sub"]]])   panel.text("line" [, color [, "h"|"p"|"small"]])   panel.gauge("Label", value, min, max [, color [, "sub"]])
+ *   panel.spark / panel.bars / panel.line("Label", series [, color])   mini charts (series or array, last 120)
+ *   panel.ladder("Label", labels, values [, color [, values2 [, color2]]])   horizontal bar LADDER from two arrays (footprint / profile / depth look); values2 draws a second side back-to-back
+ *   panel.candles("Label" [, n [, "tf" [, overlay1 [, overlay2 [, overlay3]]]]])   a candlestick chart of the last n bars (default 60) of this chart or another timeframe, with up to 3 overlay line series;  panel.level(price [, color [, "text"]])   a horizontal level on the latest candles chart
+ *   panel.button("Label", action [, a [, b [, color]]])   a button
+ * ACTIONS (safe only - they never trade or touch configuration): "load" (a = pair, default the row's pair; b = timeframe) loads a pair on the main chart, "tab" (a = tab name) opens a dock tab, "copy" (a = text) copies to the clipboard, "refresh" re-runs the panel, "set" (a = input name, b = value) sets one of the script's inputs.
+ * A value can be a number, string, boolean, `ind.*` series (its last value) or a read like `smc.value`. Caps: 24 columns, 60 widgets, 12 stat tiles, 40 ladder rows, 120 candles, 8 detail lines, 12 groups per scan. */
+const PANEL_COLOR = /^(#[0-9a-fA-F]{3,8}|green|red|amber|blue|muted)$/
+const PANEL_FMT = ['num', 'int', 'pct', 'signed', 'text', 'badge', 'bar', 'dir', 'spark']
+const PANEL_ACTIONS = ['load', 'tab', 'copy', 'refresh', 'set']
+const PANEL_CONTROLS = ['tf', 'source', 'filter', 'otc']
+const PANEL_AGG = ['count', 'sum', 'avg', 'min', 'max', 'pct']
+function panelMethod(name: string, args: MslValue[], ctx: EvalEnv): MslValue {
+  const p = ctx.panel
+  if (!p) return 0
+  const label = (i: number): string => { const v = args[i]; if (v === undefined) throw new MslRuntimeError(`panel.${name}(): a label is required`); return String(v).slice(0, 40) }
+  const scalar = (i: number): number | string => {
+    let v: MslValue | undefined = args[i]
+    if (v === undefined) throw new MslRuntimeError(`panel.${name}(): a value is required`)
+    if (isSeriesValue(v)) { const a = v.values; v = a.length ? a[a.length - 1] : NaN }
+    if (typeof v === 'boolean') return v ? 'yes' : 'no'
+    if (typeof v === 'number') return Number.isFinite(v) ? v : '-'
+    if (typeof v === 'string') return v.slice(0, 60)
+    throw new MslRuntimeError(`panel.${name}(): the value must be a number, string, boolean or series (got a composite - read one field, e.g. x.value)`)
+  }
+  const num = (i: number, what = 'a number'): number => {
+    let v: MslValue | undefined = args[i]
+    if (isSeriesValue(v)) { const a = v.values; v = a.length ? a[a.length - 1] : NaN }
+    if (typeof v === 'boolean') return v ? 1 : 0
+    if (typeof v !== 'number' || !Number.isFinite(v)) throw new MslRuntimeError(`panel.${name}(): argument ${i + 1} must be ${what}`)
+    return v
+  }
+  const fmt = (i: number, d: MslPanelFmt, allowed: string[] = PANEL_FMT): MslPanelFmt => { const f = args[i]; if (f === undefined) return d; if (typeof f !== 'string' || !allowed.includes(f)) throw new MslRuntimeError(`panel.${name}(): fmt must be one of ${allowed.join(', ')}`); return f as MslPanelFmt }
+  const color = (i: number): string | undefined => { const c = args[i]; if (c === undefined || c === '') return undefined; if (typeof c !== 'string' || !PANEL_COLOR.test(c)) throw new MslRuntimeError(`panel.${name}(): color must be green/red/amber/blue/muted or a #hex`); return c }
+  const nums = (i: number, cap = 120): number[] => {
+    const v = args[i]
+    let a: unknown[]
+    if (isSeriesValue(v)) a = v.values
+    else if (v && typeof v === 'object' && Array.isArray((v as MslArrayValue).items)) a = (v as MslArrayValue).items as unknown[]
+    else throw new MslRuntimeError(`panel.${name}(): argument ${i + 1} must be an ind.* series or an array of numbers`)
+    return a.slice(-cap).map((x) => (typeof x === 'number' && Number.isFinite(x) ? x : NaN))
+  }
+  const strs = (i: number, cap: number): string[] => {
+    const v = args[i]
+    let a: unknown[]
+    if (v && typeof v === 'object' && Array.isArray((v as MslArrayValue).items)) a = (v as MslArrayValue).items as unknown[]
+    else if (isSeriesValue(v)) a = v.values
+    else throw new MslRuntimeError(`panel.${name}(): argument ${i + 1} must be an array of labels`)
+    return a.slice(0, cap).map((x) => (typeof x === 'number' ? String(Math.round(x * 1e5) / 1e5) : String(x).slice(0, 24)))
+  }
+  const action = (i: number): MslPanelAction => {
+    const d = args[i]
+    if (typeof d !== 'string' || !PANEL_ACTIONS.includes(d)) throw new MslRuntimeError(`panel.${name}(): action must be one of ${PANEL_ACTIONS.join(', ')}`)
+    const a = args[i + 1]
+    const b = args[i + 2]
+    const act: MslPanelAction = { do: d as MslPanelAction['do'] }
+    if (a !== undefined && typeof a !== 'object') act.a = String(a).slice(0, 120)
+    if (b !== undefined && typeof b !== 'object') act.b = typeof b === 'number' ? b : String(b).slice(0, 60)
+    if (d === 'set' && !act.a) throw new MslRuntimeError(`panel.${name}(): "set" needs the input name (a) and a value (b)`)
+    return act
+  }
+  const room = (n: number, what: string, cap: number) => { if (n >= cap) throw new MslRuntimeError(`a panel script may have at most ${cap} ${what}`) }
+  const place = (): MslPanelPlace => ({ ...(p.cur.sec ? { sec: p.cur.sec } : {}), ...(p.cur.tab ? { tab: p.cur.tab } : {}) })
+  const push = (it: MslPanelItem) => { room(p.items.length, 'widgets', 60); p.items.push(it) }
+  switch (name) {
+    case 'title': p.title = String(args[0] ?? '').slice(0, 60); return 1
+    case 'col': {
+      room(p.cols.length, 'columns per pair', 24)
+      const f = fmt(2, 'num')
+      if (f === 'spark') { p.cols.push({ label: label(0), value: nums(1, 30), fmt: 'spark', color: color(3) }); return 1 }
+      const v = scalar(1)
+      p.cols.push({ label: label(0), value: v, fmt: args[2] === undefined && typeof v === 'string' ? 'text' : f, color: color(3) }); return 1
+    }
+    case 'sort': { const v = scalar(0); const dir = args[1] === 'asc' ? 'asc' : 'desc'; if (typeof v === 'number') p.sort = { value: v, dir }; return 1 }
+    case 'hide': p.hide = true; return 1
+    case 'group': p.group = { name: label(0), color: color(1), sub: args[2] === undefined ? undefined : String(args[2]).slice(0, 80) }; return 1
+    case 'detail': { room(p.detail.length, 'detail lines per pair', 8); p.detail.push(String(args[0] ?? '').slice(0, 120)); return 1 }
+    case 'heat': { const v = num(0); p.heat = { value: v, text: args[1] === undefined ? undefined : String(args[1]).slice(0, 16), color: color(2) }; return 1 }
+    case 'heatscale': { const lo = num(0); const hi = num(1); if (hi > lo) p.heatScale = { lo, hi }; return 1 }
+    case 'agg': {
+      room(p.aggs.length, 'stat tiles', 12)
+      const fn = args[2] === undefined ? 'count' : args[2]
+      if (typeof fn !== 'string' || !PANEL_AGG.includes(fn)) throw new MslRuntimeError(`panel.agg(): fn must be one of ${PANEL_AGG.join(', ')}`)
+      p.aggs.push({ label: label(0), value: num(1), fn: fn as MslPanelAggFn, fmt: fmt(3, fn === 'pct' ? 'pct' : fn === 'count' ? 'int' : 'num', ['num', 'int', 'pct', 'signed']), color: color(4) }); return 1
+    }
+    case 'rowbtn': {
+      room(p.cols.length, 'columns per pair', 24)
+      const text = String(args[0] ?? '').slice(0, 24)
+      if (!text) throw new MslRuntimeError('panel.rowbtn(): button text is required')
+      const b: MslPanelBtn = { text, act: action(1), color: color(4) }
+      const ex = p.cols.find((c) => c.fmt === 'button')
+      if (ex) { if ((ex.btns?.length ?? 0) >= 4) throw new MslRuntimeError('at most 4 buttons per row'); ex.btns!.push(b) } else p.cols.push({ label: 'Actions', value: '', fmt: 'button', btns: [b] })
+      return 1
+    }
+    case 'layout': {
+      const m = args[0]
+      if (m !== 'stack' && m !== 'columns' && m !== 'tabs') throw new MslRuntimeError('panel.layout(): mode must be "stack", "columns" or "tabs"')
+      p.layout = { mode: m, ...(m === 'columns' ? { n: Math.max(2, Math.min(6, Math.round(num(1, 'a column count 2-6')))) } : {}) }; return 1
+    }
+    case 'limit': p.limit = Math.max(1, Math.min(200, Math.round(num(0, 'a row count')))); return 1
+    case 'controls': {
+      const out: string[] = []
+      for (const a of args) { if (typeof a !== 'string' || !PANEL_CONTROLS.includes(a)) throw new MslRuntimeError(`panel.controls(): use ${PANEL_CONTROLS.join(', ')}`); if (!out.includes(a)) out.push(a) }
+      p.controls = out; return 1
+    }
+    case 'tfs': {
+      const out: string[] = []
+      for (const a of args) { if (typeof a !== 'string' || !/^\d{1,3}[smhd]$/.test(a)) throw new MslRuntimeError('panel.tfs(): timeframes like "1m", "5m", "1h"'); if (!out.includes(a)) out.push(a) }
+      p.tfs = out.slice(0, 12); return 1
+    }
+    case 'section': {
+      const t = String(args[0] ?? '').slice(0, 40)
+      if (t) { room(p.secs.length, 'sections', 20); if (!p.secs.some((x) => x.name === t)) p.secs.push({ name: t, closed: args[1] === 'closed' }); p.cur.sec = t } else delete p.cur.sec
+      return 1
+    }
+    case 'tab': { const t = String(args[0] ?? '').slice(0, 24); if (t) p.cur.tab = t; else delete p.cur.tab; delete p.cur.sec; return 1 }
+    case 'card': push({ k: 'card', ...place(), label: label(0), value: scalar(1), fmt: fmt(2, typeof scalar(1) === 'string' ? 'text' : 'num', PANEL_FMT.filter((x) => x !== 'spark')), color: color(3), sub: args[4] === undefined ? undefined : String(args[4]).slice(0, 80) }); return 1
+    case 'text': { const st = args[2]; push({ k: 'text', ...place(), text: String(args[0] ?? '').slice(0, 200), color: color(1), style: st === 'h' || st === 'small' ? st : 'p' }); return 1 }
+    case 'spark': case 'bars': case 'line': push({ k: 'series', ...place(), label: label(0), kind: name, values: nums(1), color: color(2) }); return 1
+    case 'gauge': push({ k: 'gauge', ...place(), label: label(0), value: num(1), min: num(2), max: num(3), color: color(4), sub: args[5] === undefined ? undefined : String(args[5]).slice(0, 80) }); return 1
+    case 'ladder': {
+      const labels = strs(1, 40); const values = nums(2, 40)
+      const n = Math.min(labels.length, values.length)
+      const v2 = args[4] !== undefined ? nums(4, 40).slice(0, n) : undefined
+      push({ k: 'ladder', ...place(), label: label(0), labels: labels.slice(0, n), values: values.slice(0, n), ...(v2 ? { values2: v2 } : {}), color: color(3), color2: color(5) }); return 1
+    }
+    case 'candles': {
+      const n = Math.max(5, Math.min(120, Math.round(args[1] === undefined ? 60 : num(1, 'a bar count'))))
+      const tfa = args[2]
+      const s = typeof tfa === 'string' && tfa ? ctx.seriesFor?.(tfa) : ctx.series
+      if (!s || !s.close.length) throw new MslRuntimeError(`panel.candles(): no candle history${typeof tfa === 'string' && tfa ? ` for "${tfa}"` : ''}`)
+      const len = s.close.length; const from = Math.max(0, len - n)
+      const cut = (a: ArrayLike<number>) => Array.from({ length: len - from }, (_, i) => a[from + i])
+      const overlays: { values: number[]; color?: string }[] = []
+      const ovColors = ['#fbbf24', '#38bdf8', '#c084fc']
+      for (let i = 3; i < 6 && args[i] !== undefined; i++) {
+        const v = nums(i, n)
+        const pad = Array.from({ length: Math.max(0, len - from - v.length) }, () => NaN)
+        overlays.push({ values: [...pad, ...v], color: ovColors[overlays.length] })
+      }
+      push({ k: 'candles', ...place(), label: label(0), o: cut(s.open), h: cut(s.high), l: cut(s.low), c: cut(s.close), overlays, levels: [] }); return 1
+    }
+    case 'level': {
+      const c = [...p.items].reverse().find((x) => x.k === 'candles')
+      if (!c || c.k !== 'candles') throw new MslRuntimeError('panel.level(): declare a panel.candles(...) chart first')
+      if (c.levels.length >= 12) throw new MslRuntimeError('at most 12 levels per candles chart')
+      c.levels.push({ price: num(0), color: color(1), text: args[2] === undefined ? undefined : String(args[2]).slice(0, 20) }); return 1
+    }
+    case 'button': push({ k: 'button', ...place(), label: label(0), act: action(1), color: color(4) }); return 1
+    default: throw new MslRuntimeError(`unknown panel method "panel.${name}(...)" - use title/col/sort/hide/group/detail/heat/heatscale/agg/rowbtn/layout/limit/controls/tfs/section/tab/card/text/spark/bars/line/gauge/ladder/candles/level/button`)
+  }
+}
+
+function panelUsed(p: MslPanelOut): boolean { return !!(p.title || p.cols.length || p.items.length || p.hide || p.sort || p.group || p.heat || p.aggs.length || p.detail.length || p.layout || p.controls || p.tfs || p.limit) }
 function drawMethod(name: string, args: MslValue[], ctx: EvalEnv): MslValue {
   if (!ctx.draws) return 0
   const n = (i: number): number => { const v = args[i]; if (typeof v === 'boolean') return v ? 1 : 0; if (typeof v !== 'number') throw new MslRuntimeError(`draw.${name}(): argument ${i + 1} must be a number`); return v }
@@ -8007,6 +8231,7 @@ export function evaluateStrategyScript(
   ctx.persist = new Set()
   ctx.draws = []
   ctx.drawKeys = new Set()
+  ctx.panel = emptyPanelOut()
   ctx.posUpdates = new Map()
   ctx.exits = []
   if (managed) ctx.positions = managed.positions
@@ -8029,6 +8254,7 @@ export function evaluateStrategyScript(
   const expiryExpr = rs.expiryExpr
   const extras = (): Partial<MslEvalResult> => ({
     ...(ctx.draws!.length ? { draws: ctx.draws } : {}),
+    ...(panelUsed(ctx.panel!) ? { panel: ctx.panel } : {}),
     ...(ctx.posUpdates!.size ? { posUpdates: [...ctx.posUpdates!].map(([id, m]) => ({ id, ...m })) } : {}),
     ...(ctx.exits!.length ? { exits: ctx.exits } : {}),
   })

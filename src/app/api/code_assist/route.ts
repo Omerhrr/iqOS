@@ -14,7 +14,7 @@ import { buildCodeAssistMessages, parseCodeAssistReply, type CodeAssistKind } fr
 // own existing test/save path (MSL's parser, or Bun.Transpiler's syntax
 // check for the two real-TypeScript kinds) is still what actually
 // validates and persists it.
-const VALID_KINDS: CodeAssistKind[] = ['msl', 'ai_lab_script', 'builtin_strategy_ts', 'meta_source_ts']
+const VALID_KINDS: CodeAssistKind[] = ['msl', 'ai_lab_script', 'builtin_strategy_ts', 'meta_source_ts', 'panel_msl']
 
 export async function POST(req: NextRequest) {
   let body: {

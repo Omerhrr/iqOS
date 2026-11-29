@@ -76,7 +76,7 @@ import {
 } from '../analytics/metastrategy'
 import { BUILTIN_TV_SPECS } from './builtinTvSpecs'
 import { binanceDataBlock, binanceReaderScope } from './binancefeed'
-import { parseStrategyScript, evaluateStrategyScript, clearMslState, flattenStmts, listScriptInputs, sanitizeInputOverrides, type MslInputDecl, type MslInputValue, type MslEvalResult, type MslSourceRead, type MslSeriesCtx, type MslBarValue, type MslAst, setOtcFpReader, setRegimeBoardReader, type RegimeBoardLookup } from '../analytics/strategylang'
+import { parseStrategyScript, evaluateStrategyScript, clearMslState, flattenStmts, listScriptInputs, sanitizeInputOverrides, type MslInputDecl, type MslInputValue, type MslEvalResult, type MslSourceRead, type MslSeriesCtx, type MslBarValue, type MslAst, setOtcFpReader, setRegimeBoardReader, type RegimeBoardLookup, type MslPanelOut } from '../analytics/strategylang'
 import { getStrategy } from '../strategies/builtin'
 import { directionBreakdown } from '../strategies/backtest'
 import { sharpeRatio } from '../analytics/quant'
@@ -2820,15 +2820,15 @@ export class MetaStrategyService {
    * re-validates the syntax on its own, this is purely for live preview).
    * Same two-pass configure contract as evaluateScript; surfaces the
    * script's preferred expiryMin when it set one. */
-  testScript(script: string, asset: string, tf: Timeframe, inputs?: Record<string, MslInputValue>): ReturnType<MetaStrategyService['testScriptInner']> {
+  testScript(script: string, asset: string, tf: Timeframe, inputs?: Record<string, MslInputValue>, statePrefix?: string): ReturnType<MetaStrategyService['testScriptInner']> {
     const mode = this.dataSourceFor(script, inputs)
-    if (mode === 'iq') return /\bbinance\./.test(script) ? binanceReaderScope(asset, () => this.otcfpScope(asset, script, () => this.testScriptInner(script, asset, tf, inputs), tf)) : this.otcfpScope(asset, script, () => this.testScriptInner(script, asset, tf, inputs), tf)
+    if (mode === 'iq') return /\bbinance\./.test(script) ? binanceReaderScope(asset, () => this.otcfpScope(asset, script, () => this.testScriptInner(script, asset, tf, inputs, statePrefix), tf)) : this.otcfpScope(asset, script, () => this.testScriptInner(script, asset, tf, inputs, statePrefix), tf)
     const block = binanceDataBlock(asset)
     if (block) return { ok: false, error: `dataSource "${mode}": ${block}` }
-    return this.market.withDataSource(mode, () => binanceReaderScope(asset, () => this.otcfpScope(asset, script, () => this.testScriptInner(script, asset, tf, inputs), tf)))
+    return this.market.withDataSource(mode, () => binanceReaderScope(asset, () => this.otcfpScope(asset, script, () => this.testScriptInner(script, asset, tf, inputs, statePrefix), tf)))
   }
 
-  private testScriptInner(script: string, asset: string, tf: Timeframe, inputs?: Record<string, MslInputValue>): { ok: boolean; direction?: 'call' | 'put' | 'none'; confidence?: number; expiryMin?: number; trace?: string[]; price?: number; error?: string } {
+  private testScriptInner(script: string, asset: string, tf: Timeframe, inputs?: Record<string, MslInputValue>, statePrefix?: string): { ok: boolean; direction?: 'call' | 'put' | 'none'; confidence?: number; expiryMin?: number; trace?: string[]; price?: number; panel?: MslPanelOut; error?: string } {
     const parsed = parseStrategyScript(script)
     if (!parsed.ok) return { ok: false, error: parsed.error }
     this.setSeriesBarsFor(script)
@@ -2839,7 +2839,7 @@ export class MetaStrategyService {
     // scope since()/streak() under - 'test' + asset + tf is stable enough
     // across repeated clicks on the SAME script/pair for a human to see the
     // counters move sensibly, and never collides with a real `meta:...` id.
-    const state = { keyPrefix: `test|${asset}|${tf}`, barTimeSec: this.scriptBarTimeSec(asset, tf) }
+    const state = { keyPrefix: `${statePrefix ?? 'test'}|${asset}|${tf}`, barTimeSec: this.scriptBarTimeSec(asset, tf) }
     const out = evaluateStrategyScript(parsed.ast, reads, this.scriptResolver(asset, tf), series, seriesFor, undefined, state, undefined, inputs)
     if (out.error) return { ok: false, error: out.error }
     let final = out
@@ -2859,7 +2859,7 @@ export class MetaStrategyService {
     } catch {
       /* price stays 0 */
     }
-    return { ok: true, direction: final.direction, confidence: final.confidence, ...(final.expiryMin !== undefined ? { expiryMin: final.expiryMin } : {}), trace: final.trace, price }
+    return { ok: true, direction: final.direction, confidence: final.confidence, ...(final.expiryMin !== undefined ? { expiryMin: final.expiryMin } : {}), trace: final.trace, price, ...(final.panel ? { panel: final.panel } : {}) }
   }
 
   /** Same shape as buildScriptReads(), but computes ONLY the sources in

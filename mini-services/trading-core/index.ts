@@ -75,6 +75,7 @@ import { mrcPredictPlugin, MrcPredictService } from './src/plugins/mrcpredict'
 import { reversalEventsPlugin, ReversalEventsService } from './src/plugins/reversalevents'
 import { explainerPlugin, ExplainerService } from './src/plugins/explainer'
 import { regimeScanPlugin, RegimeScanService } from './src/plugins/regimescan'
+import { scriptPanelPlugin, ScriptPanelService } from './src/plugins/scriptpanel'
 import { pvScanPlugin, PvScanService } from './src/plugins/pvscan'
 import { rangeMapPlugin, RangeMapService } from './src/plugins/rangemap'
 import { smtScanPlugin, SmtScanService } from './src/plugins/smtscan'
@@ -355,6 +356,7 @@ kernel.register(mrcPredictPlugin)
 kernel.register(reversalEventsPlugin)
 kernel.register(explainerPlugin)
 kernel.register(regimeScanPlugin)
+kernel.register(scriptPanelPlugin)
 kernel.register(pvScanPlugin)
 kernel.register(rangeMapPlugin)
 kernel.register(smtScanPlugin)
@@ -2377,6 +2379,32 @@ const httpServer = createServer(async (req, res) => {
           if (tfv === null) return json(400, { ok: false, error: tfErr(q.get('tf')) })
           const svc = kernel.context().use<RegimeScanService>('regimescan')
           return json(200, svc.global({ tf: tfv, category: q.get('category') ?? 'all', refresh: q.get('refresh') === '1' }))
+        } catch (err) {
+          return json(400, { ok: false, error: String(err instanceof Error ? err.message : err) })
+        }
+      }
+
+      // ---------- Script panels (plugins/scriptpanel.ts) ----------
+      // GET /script_panels -> the saved panels. GET /script_panel_run?id=panel:x&asset=EURUSD[&force=1] runs a saved panel.
+      // POST /script_panel_save {id?, name, script, tf, source: current|open|best|list, category?, limit?, pairs?, includeOtc?, inputs?, refreshSec?, tab?},
+      // POST /script_panel_delete {id}, POST /script_panel_run {...spec fields, asset} previews an UNSAVED panel (see the POST section).
+      if (path === '/script_panels') {
+        try {
+          return json(200, { ok: true, panels: kernel.context().use<ScriptPanelService>('scriptpanel').list() })
+        } catch (err) {
+          return json(400, { ok: false, error: String(err instanceof Error ? err.message : err) })
+        }
+      }
+      if (path === '/script_panel_run') {
+        try {
+          const svc = kernel.context().use<ScriptPanelService>('scriptpanel')
+          const spec = svc.get(String(q.get('id') ?? ''))
+          if (!spec) return json(404, { ok: false, error: 'unknown panel' })
+          // the viewer's live controls: tf / source / otc (0|1) / inputs (a JSON object) - applied for this run only, never saved
+          let inputsOver: Record<string, unknown> | undefined
+          try { const raw = q.get('inputs'); if (raw) { const j = JSON.parse(raw); if (j && typeof j === 'object' && !Array.isArray(j)) inputsOver = j } } catch { /* ignore a malformed override */ }
+          const over = { tf: q.get('tf') ?? undefined, source: q.get('source') ?? undefined, includeOtc: q.get('otc') === null ? undefined : q.get('otc') === '1', inputs: inputsOver }
+          return json(200, svc.run(spec, String(q.get('asset') ?? market.activeAsset), { force: q.get('force') === '1', over }))
         } catch (err) {
           return json(400, { ok: false, error: String(err instanceof Error ? err.message : err) })
         }
@@ -5946,6 +5974,30 @@ const httpServer = createServer(async (req, res) => {
           if (path === '/meta_inputs_reset') return json(200, { ok: true, ...meta.resetInputs(slot, id) })
           if (!body.values || typeof body.values !== 'object' || Array.isArray(body.values)) return json(400, { ok: false, error: 'values must be an object {inputName: value | null}' })
           return json(200, { ok: true, ...meta.setInputs(slot, id, body.values as Record<string, unknown>) })
+        } catch (err) {
+          return json(400, { ok: false, error: String(err instanceof Error ? err.message : err) })
+        }
+      }
+
+      // Script panels (see the GET section): save / delete / preview an unsaved one.
+      if (path === '/script_panel_save') {
+        try {
+          return json(200, { ok: true, panel: kernel.context().use<ScriptPanelService>('scriptpanel').save(body as never) })
+        } catch (err) {
+          return json(400, { ok: false, error: String(err instanceof Error ? err.message : err) })
+        }
+      }
+      if (path === '/script_panel_delete') {
+        try {
+          return json(200, { ok: kernel.context().use<ScriptPanelService>('scriptpanel').remove(String(body.id ?? '')) })
+        } catch (err) {
+          return json(400, { ok: false, error: String(err instanceof Error ? err.message : err) })
+        }
+      }
+      if (path === '/script_panel_run') {
+        try {
+          const svc = kernel.context().use<ScriptPanelService>('scriptpanel')
+          return json(200, svc.run(svc.draft(body), String(body.asset ?? market.activeAsset), { force: true }))
         } catch (err) {
           return json(400, { ok: false, error: String(err instanceof Error ? err.message : err) })
         }

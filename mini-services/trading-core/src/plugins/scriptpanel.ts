@@ -1,0 +1,356 @@
+// IQAIR//OS - Script panels
+//
+// A saved Script Panel is an MSL script that uses `panel.*` (analytics/strategylang.ts panelMethod) to declare what a dock tab shows: a table row per pair, plus
+// stat tiles, notes and mini charts for the focus pair. This service stores the saved panels (data/script_panels.json, a short hand-made list like meta_strategies.json)
+// and RUNS one: pick the pairs (current / all open / Best pairs board / custom list), evaluate the script on each through MetaStrategyService.testScript (so every
+// namespace and source a trading script can read, a panel can read), cache each result for the panel's refresh interval, and return rows, tiles, notes and charts.
+// Nothing here trades. Closed candles + live reads only, same contract as a script's dry run.
+
+import { mkdirSync, readFileSync, writeFileSync } from 'node:fs'
+import { join } from 'node:path'
+import type { KernelContext, Plugin } from '../kernel'
+import type { Timeframe } from '../types'
+import { ALL_TIMEFRAMES } from '../types'
+import type { MarketDataService } from './market-data'
+import type { MetaStrategyService } from './metastrategy'
+import type { SignalService } from './signal'
+import { listScriptInputs, sanitizeInputOverrides, type MslPanelCell, type MslPanelFmt, type MslPanelItem, type MslInputValue, type MslInputDecl } from '../analytics/strategylang'
+
+export type PanelSource = 'current' | 'open' | 'best' | 'list'
+
+export interface ScriptPanelSpec {
+  id: string
+  name: string
+  script: string
+  tf: Timeframe
+  source: PanelSource
+  /** source 'open': a category filter ('all' = every category) */
+  category: string
+  /** source 'open' / 'list': most pairs scanned per run */
+  limit: number
+  /** source 'list': the tickers */
+  pairs: string[]
+  includeOtc: boolean
+  /** edited `input` values (script defaults fill the rest) */
+  inputs: Record<string, MslInputValue>
+  /** cache + auto-refresh seconds */
+  refreshSec: number
+  /** show as its own bottom-dock tab */
+  tab: boolean
+  updatedAt: number
+}
+
+export interface PanelRunRow {
+  asset: string
+  name: string
+  dir: 'call' | 'put' | 'none'
+  conf: number
+  cells: Record<string, MslPanelCell>
+  detail: string[]
+  sort: number | null
+}
+
+export interface PanelRunGroup {
+  name: string
+  color?: string
+  sub?: string
+  columns: { label: string; fmt: MslPanelFmt }[]
+  rows: PanelRunRow[]
+  /** rows cut by panel.limit() */
+  trimmed: number
+}
+
+export interface PanelRunAgg { label: string; value: number; fmt: MslPanelFmt; color?: string; history: number[] }
+
+export interface PanelRunInput { decl: MslInputDecl; value: MslInputValue }
+
+/** what the viewer may override per run without editing the saved panel (the live controls) */
+export interface PanelOverrides { tf?: string; source?: string; includeOtc?: boolean; inputs?: Record<string, unknown> }
+
+export interface PanelRunResult {
+  ok: true
+  id: string | null
+  title: string
+  tf: Timeframe
+  source: PanelSource
+  includeOtc: boolean
+  focus: string
+  groups: PanelRunGroup[]
+  heat: { cells: { asset: string; value: number; text?: string; color?: string }[]; lo: number; hi: number } | null
+  aggs: PanelRunAgg[]
+  items: MslPanelItem[]
+  secs: { name: string; closed: boolean }[]
+  layout: { mode: 'stack' | 'columns' | 'tabs'; n?: number }
+  /** built-in live controls the script asked for (tf, source, filter, otc) and the timeframe chips on offer */
+  controls: string[]
+  tfs: string[]
+  /** every `input` line of the script with the value this run used */
+  inputs: PanelRunInput[]
+  rowCount: number
+  scanned: number
+  evaluated: number
+  cached: number
+  hidden: number
+  failed: number
+  errors: { asset: string; error: string }[]
+  truncated: boolean
+  ms: number
+  ts: number
+}
+
+const MAX_PANELS = 40
+const MAX_LIMIT = 80
+const RUN_BUDGET_MS = 8_000
+const HISTORY_CAP = 120
+const ALL_TFS_UI = ['30s', '1m', '2m', '5m', '15m', '30m', '1h']
+const CACHE_CAP = 4000
+
+type Evaluated = { ts: number; res: ReturnType<MetaStrategyService['testScript']> }
+
+function hashStr(s: string): string {
+  let h = 5381
+  for (let i = 0; i < s.length; i++) h = ((h << 5) + h + s.charCodeAt(i)) | 0
+  return (h >>> 0).toString(36)
+}
+
+export class ScriptPanelService {
+  private ctx!: KernelContext
+  private panels = new Map<string, ScriptPanelSpec>()
+  private path = join(process.cwd(), 'data', 'script_panels.json')
+  private cache = new Map<string, Evaluated>()
+  /** cross-pair stat history: panel|tf|source|label -> samples (memory only, resets on restart) */
+  private history = new Map<string, { ts: number; v: number[] }>()
+
+  async start(ctx: KernelContext): Promise<void> {
+    this.ctx = ctx
+    try {
+      const raw = JSON.parse(readFileSync(this.path, 'utf8')) as ScriptPanelSpec[]
+      if (Array.isArray(raw)) for (const p of raw) if (p && typeof p.id === 'string') this.panels.set(p.id, this.normalize(p, p.id))
+    } catch {
+      /* first run: no file yet */
+    }
+    ctx.log('scriptpanel', `Script panels online (${this.panels.size} saved)`)
+  }
+
+  stop(): void {
+    this.cache.clear()
+  }
+
+  private persist(): void {
+    try {
+      mkdirSync(join(process.cwd(), 'data'), { recursive: true })
+      writeFileSync(this.path, JSON.stringify([...this.panels.values()], null, 2))
+    } catch {
+      /* a failed write must never break the live kernel */
+    }
+  }
+
+  private normalize(p: Partial<ScriptPanelSpec>, id: string): ScriptPanelSpec {
+    const tf = (ALL_TIMEFRAMES as string[]).includes(String(p.tf)) ? (p.tf as Timeframe) : '1m'
+    const source: PanelSource = p.source === 'open' || p.source === 'best' || p.source === 'list' ? p.source : 'current'
+    const inputs: Record<string, MslInputValue> = {}
+    if (p.inputs && typeof p.inputs === 'object' && !Array.isArray(p.inputs)) {
+      for (const [k, v] of Object.entries(p.inputs)) if (/^[A-Za-z_]\w{0,40}$/.test(k) && (typeof v === 'number' || typeof v === 'boolean' || typeof v === 'string')) inputs[k] = v as MslInputValue
+    }
+    return {
+      id,
+      name: String(p.name ?? 'Script panel').slice(0, 40) || 'Script panel',
+      script: String(p.script ?? '').slice(0, 60_000),
+      tf,
+      source,
+      category: String(p.category ?? 'all').slice(0, 30) || 'all',
+      limit: Math.max(1, Math.min(MAX_LIMIT, Math.round(Number(p.limit ?? 30)) || 30)),
+      pairs: Array.isArray(p.pairs) ? p.pairs.map((x) => String(x).trim()).filter(Boolean).slice(0, MAX_LIMIT) : [],
+      includeOtc: p.includeOtc !== false,
+      inputs,
+      refreshSec: Math.max(source === 'current' ? 1 : 3, Math.min(600, Math.round(Number(p.refreshSec ?? 10)) || 10)),
+      tab: p.tab !== false,
+      updatedAt: Date.now(),
+    }
+  }
+
+  list(): ScriptPanelSpec[] {
+    return [...this.panels.values()].sort((a, b) => a.name.localeCompare(b.name))
+  }
+
+  get(id: string): ScriptPanelSpec | undefined {
+    return this.panels.get(id)
+  }
+
+  save(p: Partial<ScriptPanelSpec>): ScriptPanelSpec {
+    const id = p.id && this.panels.has(p.id) ? p.id : `panel:${Date.now().toString(36)}${Math.random().toString(36).slice(2, 5)}`
+    if (!this.panels.has(id) && this.panels.size >= MAX_PANELS) throw new Error(`at most ${MAX_PANELS} saved panels - delete one first`)
+    const spec = this.normalize(p, id)
+    if (!spec.script.trim()) throw new Error('a panel needs a script')
+    this.panels.set(id, spec)
+    this.persist()
+    return spec
+  }
+
+  remove(id: string): boolean {
+    const had = this.panels.delete(id)
+    if (had) this.persist()
+    return had
+  }
+
+  /** Resolve the tickers a panel scans (open pairs only). */
+  private pairsFor(spec: ScriptPanelSpec, focus: string): { pairs: string[]; names: Map<string, string> } {
+    const market = this.ctx.use<MarketDataService>('market')
+    const assets = market.listAssets().filter((a) => a.open)
+    const names = new Map(assets.map((a) => [a.ticker, a.name]))
+    const otcOk = (t: string) => spec.includeOtc || !/-OTC$/i.test(t)
+    let pairs: string[] = []
+    if (spec.source === 'current') pairs = [focus]
+    else if (spec.source === 'open') pairs = assets.filter((a) => (spec.category === 'all' || a.category === spec.category) && otcOk(a.ticker)).map((a) => a.ticker)
+    else if (spec.source === 'best') {
+      const b = this.ctx.use<SignalService>('signal').best(spec.tf)
+      if (b.ok) pairs = b.leaderboard.map((r) => r.asset).filter(otcOk)
+    } else pairs = spec.pairs.filter((t) => names.has(t) && otcOk(t))
+    return { pairs: pairs.slice(0, spec.limit), names }
+  }
+
+  /** Run a panel (saved id, or an unsaved spec for the editor's preview). `focus` is the chart's pair: it supplies the tiles, charts, ladders and buttons. `over` = the viewer's live controls (timeframe / source / OTC / input values), applied on top of the saved spec without saving. */
+  run(saved: ScriptPanelSpec, focus: string, opts: { force?: boolean; over?: PanelOverrides } = {}): PanelRunResult | { ok: false; error: string } {
+    const t0 = Date.now()
+    const meta = this.ctx.use<MetaStrategyService>('metaStrategy')
+    const declRes = listScriptInputs(saved.script)
+    if (!declRes.ok) return { ok: false, error: declRes.error }
+    const decls = declRes.inputs
+    // effective spec = saved spec + the viewer's live controls (validated; a bad override is ignored, never trusted)
+    const o = opts.over ?? {}
+    const spec: ScriptPanelSpec = { ...saved }
+    if (o.tf && (ALL_TIMEFRAMES as string[]).includes(o.tf)) spec.tf = o.tf as Timeframe
+    if (o.source === 'current' || o.source === 'open' || o.source === 'best' || o.source === 'list') spec.source = o.source
+    if (typeof o.includeOtc === 'boolean') spec.includeOtc = o.includeOtc
+    const merged = sanitizeInputOverrides(decls, { ...saved.inputs, ...(o.inputs ?? {}) }).values
+    spec.inputs = merged
+    const sig = hashStr(spec.script + '|' + JSON.stringify(spec.inputs))
+    const { pairs, names } = this.pairsFor(spec, focus)
+    if (!pairs.length) return { ok: false, error: spec.source === 'best' ? 'the Best pairs board is empty right now' : "no open pairs match this panel's source" }
+    const order = [focus, ...pairs.filter((p) => p !== focus)]
+    const ttl = spec.refreshSec * 1000
+    const prefix = saved.id.startsWith('panel:') ? saved.id : 'draft'
+    let evaluated = 0
+    let cached = 0
+    let truncated = false
+    const results = new Map<string, Evaluated['res']>()
+    for (const asset of order) {
+      const key = `${sig}|${asset}|${spec.tf}`
+      const hit = this.cache.get(key)
+      if (!opts.force && hit && t0 - hit.ts < ttl) { results.set(asset, hit.res); cached++; continue }
+      if (asset !== focus && Date.now() - t0 > RUN_BUDGET_MS) { truncated = true; if (hit) results.set(asset, hit.res); continue }
+      let res: Evaluated['res']
+      try { res = meta.testScript(spec.script, asset, spec.tf, spec.inputs, prefix) } catch (err) { res = { ok: false, error: err instanceof Error ? err.message : String(err) } }
+      this.cache.set(key, { ts: Date.now(), res })
+      results.set(asset, res)
+      evaluated++
+    }
+    if (this.cache.size > CACHE_CAP) for (const k of [...this.cache.keys()].slice(0, 1000)) this.cache.delete(k)
+
+    const errors: { asset: string; error: string }[] = []
+    let hidden = 0
+    let failed = 0
+    let title = saved.name
+    let items: MslPanelItem[] = []
+    let secs: { name: string; closed: boolean }[] = []
+    let layout: PanelRunResult['layout'] = { mode: 'stack' }
+    let limit = 0
+    let controls: string[] = []
+    let tfs: string[] = []
+    let heatScale: { lo: number; hi: number } | undefined
+    const groups = new Map<string, PanelRunGroup>()
+    const heatCells: { asset: string; value: number; text?: string; color?: string }[] = []
+    const aggVals = new Map<string, { vals: number[]; fn: string; fmt: MslPanelFmt; color?: string }>()
+    // the focus pair first: it owns the panel-wide declarations
+    const fr = results.get(focus)
+    if (fr && !fr.ok) { failed++; errors.push({ asset: focus, error: fr.error ?? 'failed' }) }
+    if (fr?.ok && fr.panel) {
+      const pn = fr.panel
+      if (pn.title) title = pn.title
+      items = pn.items; secs = pn.secs
+      if (pn.layout) layout = pn.layout
+      if (pn.limit) limit = pn.limit
+      if (pn.controls) controls = pn.controls
+      if (pn.tfs) tfs = pn.tfs
+    }
+    for (const asset of pairs) {
+      const res = results.get(asset)
+      if (!res) continue
+      if (!res.ok) {
+        if (asset !== focus) failed++
+        if (asset !== focus && errors.length < 6) errors.push({ asset, error: res.error ?? 'failed' })
+        continue
+      }
+      const pn = res.panel
+      for (const ag of pn?.aggs ?? []) {
+        const e = aggVals.get(ag.label) ?? { vals: [], fn: ag.fn, fmt: ag.fmt, color: ag.color }
+        e.vals.push(ag.value)
+        aggVals.set(ag.label, e)
+      }
+      if (pn?.heatScale && !heatScale) heatScale = pn.heatScale
+      if (pn?.hide) { hidden++; continue }
+      if (pn?.heat) heatCells.push({ asset, ...pn.heat })
+      const gname = pn?.group?.name ?? ''
+      let g = groups.get(gname)
+      if (!g) {
+        if (groups.size >= 12) { hidden++; continue }
+        g = { name: gname, color: pn?.group?.color, sub: pn?.group?.sub, columns: [], rows: [], trimmed: 0 }
+        groups.set(gname, g)
+      }
+      const cells: PanelRunRow['cells'] = {}
+      for (const c of pn?.cols ?? []) {
+        if (!(c.label in cells)) cells[c.label] = c
+        if (!g.columns.some((x) => x.label === c.label)) g.columns.push({ label: c.label, fmt: c.fmt })
+      }
+      g.rows.push({ asset, name: names.get(asset) ?? asset, dir: res.direction ?? 'none', conf: res.confidence ?? 0, cells, detail: pn?.detail ?? [], sort: pn?.sort ? (pn.sort.dir === 'asc' ? -pn.sort.value : pn.sort.value) : null })
+    }
+    const grpList = [...groups.values()]
+    for (const g of grpList) {
+      const anySort = g.rows.some((r) => r.sort !== null)
+      g.rows.sort((a, b) => (anySort ? (b.sort ?? -Infinity) - (a.sort ?? -Infinity) : b.conf - a.conf) || a.asset.localeCompare(b.asset))
+      if (limit && g.rows.length > limit) { g.trimmed = g.rows.length - limit; g.rows = g.rows.slice(0, limit) }
+    }
+    const rowCount = grpList.reduce((n, g) => n + g.rows.length, 0)
+
+    // cross-pair stat tiles + their history (sampled at most once per refresh window)
+    const aggs: PanelRunAgg[] = []
+    for (const [lab, e] of aggVals) {
+      const v = e.vals
+      const nz = v.filter((x) => x !== 0).length
+      const value = e.fn === 'count' ? nz : e.fn === 'sum' ? v.reduce((a, b) => a + b, 0) : e.fn === 'avg' ? v.reduce((a, b) => a + b, 0) / (v.length || 1) : e.fn === 'min' ? Math.min(...v) : e.fn === 'max' ? Math.max(...v) : v.length ? nz / v.length : 0
+      const hk = `${prefix}|${spec.tf}|${spec.source}|${lab}`
+      const h = this.history.get(hk) ?? { ts: 0, v: [] }
+      if (Date.now() - h.ts >= Math.max(5_000, ttl) || !h.v.length) { h.v.push(value); h.ts = Date.now(); if (h.v.length > HISTORY_CAP) h.v.shift() }
+      this.history.set(hk, h)
+      aggs.push({ label: lab, value, fmt: e.fmt, color: e.color, history: [...h.v] })
+    }
+    if (this.history.size > 600) for (const k of [...this.history.keys()].slice(0, 100)) this.history.delete(k)
+
+    const heat = heatCells.length
+      ? { cells: heatCells, lo: heatScale?.lo ?? Math.min(...heatCells.map((c) => c.value)), hi: heatScale?.hi ?? Math.max(...heatCells.map((c) => c.value)) }
+      : null
+    if (!rowCount && !items.length && !aggs.length && !heat && failed >= pairs.length) {
+      return { ok: false, error: errors[0] ? `${errors[0].asset}: ${errors[0].error}` : 'the script failed on every pair' }
+    }
+    const inputs: PanelRunInput[] = decls.map((d) => ({ decl: d, value: spec.inputs[d.name] ?? d.def }))
+    return {
+      ok: true, id: saved.id.startsWith('panel:') ? saved.id : null, title, tf: spec.tf, source: spec.source, includeOtc: spec.includeOtc, focus,
+      groups: grpList, heat, aggs, items, secs, layout, controls, tfs: tfs.length ? tfs : ALL_TFS_UI, inputs,
+      rowCount, scanned: pairs.length, evaluated, cached, hidden, failed, errors, truncated, ms: Date.now() - t0, ts: Date.now(),
+    }
+  }
+
+  /** An unsaved spec built from a request body (the editor's Preview). */
+  draft(body: Record<string, unknown>): ScriptPanelSpec {
+    return this.normalize({ ...(body as Partial<ScriptPanelSpec>) }, 'draft')
+  }
+}
+
+export const scriptPanelPlugin: Plugin = {
+  name: 'scriptpanel',
+  start: async (ctx) => {
+    const svc = new ScriptPanelService()
+    ctx.provide('scriptpanel', svc)
+    await svc.start(ctx)
+  },
+}

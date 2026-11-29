@@ -18,7 +18,8 @@ import type {
   StrategyInfo,
   Timeframe,
 } from '@/lib/os/client'
-import { fmtMoney, fmtPct, fmtPrice, fmtTime, osGet, osPost } from '@/lib/os/client'
+import { fmtMoney, fmtPct, fmtPrice, fmtTime, getScriptPanels, osGet, osPost } from '@/lib/os/client'
+import type { ScriptPanelSpec } from '@/lib/os/client'
 import BacktestLab from './BacktestLab'
 import QuantPanel from './QuantPanel'
 import AutopilotPanel from './AutopilotPanel'
@@ -32,6 +33,8 @@ import ScreenerPanel2 from './ScreenerPanel2'
 import SmcPanel from './SmcPanel'
 import ExplainerTab from './ExplainerTab'
 import RegimePanel from './RegimePanel'
+import ScriptPanelTab from './ScriptPanelTab'
+import { ScriptPanelRunner } from './ScriptPanelView'
 import BinancePanel from './BinancePanel'
 import IqOptionPanel from './IqOptionPanel'
 import DataExportTab from './DataExportTab'
@@ -86,6 +89,18 @@ interface BottomTabsProps {
 export default function BottomTabs(props: BottomTabsProps) {
   const { positions, history, alerts, patterns, price, prices, asset, refreshPositions, onError, closedTick } = props
   const [full, setFull] = useState(false)
+  const [tabValue, setTabValue] = useState('positions')
+  const [spanels, setSpanels] = useState<ScriptPanelSpec[]>([])
+  const [editSpanel, setEditSpanel] = useState<string | null>(null)
+  const reloadSpanels = useCallback(() => {
+    getScriptPanels()
+      .then((r) => {
+        setSpanels(r.panels)
+        setTabValue((v) => (v.startsWith('sp:') && !r.panels.some((p) => p.tab && `sp:${p.id}` === v) ? 'script-panels' : v))
+      })
+      .catch(() => {})
+  }, [])
+  useEffect(() => { reloadSpanels() }, [reloadSpanels])
 
   // "the strategy lab should not be read only... let it be fully
   // functional" per direct instruction - the built-in Strategy Lab
@@ -229,11 +244,22 @@ export default function BottomTabs(props: BottomTabsProps) {
     return (movePct / 100) * p.amount
   }
 
+  // MSL panel action `tab`: open a dock tab by value ("regime"), label ("Confluence Signal") or saved-panel name
+  const openTabByName = (name: string) => {
+    const n = name.trim().toLowerCase().replace(/[\s_]+/g, '-')
+    const known = ['positions', 'history', 'screener', 'screener2', 'smc', 'explainer', 'regime', 'script-panels', 'binance', 'iqoption', 'signal', 'finder', 'data', 'meta-strategy', 'autopilot', 'ai-trader']
+    const alias: Record<string, string> = { 'panel-builder': 'script-panels', 'confluence-signal': 'screener2', 'confluence': 'screener2', 'iq-option': 'iqoption', 'meta': 'meta-strategy' }
+    const sp = spanels.find((p) => p.tab && (p.id === name || p.name.trim().toLowerCase().replace(/[\s_]+/g, '-') === n))
+    const hit = sp ? `sp:${sp.id}` : alias[n] ?? known.find((k) => k === n)
+    if (hit) setTabValue(hit)
+  }
+
   return (
     <>
       {full && <FullscreenBackdrop onClose={() => setFull(false)} />}
       <Tabs
-        defaultValue="positions"
+        value={tabValue}
+        onValueChange={setTabValue}
         className={
           full
             ? 'fixed inset-4 z-50 flex flex-col gap-0 overflow-auto rounded-lg border border-[#1c2739] bg-[#05080f] p-2 shadow-2xl'
@@ -257,6 +283,8 @@ export default function BottomTabs(props: BottomTabsProps) {
             ['smc', 'SMC'],
             ['explainer', 'Explainer'],
             ['regime', 'Regime'],
+            ['script-panels', 'Panel Builder'],
+            ...spanels.filter((p) => p.tab).map((p) => [`sp:${p.id}`, p.name] as [string, string]),
             ['binance', 'Binance'],
             ['iqoption', 'IQ Option'],
             ['signal', 'Signal'],
@@ -465,6 +493,16 @@ export default function BottomTabs(props: BottomTabsProps) {
       <TabsContent value="regime" className="mt-0 min-h-0 flex-1 overflow-hidden">
         <RegimePanel closedTick={closedTick} onPick={props.onSelectSetup} />
       </TabsContent>
+
+      <TabsContent value="script-panels" className="mt-0 min-h-0 flex-1 overflow-hidden">
+        <ScriptPanelTab asset={asset} onChanged={reloadSpanels} onPick={props.onSelectSetup} editId={editSpanel} onOpenTab={openTabByName} />
+      </TabsContent>
+
+      {spanels.filter((p) => p.tab).map((p) => (
+        <TabsContent key={p.id} value={`sp:${p.id}`} className="mt-0 min-h-0 flex-1 overflow-hidden">
+          <ScriptPanelRunner panel={p} asset={asset} onPick={props.onSelectSetup} onEdit={(id) => { setEditSpanel(id); setTabValue('script-panels') }} onOpenTab={openTabByName} />
+        </TabsContent>
+      ))}
 
       <TabsContent value="binance" className="mt-0 min-h-0 flex-1 overflow-hidden">
         <BinancePanel />

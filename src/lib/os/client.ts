@@ -694,6 +694,96 @@ export async function getRegimeScan(tf: Timeframe, opts?: { category?: string; r
   return osGet('/regime_scan', { tf, category: opts?.category, refresh: opts?.refresh ? 1 : undefined })
 }
 
+// ---- Script panels (kernel plugins/scriptpanel.ts): dock panels built from MSL `panel.*` scripts ----
+export type PanelFmt = 'num' | 'int' | 'pct' | 'signed' | 'text' | 'badge' | 'bar' | 'dir' | 'spark' | 'button'
+export type PanelSource = 'current' | 'open' | 'best' | 'list'
+export interface ScriptPanelSpec {
+  id: string
+  name: string
+  script: string
+  tf: Timeframe
+  source: PanelSource
+  category: string
+  limit: number
+  pairs: string[]
+  includeOtc: boolean
+  inputs: Record<string, number | boolean | string>
+  refreshSec: number
+  tab: boolean
+  updatedAt: number
+}
+/** a safe panel button action (navigation / clipboard / re-run / set one of the script's inputs) - nothing that touches money, orders or trader config */
+export interface PanelAction { do: 'load' | 'tab' | 'copy' | 'refresh' | 'set'; a?: string; b?: string | number }
+export interface PanelBtn { text: string; act: PanelAction; color?: string }
+export interface PanelCell { label: string; value: number | string | number[]; fmt: PanelFmt; color?: string; btns?: PanelBtn[] }
+export interface PanelRow { asset: string; name: string; dir: 'call' | 'put' | 'none'; conf: number; cells: Record<string, PanelCell>; detail: string[]; sort: number | null }
+export interface PanelGroup { name: string; color?: string; sub?: string; columns: { label: string; fmt: PanelFmt }[]; rows: PanelRow[]; trimmed: number }
+export interface PanelAgg { label: string; value: number; fmt: PanelFmt; color?: string; history: number[] }
+type PanelPlace = { sec?: string; tab?: string }
+export type PanelItem = PanelPlace & (
+  | { k: 'card'; label: string; value: number | string; fmt: PanelFmt; color?: string; sub?: string }
+  | { k: 'text'; text: string; color?: string; style: 'h' | 'p' | 'small' }
+  | { k: 'series'; label: string; kind: 'spark' | 'bars' | 'line'; values: number[]; color?: string }
+  | { k: 'gauge'; label: string; value: number; min: number; max: number; color?: string; sub?: string }
+  | { k: 'ladder'; label: string; labels: string[]; values: number[]; values2?: number[]; color?: string; color2?: string }
+  | { k: 'candles'; label: string; o: number[]; h: number[]; l: number[]; c: number[]; overlays: { values: number[]; color?: string }[]; levels: { price: number; color?: string; text?: string }[] }
+  | { k: 'button'; label: string; act: PanelAction; color?: string }
+)
+export interface PanelInputDecl { name: string; type: 'number' | 'boolean' | 'string'; def: number | boolean | string; min?: number; max?: number; options?: string[]; label?: string }
+export interface PanelRun {
+  ok: true
+  id: string | null
+  title: string
+  tf: Timeframe
+  source: PanelSource
+  includeOtc: boolean
+  focus: string
+  groups: PanelGroup[]
+  heat: { cells: { asset: string; value: number; text?: string; color?: string }[]; lo: number; hi: number } | null
+  aggs: PanelAgg[]
+  items: PanelItem[]
+  secs: { name: string; closed: boolean }[]
+  layout: { mode: 'stack' | 'columns' | 'tabs'; n?: number }
+  controls: string[]
+  tfs: string[]
+  inputs: { decl: PanelInputDecl; value: number | boolean | string }[]
+  rowCount: number
+  scanned: number
+  evaluated: number
+  cached: number
+  hidden: number
+  failed: number
+  errors: { asset: string; error: string }[]
+  truncated: boolean
+  ms: number
+  ts: number
+}
+/** the viewer's live controls, applied per run (never saved into the panel) */
+export interface PanelControls { tf?: string; source?: PanelSource; otc?: boolean; inputs: Record<string, number | boolean | string>; filter: string }
+export async function getScriptPanels(): Promise<{ ok: boolean; panels: ScriptPanelSpec[] }> {
+  return osGet('/script_panels')
+}
+export async function saveScriptPanel(spec: Partial<ScriptPanelSpec>): Promise<{ ok: boolean; panel?: ScriptPanelSpec; error?: string }> {
+  return osPost('/script_panel_save', spec)
+}
+export async function deleteScriptPanel(id: string): Promise<{ ok: boolean }> {
+  return osPost('/script_panel_delete', { id })
+}
+export async function runScriptPanel(id: string, asset: string, force?: boolean, ctl?: Pick<PanelControls, 'tf' | 'source' | 'otc' | 'inputs'>): Promise<PanelRun | { ok: false; error: string }> {
+  return osGet('/script_panel_run', {
+    id,
+    asset,
+    force: force ? 1 : undefined,
+    tf: ctl?.tf,
+    source: ctl?.source,
+    otc: ctl?.otc === undefined ? undefined : ctl.otc ? 1 : 0,
+    inputs: ctl && Object.keys(ctl.inputs).length ? JSON.stringify(ctl.inputs) : undefined,
+  })
+}
+export async function previewScriptPanel(spec: Partial<ScriptPanelSpec>, asset: string): Promise<PanelRun | { ok: false; error: string }> {
+  return osPost('/script_panel_run', { ...spec, asset })
+}
+
 // ---- Binance public market data (volume / delta / footprint for BTCUSD + ETHUSD) ----
 export interface BinanceHealthView {
   ok: boolean
@@ -6028,7 +6118,7 @@ export async function osPost<T>(path: string, body: unknown = {}): Promise<T> {
  * NEXT.JS APP's own /api/code_assist route directly (like /api/agent),
  * NOT the kernel via osPost - it calls the LLM layer in src/lib/llm, which
  * only runs server-side here, not in trading-core. */
-export type CodeAssistKind = 'msl' | 'ai_lab_script' | 'builtin_strategy_ts' | 'meta_source_ts'
+export type CodeAssistKind = 'msl' | 'ai_lab_script' | 'builtin_strategy_ts' | 'meta_source_ts' | 'panel_msl'
 
 export interface CodeAssistResult {
   ok: boolean
