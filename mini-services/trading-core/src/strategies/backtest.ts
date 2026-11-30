@@ -190,13 +190,13 @@ export interface BacktestOptions {
 /** Mutable compounding-cycle state, mirroring autopilot.ts's RuntimeState
  * fields (pot/rollN/halted) closely enough to replay the exact same roll
  * math against a backtest's own trade sequence. */
-interface CompoundCycle {
+export interface CompoundCycle {
   pot: number
   rollN: number
   halted: boolean
 }
 
-function compoundStakeFor(plan: StakePlan, cycle: CompoundCycle): number {
+export function compoundStakeFor(plan: StakePlan, cycle: CompoundCycle): number {
   const pot = cycle.pot >= 0.01 ? cycle.pot : plan.base
   const derisk = plan.deriskAfter !== undefined && plan.deriskPct !== undefined && cycle.rollN >= plan.deriskAfter
   const rollPct = derisk ? plan.deriskPct! : (plan.rollPct ?? 100)
@@ -204,7 +204,7 @@ function compoundStakeFor(plan: StakePlan, cycle: CompoundCycle): number {
   return Math.min(plan.maxStake ?? 5000, pot, Math.max(1, Math.round(raw * 100) / 100))
 }
 
-function compoundSettle(plan: StakePlan, cycle: CompoundCycle, won: boolean, stake: number, payout: number): void {
+export function compoundSettle(plan: StakePlan, cycle: CompoundCycle, won: boolean, stake: number, payout: number): void {
   const base = plan.base
   const working = cycle.pot >= 0.01 ? cycle.pot : base
   if (won) {

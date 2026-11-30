@@ -106,6 +106,13 @@ export class AnalyticsService {
         expiryBars: opts.expiryBars,
         warmupBars: opts.warmupBars,
         startEquity: opts.startEquity,
+        // forward everything the Backtest Lab sends - these used to be dropped for meta: strategies, so Compound / Direction / Edge trigger / costs silently did nothing for MSL scripts
+        stakePlan: opts.stakePlan,
+        direction: opts.direction,
+        edgeTrigger: opts.edgeTrigger,
+        spreadPct: opts.spreadPct,
+        slippagePct: opts.slippagePct,
+        commissionPct: opts.commissionPct,
       })
     }
     // deep read: the backtest lab sees the full accumulated history (up to 2200 bars)

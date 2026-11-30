@@ -79,7 +79,7 @@ import { binanceDataBlock, binanceReaderScope } from './binancefeed'
 import { parseStrategyScript, evaluateStrategyScript, clearMslState, flattenStmts, listScriptInputs, sanitizeInputOverrides, type MslInputDecl, type MslInputValue, type MslEvalResult, type MslSourceRead, type MslSeriesCtx, type MslBarValue, type MslAst, setOtcFpReader, setRegimeBoardReader, setLlBoardReader, setPanelReader, getPanelReader, type RegimeBoardLookup, type MslPanelOut } from '../analytics/strategylang'
 import type { LeadLagBoardService } from './leadlagboard'
 import { getStrategy } from '../strategies/builtin'
-import { directionBreakdown } from '../strategies/backtest'
+import { directionBreakdown, compoundStakeFor, compoundSettle, type CompoundCycle, type BacktestOptions } from '../strategies/backtest'
 import { sharpeRatio } from '../analytics/quant'
 
 // ---------- backtest support (safe, pure-candle subset only) ----------
@@ -3022,7 +3022,11 @@ export class MetaStrategyService {
     id: string,
     asset: string,
     tf: Timeframe,
-    opts: { amount?: number; payout?: number; expiryBars?: number; warmupBars?: number; startEquity?: number } = {},
+    opts: {
+      amount?: number; payout?: number; expiryBars?: number; warmupBars?: number; startEquity?: number
+      stakePlan?: BacktestOptions['stakePlan']; direction?: 'call' | 'put' | 'both'; edgeTrigger?: boolean
+      spreadPct?: number; slippagePct?: number; commissionPct?: number
+    } = {},
   ): BacktestResult {
     const spec = this.get(id)
     if (!spec) throw new Error(`unknown meta-strategy ${id}`)
@@ -3078,6 +3082,14 @@ export class MetaStrategyService {
     const rets: number[] = []
     let peak = equity
     let maxDD = 0
+    // same Backtest Lab options strategies/backtest.ts honours (compounding ladder, side filter, edge trigger, costs) - previously ignored here
+    const wantDir = opts.direction ?? 'both'
+    const costPct = Math.max(0, opts.spreadPct ?? 0) + Math.max(0, opts.slippagePct ?? 0)
+    const commissionPct = Math.max(0, opts.commissionPct ?? 0)
+    const compoundPlan = opts.stakePlan?.kind === 'compound' ? opts.stakePlan : null
+    const cycle: CompoundCycle = { pot: 0, rollN: 0, halted: false }
+    let compoundCycles = 0
+    let prevEvalDir: 'call' | 'put' | 'none' = 'none'
 
     // a script's reads are computed only for the sources it references; a conditions-built spec needs its own conditions' sources
     const needed: Set<string> | null = ast ? new Set([...collectFieldSources(ast)].map((n) => (n.includes(':') ? n.slice(0, n.indexOf(':')) : n))) : new Set(spec.conditions.map((c) => c.source as string))
@@ -3104,16 +3116,26 @@ export class MetaStrategyService {
         } catch (err) {
           result = { direction: 'none', score: 0, confidence: 0, conditions: [], notes: `replay error: ${err instanceof Error ? err.message : String(err)}` }
         }
+        if (compoundPlan && cycle.halted) { cycle.pot = 0; cycle.rollN = 0; cycle.halted = false; compoundCycles++ } // stopOnLoss / periods ended a cycle: reseed at base like strategies/backtest.ts
+        if (wantDir !== 'both' && result.direction !== 'none' && result.direction !== wantDir) result = { ...result, direction: 'none' }
+        if (opts.edgeTrigger) {
+          const suppress = result.direction !== 'none' && result.direction === prevEvalDir
+          prevEvalDir = result.direction
+          if (suppress) continue
+        }
         if (result.direction === 'none') continue
-        const entry = candles[i].close
+        const rawEntry = candles[i].close
+        const entry = result.direction === 'call' ? rawEntry * (1 + costPct / 100) : rawEntry * (1 - costPct / 100)
         const exitCandle = candles[i + expiryBars]
-        const stake = Math.min(amount, equity)
+        const stake = Math.min(compoundPlan ? compoundStakeFor(compoundPlan, cycle) : amount, equity)
         if (stake <= 0) break
+        const commission = stake * (commissionPct / 100)
         const won = result.direction === 'call' ? exitCandle.close > entry : exitCandle.close < entry
         const draw = exitCandle.close === entry
-        const pnl = draw ? 0 : won ? stake * payout : -stake
+        const pnl = (draw ? 0 : won ? stake * payout : -stake) - commission
         equity += pnl
         rets.push(pnl / Math.max(stake, 0.01))
+        if (compoundPlan && !draw) compoundSettle(compoundPlan, cycle, won, stake, payout)
         trades.push({
           ts: exitCandle.time,
           side: result.direction,
@@ -3171,6 +3193,7 @@ export class MetaStrategyService {
         startEquity,
         byDirection,
       },
+      ...(compoundPlan ? { compoundCycles } : {}),
     }
   }
 }
