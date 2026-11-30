@@ -158,6 +158,11 @@ def _alias_ticker(ticker, table, norm):
     return norm.get(_norm_key(ticker))
 
 
+def _is_otc_ticker(ticker):
+    """True for any OTC dialect (EURUSD-OTC / EURUSD_otc / EURUSD(OTC))."""
+    return "OTC" in str(ticker or "").upper()
+
+
 def _canonical_ticker(ticker):
     """Map any ticker dialect to the name THIS account actually uses."""
     t = _alias_ticker(ticker, _asset_ids, _asset_norm)
@@ -1957,7 +1962,18 @@ class Handler(BaseHTTPRequestHandler):
                         # (EURUSD_otc -> EURUSD-OTC etc.) - buy_digital_spot
                         # matches underlying names server-side and buyv3 needs
                         # an id resolved from THIS account's tables
+                        # FEED-FAMILY GUARD: a REAL ticker must never be bought as its OTC twin (or the reverse). The id/alias resolution above is dialect-tolerant on purpose, so
+                        # refuse the order outright if the instrument it resolved to is on the other side of the real/OTC line from what the caller asked for.
+                        _req_asset = asset
                         asset = _canonical_ticker(asset) or asset
+                        _owner = None
+                        if tb_id is not None:
+                            for _t, _v in _asset_ids_by_group.get(tb_group, {}).items():
+                                if _v == tb_id:
+                                    _owner = _t
+                                    break
+                        if _is_otc_ticker(_req_asset) != _is_otc_ticker(asset) or (_owner is not None and _is_otc_ticker(_owner) != _is_otc_ticker(_req_asset)):
+                            return self._send(_err(f"feed-family mismatch: asked for {_req_asset} but the broker instrument resolved to {_owner or asset} - refusing so a real pair is never traded as OTC (or the reverse)"), 400)
                         if digital_req:
                             if dig_id is not None:
                                 check, order_id = _buy_digital_spot(amount, asset, direction, expiry)
