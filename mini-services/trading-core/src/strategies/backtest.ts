@@ -3,6 +3,8 @@
 //  - binary: fixed stake, settles at expiryBars close vs entry (win = stake*payout)
 //  - spot:   enters at close, exits on opposite signal / TP / SL / max bars
 import type { BacktestResult, BacktestTrade, Candle, StrategyDef, Timeframe } from '../types'
+import { TIMEFRAME_SECONDS } from '../types'
+import { passesTimeFilter, timeFilterActive, timeStats, type TimeFilter } from './timeslice'
 import { defaultParams, getStrategy } from './builtin'
 import { sharpeRatio } from '../analytics/quant'
 import type { StakePlan } from '../plugins/autopilot'
@@ -185,6 +187,9 @@ export interface BacktestOptions {
   // that signal were 'none'); 'both' (or unset) preserves current behavior
   // exactly.
   direction?: 'call' | 'put' | 'both'
+  // Only take signals whose entry time (close of the signal bar) is on these weekdays / sessions / hours. Skipped signals are counted, not traded, so a compounding
+  // ladder only ever sees the trades that were actually taken.
+  timeFilter?: TimeFilter
 }
 
 /** Mutable compounding-cycle state, mirroring autopilot.ts's RuntimeState
@@ -260,6 +265,7 @@ export function backtest(candles: Candle[], asset: string, tf: Timeframe, opts: 
   let maxDD = 0
   const compoundPlan = mode === 'binary' && opts.stakePlan?.kind === 'compound' ? opts.stakePlan : null
   const cycle: CompoundCycle = { pot: 0, rollN: 0, halted: false }
+  let timeSkipped = 0
   let compoundCycles = 0 // how many times stopOnLoss ended a cycle and a fresh one restarted at base
 
   // -------- binary settlement --------
@@ -287,6 +293,8 @@ export function backtest(candles: Candle[], asset: string, tf: Timeframe, opts: 
         if (suppress) continue
       }
       if (ev.direction === 'none') continue
+      const entryTs = candles[i].time + TIMEFRAME_SECONDS[tf]
+      if (timeFilterActive(opts.timeFilter) && !passesTimeFilter(entryTs, opts.timeFilter)) { timeSkipped++; continue }
       const rawEntry = candles[i].close
       const entry = ev.direction === 'call' ? rawEntry * (1 + costPct / 100) : rawEntry * (1 - costPct / 100)
       const exitCandle = candles[i + expiryBars]
@@ -302,6 +310,7 @@ export function backtest(candles: Candle[], asset: string, tf: Timeframe, opts: 
       if (compoundPlan && !draw) compoundSettle(compoundPlan, cycle, won, stake, payout)
       trades.push({
         ts: exitCandle.time,
+        entryTs,
         side: ev.direction === 'call' ? 'call' : 'put',
         entry,
         exit: exitCandle.close,
@@ -445,5 +454,11 @@ export function backtest(candles: Candle[], asset: string, tf: Timeframe, opts: 
       byDirection,
     },
     ...(compoundPlan ? { compoundCycles } : {}),
+    ...(mode === 'binary'
+      ? {
+          timeStats: timeStats(trades, expiryBars * TIMEFRAME_SECONDS[tf], opts.timeFilter?.utcOffsetHours ?? 0),
+          ...(timeFilterActive(opts.timeFilter) ? { timeFilter: { ...opts.timeFilter, skipped: timeSkipped } } : {}),
+        }
+      : {}),
   }
 }

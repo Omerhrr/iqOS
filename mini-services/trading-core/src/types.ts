@@ -472,6 +472,8 @@ export interface BacktestTrade {
   amount: number
   pnl: number
   status: 'won' | 'lost' | 'push' // Task 58: pushes are their own neutral outcome, never wins
+  /** unix seconds the order would have been placed (the close of the signal bar); ts is the settlement time */
+  entryTs?: number
 }
 
 export interface BacktestResult {
@@ -515,6 +517,10 @@ export interface BacktestResult {
   // walking the rest of the history (a live bot would instead stand down
   // for bot_restart - see backtest.ts's compound-cycle loop).
   compoundCycles?: number
+  /** present when the run took a day/time/session filter or asked for the time split: when this strategy wins/loses (by entry hour, weekday, session) */
+  timeStats?: import('./strategies/timeslice').TimeStats
+  /** echo of the filter the run applied, with how many signals it skipped */
+  timeFilter?: import('./strategies/timeslice').TimeFilter & { skipped: number }
 }
 
 // ---------- Indicator registry ----------

@@ -942,6 +942,7 @@ export class BrainTraderService {
           expiryBars: number
           expirySec?: number
           mode: 'paper' | 'live'
+          marketScope?: 'all' | 'real' | 'otc'
           strategy: string
           note: string
         }): Promise<{ ok: boolean; error?: string }>
@@ -956,6 +957,7 @@ export class BrainTraderService {
         expiryBars: Math.max(1, Math.round(dec.expirySec / TIMEFRAME_SECONDS[this.config.tf])),
         expirySec: kind === 'blitz' || kind === 'digital' || kind === 'binary' ? dec.expirySec : undefined,
         mode: exec.accountSource === 'iq' ? 'live' : 'paper',
+        marketScope: this.config.marketScope, // enforced again inside placeOrder: a real-only trader can never put an -OTC pair on the account
         strategy: `brain:${dec.strategyId}`,
         note: `${BRAIN_TRADER_NOTE} ${dec.id}`,
       })

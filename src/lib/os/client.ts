@@ -5306,7 +5306,7 @@ export interface BacktestResult {
   tf: Timeframe
   mode: 'binary' | 'spot'
   candlesTested: number
-  trades: { ts: number; side: string; entry: number; exit: number; amount: number; pnl: number; status: string }[]
+  trades: { ts: number; entryTs?: number; side: string; entry: number; exit: number; amount: number; pnl: number; status: string }[]
   equityCurve: { time: number; value: number }[]
   metrics: {
     totalTrades: number
@@ -5338,6 +5338,28 @@ export interface BacktestResult {
   // walking the rest of history (a live bot would instead stand down for
   // bot_restart).
   compoundCycles?: number
+  /** when this strategy wins / loses, by ENTRY hour, weekday and session (binary runs) */
+  timeStats?: TimeStats
+  /** echo of the day/time/session filter the run applied + how many signals it skipped */
+  timeFilter?: BacktestTimeFilter & { skipped: number }
+}
+
+export type SessionId = 'asia' | 'london' | 'overlap' | 'newyork' | 'late'
+/** Which signals a Backtest Lab run may take. Empty/undefined = all. Weekdays 0 = Sunday; hours 0-23 (hourFrom > hourTo wraps midnight); utcOffsetHours shifts the clock. */
+export interface BacktestTimeFilter {
+  days?: number[]
+  sessions?: SessionId[]
+  hourFrom?: number
+  hourTo?: number
+  utcOffsetHours?: number
+}
+export interface TimeSlice { key: string; label: string; trades: number; wins: number; losses: number; winRate: number; netPnl: number; expectancy: number }
+export interface TimeStats {
+  utcOffsetHours: number
+  byHour: TimeSlice[]
+  byWeekday: TimeSlice[]
+  bySession: TimeSlice[]
+  grid: Array<{ dow: number; hour: number; trades: number; wins: number; losses: number; winRate: number }>
 }
 
 // Mirrors mini-services/trading-core's autopilot.ts StakePlan - the SAME

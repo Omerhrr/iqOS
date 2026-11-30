@@ -79,6 +79,7 @@ import { binanceDataBlock, binanceReaderScope } from './binancefeed'
 import { parseStrategyScript, evaluateStrategyScript, clearMslState, flattenStmts, listScriptInputs, sanitizeInputOverrides, type MslInputDecl, type MslInputValue, type MslEvalResult, type MslSourceRead, type MslSeriesCtx, type MslBarValue, type MslAst, setOtcFpReader, setRegimeBoardReader, setLlBoardReader, setPanelReader, getPanelReader, type RegimeBoardLookup, type MslPanelOut } from '../analytics/strategylang'
 import type { LeadLagBoardService } from './leadlagboard'
 import { getStrategy } from '../strategies/builtin'
+import { passesTimeFilter, timeFilterActive, timeStats, type TimeFilter } from '../strategies/timeslice'
 import { directionBreakdown, compoundStakeFor, compoundSettle, type CompoundCycle, type BacktestOptions } from '../strategies/backtest'
 import { sharpeRatio } from '../analytics/quant'
 
@@ -3025,7 +3026,7 @@ export class MetaStrategyService {
     opts: {
       amount?: number; payout?: number; expiryBars?: number; warmupBars?: number; startEquity?: number
       stakePlan?: BacktestOptions['stakePlan']; direction?: 'call' | 'put' | 'both'; edgeTrigger?: boolean
-      spreadPct?: number; slippagePct?: number; commissionPct?: number
+      spreadPct?: number; slippagePct?: number; commissionPct?: number; timeFilter?: TimeFilter
     } = {},
   ): BacktestResult {
     const spec = this.get(id)
@@ -3089,6 +3090,7 @@ export class MetaStrategyService {
     const compoundPlan = opts.stakePlan?.kind === 'compound' ? opts.stakePlan : null
     const cycle: CompoundCycle = { pot: 0, rollN: 0, halted: false }
     let compoundCycles = 0
+    let timeSkipped = 0
     let prevEvalDir: 'call' | 'put' | 'none' = 'none'
 
     // a script's reads are computed only for the sources it references; a conditions-built spec needs its own conditions' sources
@@ -3124,6 +3126,8 @@ export class MetaStrategyService {
           if (suppress) continue
         }
         if (result.direction === 'none') continue
+        const entryTs = candles[i].time + TIMEFRAME_SECONDS[tf]
+        if (timeFilterActive(opts.timeFilter) && !passesTimeFilter(entryTs, opts.timeFilter)) { timeSkipped++; continue }
         const rawEntry = candles[i].close
         const entry = result.direction === 'call' ? rawEntry * (1 + costPct / 100) : rawEntry * (1 - costPct / 100)
         const exitCandle = candles[i + expiryBars]
@@ -3138,6 +3142,7 @@ export class MetaStrategyService {
         if (compoundPlan && !draw) compoundSettle(compoundPlan, cycle, won, stake, payout)
         trades.push({
           ts: exitCandle.time,
+          entryTs,
           side: result.direction,
           entry,
           exit: exitCandle.close,
@@ -3194,6 +3199,8 @@ export class MetaStrategyService {
         byDirection,
       },
       ...(compoundPlan ? { compoundCycles } : {}),
+      timeStats: timeStats(trades, expiryBars * TIMEFRAME_SECONDS[tf], opts.timeFilter?.utcOffsetHours ?? 0),
+      ...(timeFilterActive(opts.timeFilter) ? { timeFilter: { ...opts.timeFilter, skipped: timeSkipped } } : {}),
     }
   }
 }

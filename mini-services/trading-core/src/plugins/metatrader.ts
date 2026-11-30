@@ -1453,6 +1453,7 @@ export class MetaTraderService {
           expiryBars: number
           expirySec?: number
           mode: 'paper' | 'live'
+          marketScope?: 'all' | 'real' | 'otc'
           strategy: string
           note: string
         }): Promise<{ ok: boolean; error?: string }>
@@ -1476,6 +1477,7 @@ export class MetaTraderService {
         expiryBars,
         expirySec,
         mode: exec.accountSource === 'iq' ? 'live' : 'paper',
+        marketScope: this.config.marketScope, // enforced again inside placeOrder: a real-only trader can never put an -OTC pair on the account
         strategy: `meta:${this.config.signalSource}${this.config.signalSource === 'meta-strategy' && this.config.metaStrategyId ? `:${this.config.metaStrategyId}` : ''}`,
         note: META_TRADER_NOTE,
       })

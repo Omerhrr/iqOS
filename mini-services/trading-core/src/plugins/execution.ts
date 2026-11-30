@@ -400,7 +400,12 @@ export class ExecutionService {
     leverage?: number
     strategy?: string
     note?: string
+    /** the calling trader's Feed-family setting. Last line of defence behind each trader's own pool filter: 'real' refuses any -OTC ticker, 'otc' refuses any non -OTC ticker. */
+    marketScope?: 'all' | 'real' | 'otc'
   }): Promise<{ ok: boolean; position?: Position; error?: string }> {
+    const isOtcTicker = req.asset.toUpperCase().includes('-OTC')
+    if (req.marketScope === 'real' && isOtcTicker) return { ok: false, error: `market scope is REAL only - ${req.asset} is an OTC feed, skipped` }
+    if (req.marketScope === 'otc' && !isOtcTicker) return { ok: false, error: `market scope is OTC only - ${req.asset} is a real feed, skipped` }
     const mode = req.mode ?? 'paper'
     // THE BUG: riskCheck() (daily-loss limit, max stake, max concurrent
     // positions, loss-streak cooldown, sentinel pre-trade, market-hours) used

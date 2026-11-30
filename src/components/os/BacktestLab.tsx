@@ -8,12 +8,14 @@ import { Input } from '@/components/ui/input'
 import type {
   AssetRow,
   BacktestResult,
+  BacktestTimeFilter,
   GridSearchResult,
   HeatmapData,
   OptRow,
   StrategyInfo,
   SweepResult,
   SweepSpec,
+  TimeStats,
   Timeframe,
   WalkForwardResult,
 } from '@/lib/os/client'
@@ -402,6 +404,190 @@ function DirSplitBlock({ byDirection }: { byDirection: { call: DirMetrics; put: 
 // Manual override for which side(s) a run takes, instead of always taking
 // both and reporting a blended average (see backtest.ts/optimize.ts's
 // `direction` option). 'both' preserves the original default behavior.
+// ---------------------------------------------------------------- when to trade (day / session / hour)
+
+const DOW_LABELS = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat']
+const SESSION_OPTS: { id: 'asia' | 'london' | 'overlap' | 'newyork' | 'late'; label: string }[] = [
+  { id: 'asia', label: 'Asia 00-07' },
+  { id: 'london', label: 'London 07-12' },
+  { id: 'overlap', label: 'London/NY 12-16' },
+  { id: 'newyork', label: 'New York 16-21' },
+  { id: 'late', label: 'Late 21-24' },
+]
+
+interface TimeFilterState { days: number[]; sessions: string[]; hourFrom: string; hourTo: string; offset: string }
+const NO_TIME_FILTER: TimeFilterState = { days: [], sessions: [], hourFrom: '', hourTo: '', offset: '0' }
+
+/** the filter object the kernel takes (undefined when nothing is restricted) */
+function timeFilterBody(f: TimeFilterState): BacktestTimeFilter | undefined {
+  const out: BacktestTimeFilter = {}
+  if (f.days.length) out.days = f.days
+  if (f.sessions.length) out.sessions = f.sessions as BacktestTimeFilter['sessions']
+  if (f.hourFrom !== '' && f.hourTo !== '' && Number.isFinite(Number(f.hourFrom)) && Number.isFinite(Number(f.hourTo))) {
+    out.hourFrom = Number(f.hourFrom)
+    out.hourTo = Number(f.hourTo)
+  }
+  const off = Number(f.offset)
+  if (Number.isFinite(off) && off !== 0) out.utcOffsetHours = off
+  return out.days || out.sessions || out.hourFrom !== undefined ? out : undefined
+}
+
+function Chip({ on, onClick, children }: { on: boolean; onClick: () => void; children: React.ReactNode }) {
+  return (
+    <button
+      type="button"
+      onClick={onClick}
+      className={`rounded border px-2 py-0.5 font-mono text-[10px] ${on ? 'border-cyan-500/60 bg-cyan-500/15 text-cyan-300' : 'border-[#1c2739] bg-[#101828] text-[#7c8aa5] hover:text-[#9aa8bd]'}`}
+    >
+      {children}
+    </button>
+  )
+}
+
+function WhenToTradeBar({ value, onChange }: { value: TimeFilterState; onChange: (v: TimeFilterState) => void }) {
+  const inCls = 'h-7 border-[#1c2739] bg-[#101828] px-2 font-mono text-[11px] text-[#c8d3e6]'
+  const active = !!timeFilterBody(value)
+  const toggle = <T,>(arr: T[], x: T) => (arr.includes(x) ? arr.filter((y) => y !== x) : [...arr, x])
+  return (
+    <div className="flex flex-wrap items-end gap-x-4 gap-y-2 rounded-lg border border-[#1c2739] bg-[#0b111c] p-3">
+      <div>
+        <div className="mb-1 text-[9px] font-semibold uppercase tracking-[0.18em] text-[#7c8aa5]">Days (entry)</div>
+        <div className="flex gap-1">
+          {DOW_LABELS.map((d, i) => (
+            <Chip key={d} on={value.days.includes(i)} onClick={() => onChange({ ...value, days: toggle(value.days, i) })}>
+              {d}
+            </Chip>
+          ))}
+        </div>
+      </div>
+      <div>
+        <div className="mb-1 text-[9px] font-semibold uppercase tracking-[0.18em] text-[#7c8aa5]">Session (UTC)</div>
+        <div className="flex flex-wrap gap-1">
+          {SESSION_OPTS.map((s) => (
+            <Chip key={s.id} on={value.sessions.includes(s.id)} onClick={() => onChange({ ...value, sessions: toggle(value.sessions, s.id) })}>
+              {s.label}
+            </Chip>
+          ))}
+        </div>
+      </div>
+      <div>
+        <div className="mb-1 text-[9px] font-semibold uppercase tracking-[0.18em] text-[#7c8aa5]">Hours (0-23)</div>
+        <div className="flex items-center gap-1 font-mono text-[10px] text-[#4b5a72]">
+          <Input value={value.hourFrom} onChange={(e) => onChange({ ...value, hourFrom: e.target.value.replace(/[^0-9]/g, '').slice(0, 2) })} placeholder="from" className={`${inCls} w-14`} />
+          to
+          <Input value={value.hourTo} onChange={(e) => onChange({ ...value, hourTo: e.target.value.replace(/[^0-9]/g, '').slice(0, 2) })} placeholder="to" className={`${inCls} w-14`} />
+        </div>
+      </div>
+      <div>
+        <div className="mb-1 text-[9px] font-semibold uppercase tracking-[0.18em] text-[#7c8aa5]">My clock (UTC+)</div>
+        <Input value={value.offset} onChange={(e) => onChange({ ...value, offset: e.target.value.replace(/[^0-9.\-]/g, '').slice(0, 5) })} className={`${inCls} w-16`} />
+      </div>
+      <div className="flex items-center gap-2 pb-0.5">
+        <Button type="button" onClick={() => onChange(NO_TIME_FILTER)} disabled={!active && value.offset === '0'} className="h-7 bg-[#101828] px-3 text-[10px] text-[#9aa8bd] hover:bg-[#1a2538]">
+          All times
+        </Button>
+        <span className="font-mono text-[9px] text-[#4b5a72]">
+          {active ? 'only signals inside this window are taken' : 'empty = every day and hour'} · hour window may wrap midnight (22 to 3)
+        </span>
+      </div>
+    </div>
+  )
+}
+
+const BREAKEVEN_85 = 100 / 1.85
+const rateCls = (wr: number, n: number) => (n === 0 ? 'text-[#3d4c66]' : n < 10 ? 'text-amber-400/80' : wr >= BREAKEVEN_85 ? 'text-emerald-400' : 'text-rose-400')
+
+function SliceBars({ title, rows, onPick, cols }: { title: string; rows: TimeStats['byHour']; onPick?: (key: string) => void; cols?: number }) {
+  const maxN = Math.max(1, ...rows.map((r) => r.trades))
+  return (
+    <div className="rounded border border-[#1c2739] bg-[#101828] p-2">
+      <div className="mb-1 text-[10px] font-semibold uppercase tracking-wider text-[#7c8aa5]">{title}</div>
+      <div className="grid gap-x-3 gap-y-0.5" style={{ gridTemplateColumns: `repeat(${cols ?? 1}, minmax(0, 1fr))` }}>
+        {rows.map((r) => (
+          <button
+            key={r.key}
+            type="button"
+            onClick={() => onPick?.(r.key)}
+            title={r.trades ? `${r.trades} trades (${r.wins}W/${r.losses}L) · ${fmtMoney(r.netPnl)} net` : 'no trades'}
+            className="flex items-center gap-1.5 text-left font-mono text-[10px] hover:bg-[#162033]"
+          >
+            <span className="w-24 shrink-0 truncate text-[#9aa8bd]">{r.label}</span>
+            <span className="h-1.5 w-12 shrink-0 overflow-hidden rounded bg-[#0b111c]">
+              <span className={`block h-full ${r.trades && r.winRate >= BREAKEVEN_85 ? 'bg-emerald-500/70' : 'bg-rose-500/60'}`} style={{ width: `${(r.trades / maxN) * 100}%` }} />
+            </span>
+            <span className={`w-12 shrink-0 text-right font-bold ${rateCls(r.winRate, r.trades)}`}>{r.trades ? `${r.winRate.toFixed(0)}%` : '-'}</span>
+            <span className="text-[#4b5a72]">{r.trades}</span>
+          </button>
+        ))}
+      </div>
+    </div>
+  )
+}
+
+function TimeSplitBlock({ stats, onPickSession, onPickDay, onPickHour }: { stats: TimeStats; onPickSession: (k: string) => void; onPickDay: (k: string) => void; onPickHour: (k: string) => void }) {
+  const MIN = 15
+  const best = (rows: TimeStats['byHour']) => {
+    const ok = rows.filter((r) => r.trades >= MIN)
+    if (!ok.length) return null
+    return { hi: ok.reduce((a, b) => (b.winRate > a.winRate ? b : a)), lo: ok.reduce((a, b) => (b.winRate < a.winRate ? b : a)) }
+  }
+  const bh = best(stats.byHour), bs = best(stats.bySession), bd = best(stats.byWeekday)
+  const gridMap = new Map<number, TimeStats['grid'][number]>(stats.grid.map((g) => [g.dow * 24 + g.hour, g]))
+  /** CSS colour of one day x hour cell: green above break-even, red below, faint when under 5 trades */
+  const shade = (g?: { trades: number; winRate: number }): string => {
+    if (!g || g.trades === 0) return '#0b111c'
+    const d = (g.winRate - BREAKEVEN_85) / 20 // +-20 points = full colour
+    const a = Math.min(0.85, 0.15 + Math.abs(d) * 0.7) * (g.trades < 5 ? 0.45 : 1)
+    return d >= 0 ? `rgba(16,185,129,${a.toFixed(2)})` : `rgba(244,63,94,${a.toFixed(2)})`
+  }
+  return (
+    <div className="rounded-lg border border-[#1c2739] bg-[#0b111c] p-3 lg:col-span-2">
+      <h4 className="mb-1 text-[11px] font-semibold uppercase tracking-[0.18em] text-[#7c8aa5]">When it works - by entry time ({stats.utcOffsetHours === 0 ? 'UTC' : `UTC${stats.utcOffsetHours > 0 ? '+' : ''}${stats.utcOffsetHours}`})</h4>
+      <p className="mb-2 font-mono text-[9px] leading-relaxed text-[#4b5a72]">
+        Green = win rate above break-even at 85% payout ({BREAKEVEN_85.toFixed(1)}%), red = below, amber = under 10 trades (noise). Click a row to filter the next run to it.
+        {bs && ` Best session (${MIN}+ trades): ${bs.hi.label} ${bs.hi.winRate.toFixed(0)}% · worst: ${bs.lo.label} ${bs.lo.winRate.toFixed(0)}%.`}
+        {bd && ` Best day: ${bd.hi.label} ${bd.hi.winRate.toFixed(0)}% · worst: ${bd.lo.label} ${bd.lo.winRate.toFixed(0)}%.`}
+        {bh && ` Best hour: ${bh.hi.label} ${bh.hi.winRate.toFixed(0)}% · worst: ${bh.lo.label} ${bh.lo.winRate.toFixed(0)}%.`}
+      </p>
+      <div className="grid grid-cols-1 gap-2 md:grid-cols-2">
+        <SliceBars title="By session" rows={stats.bySession} onPick={onPickSession} />
+        <SliceBars title="By weekday" rows={stats.byWeekday} onPick={onPickDay} />
+      </div>
+      <div className="mt-2">
+        <SliceBars title="By hour" rows={stats.byHour} onPick={onPickHour} cols={2} />
+      </div>
+      <div className="mt-2 overflow-x-auto rounded border border-[#1c2739] bg-[#101828] p-2">
+        <div className="mb-1 text-[10px] font-semibold uppercase tracking-wider text-[#7c8aa5]">Day x hour (win rate)</div>
+        <div className="inline-grid gap-px font-mono text-[8px]" style={{ gridTemplateColumns: `28px repeat(24, 18px)` }}>
+          <span />
+          {Array.from({ length: 24 }, (_, h) => (
+            <span key={h} className="text-center text-[#4b5a72]">{h}</span>
+          ))}
+          {DOW_LABELS.map((d, dow) => (
+            <div key={d} className="contents">
+              <span className="pr-1 text-right text-[#7c8aa5]">{d}</span>
+              {Array.from({ length: 24 }, (_, h) => {
+                const g = gridMap.get(dow * 24 + h)
+                return (
+                  <span
+                    key={h}
+                    title={g ? `${d} ${String(h).padStart(2, '0')}:00 - ${g.trades} trades (${g.wins}W/${g.losses}L) ${g.winRate.toFixed(0)}%` : `${d} ${h}:00 - no trades`}
+                    className="h-4 rounded-[2px]"
+                    style={{ background: shade(g) }}
+                  />
+                )
+              })}
+            </div>
+          ))}
+        </div>
+      </div>
+      <p className="mt-2 font-mono text-[9px] leading-relaxed text-amber-400/80">
+        Picking the best hours AFTER seeing this table is in-sample: with 24 hours x 7 days some will look good by luck. Treat a filter as a hypothesis and confirm it on a different stretch of history (Walk-Forward) before trading it.
+      </p>
+    </div>
+  )
+}
+
 function DirectionPicker({ value, onChange }: { value: 'both' | 'call' | 'put'; onChange: (v: 'both' | 'call' | 'put') => void }) {
   return (
     <div className="flex h-8 overflow-hidden rounded border border-[#1c2739] bg-[#101828]">
@@ -533,6 +719,7 @@ function SingleTab({ asset, strategies }: { asset: string; strategies: StrategyI
   const [commissionPct, setCommissionPct] = useState('0')
   const [edgeTrigger, setEdgeTrigger] = useState(false)
   const [direction, setDirection] = useState<'both' | 'call' | 'put'>('both')
+  const [timeFilter, setTimeFilter] = useState<TimeFilterState>(NO_TIME_FILTER)
   const [paramValues, setParamValues] = useState<Record<string, Record<string, string>>>({})
   const [result, setResult] = useState<BacktestResult | null>(null)
   const [busy, setBusy] = useState(false)
@@ -596,6 +783,7 @@ function SingleTab({ asset, strategies }: { asset: string; strategies: StrategyI
         stakePlan,
         direction,
         edgeTrigger,
+        timeFilter: timeFilterBody(timeFilter),
       })
       if (res.ok && res.result) setResult(res.result)
       else setError(res.error ?? 'backtest failed')
@@ -715,6 +903,8 @@ function SingleTab({ asset, strategies }: { asset: string; strategies: StrategyI
           on {asset} · live sim history
         </span>
       </div>
+
+      {mode === 'binary' && <WhenToTradeBar value={timeFilter} onChange={setTimeFilter} />}
 
       {compoundActive && (
         <div className="flex flex-wrap items-end gap-2 rounded-lg border border-cyan-900/50 bg-cyan-950/10 p-3">
@@ -848,6 +1038,24 @@ function SingleTab({ asset, strategies }: { asset: string; strategies: StrategyI
                 ))}
               </div>
             </div>
+          )}
+
+          {result?.timeFilter && (
+            <div className="rounded-lg border border-cyan-900/50 bg-cyan-950/10 px-3 py-2 font-mono text-[10px] text-cyan-300 lg:col-span-2">
+              Time filter on: {result.timeFilter.skipped} signal{result.timeFilter.skipped === 1 ? '' : 's'} outside the window skipped, {m.totalTrades} taken
+              {result.timeFilter.days?.length ? ` · days ${result.timeFilter.days.map((d) => DOW_LABELS[d]).join('/')}` : ''}
+              {result.timeFilter.sessions?.length ? ` · ${result.timeFilter.sessions.join(' + ')}` : ''}
+              {result.timeFilter.hourFrom !== undefined ? ` · ${String(result.timeFilter.hourFrom).padStart(2, '0')}:00-${String(result.timeFilter.hourTo).padStart(2, '0')}:59` : ''}
+              . Run with &quot;All times&quot; to see every hour.
+            </div>
+          )}
+          {result?.timeStats && m.totalTrades > 0 && (
+            <TimeSplitBlock
+              stats={result.timeStats}
+              onPickSession={(k) => setTimeFilter((f) => ({ ...f, sessions: f.sessions.includes(k) ? f.sessions.filter((x) => x !== k) : [...f.sessions, k] }))}
+              onPickDay={(k) => setTimeFilter((f) => ({ ...f, days: f.days.includes(Number(k)) ? f.days.filter((x) => x !== Number(k)) : [...f.days, Number(k)] }))}
+              onPickHour={(k) => setTimeFilter((f) => ({ ...f, hourFrom: k, hourTo: k }))}
+            />
           )}
         </div>
       )}

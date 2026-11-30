@@ -2633,7 +2633,8 @@ export class ModeService {
     try {
       const open = this.ctx.use<MarketDataService>('market').assets.filter((a) => a.open).map((a) => a.ticker)
       const wl = this.config.watchlist
-      const base = wl.length ? (this.config.watchlistMode === 'exclude' ? open.filter((a) => !wl.includes(a)) : open.filter((a) => wl.includes(a))) : open
+      const scoped = open.filter((a) => this.scopeAllows(a))
+      const base = wl.length ? (this.config.watchlistMode === 'exclude' ? scoped.filter((a) => !wl.includes(a)) : scoped.filter((a) => wl.includes(a))) : scoped
       return this.subMinuteList(base)
     } catch {
       return []
@@ -3217,6 +3218,7 @@ export class ModeService {
           expiryBars: number
           expirySec?: number
           mode: 'paper' | 'live'
+          marketScope?: 'all' | 'real' | 'otc'
           strategy: string
           note: string
         }): Promise<{ ok: boolean; error?: string }>
@@ -3243,6 +3245,7 @@ export class ModeService {
         // account source is the single routing truth (same as /trade and
         // autopilot.ts's bot execution path).
         mode: exec.accountSource === 'iq' ? 'live' : 'paper',
+        marketScope: this.config.marketScope, // enforced again inside placeOrder: a real-only trader can never put an -OTC pair on the account
         strategy:
           this.config.signalSource === 'cointegration'
             ? 'cointegration-pairs'
@@ -3313,7 +3316,15 @@ export class ModeService {
    * 'only' (default) intersects with the watchlist, 'exclude' removes it.
    * Same semantics assetBlocked enforces per-asset below, applied once so a
    * candidate loop isn't wasting cycles on assets it can never trade. */
-  private candidatePool(open: string[]): string[] {
+  /** false when the Feed-family setting excludes this ticker ('real' drops every -OTC ticker, 'otc' keeps nothing else) */
+  private scopeAllows(asset: string): boolean {
+    const otc = asset.toUpperCase().includes('-OTC')
+    if (this.config.marketScope === 'real') return !otc
+    if (this.config.marketScope === 'otc') return otc
+    return true
+  }
+  private candidatePool(openAll: string[]): string[] {
+    const open = openAll.filter((a) => this.scopeAllows(a)) // scope first: an out-of-scope pair never enters any pool, scan, auto-discover pass or warm-feed pin list
     // 'best' = the Signal tab's Best pairs board supplies the pairs; the watchlist is ignored
     if (this.config.poolMode === 'best') return this.bestPool(open)
     let base = open
@@ -3452,8 +3463,7 @@ export class ModeService {
     // -OTC feeds are the broker's generator - a signal (or a validated edge,
     // or a pin) earned on one family says nothing about the other. 'real'
     // excludes every -OTC ticker; 'otc' admits nothing else.
-    if (this.config.marketScope === 'real' && asset.endsWith('-OTC')) return true
-    if (this.config.marketScope === 'otc' && !asset.endsWith('-OTC')) return true
+    if (!this.scopeAllows(asset)) return true
     // OPTIONS-CAPABILITY: the auto-trader only ever places binary options,
     // but the candidate universe is every open instrument on the account -
     // including margin CFDs (stocks, indices, many commodities) that IQ will

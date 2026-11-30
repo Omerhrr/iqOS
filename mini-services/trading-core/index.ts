@@ -134,6 +134,7 @@ import { setMslAiChat, setMslAiEnabled, aiAnalyze, aiVet, mslAiAvailable } from 
 import { chatComplete, providerStatus as llmProviderStatus } from './src/lib/llm'
 import { wilsonLowerBound as aiWilson } from './src/analytics/mslai-stats'
 import { setBacktestTickFeed, setBacktestFastFeed, getBacktestTickCoverage, backtestMslScript, backtestMslScriptWalkForward, backtestMslScriptCrossAsset, replayMslScript, backtestMslManaged } from './src/analytics/mslbacktest'
+import { cleanTimeFilter } from './src/strategies/timeslice'
 import { hvSeries, ivFromPayout, realizedUpProb } from './src/analytics/ivhv'
 import { buildCalibrationReport, type CalibrationStoreSlice } from './src/analytics/calibration'
 import { computeStepStats, computeIntervalStats } from './src/analytics/randomness'
@@ -5391,6 +5392,7 @@ const httpServer = createServer(async (req, res) => {
               : undefined,
           customSpec: resolveCustomSpec(backtestStrategyId),
           direction: directionOf(body),
+          timeFilter: cleanTimeFilter(body.timeFilter),
         })
         return json(200, { ok: true, result })
         } catch (err) {
