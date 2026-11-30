@@ -76,7 +76,8 @@ import {
 } from '../analytics/metastrategy'
 import { BUILTIN_TV_SPECS } from './builtinTvSpecs'
 import { binanceDataBlock, binanceReaderScope } from './binancefeed'
-import { parseStrategyScript, evaluateStrategyScript, clearMslState, flattenStmts, listScriptInputs, sanitizeInputOverrides, type MslInputDecl, type MslInputValue, type MslEvalResult, type MslSourceRead, type MslSeriesCtx, type MslBarValue, type MslAst, setOtcFpReader, setRegimeBoardReader, setPanelReader, getPanelReader, type RegimeBoardLookup, type MslPanelOut } from '../analytics/strategylang'
+import { parseStrategyScript, evaluateStrategyScript, clearMslState, flattenStmts, listScriptInputs, sanitizeInputOverrides, type MslInputDecl, type MslInputValue, type MslEvalResult, type MslSourceRead, type MslSeriesCtx, type MslBarValue, type MslAst, setOtcFpReader, setRegimeBoardReader, setLlBoardReader, setPanelReader, getPanelReader, type RegimeBoardLookup, type MslPanelOut } from '../analytics/strategylang'
+import type { LeadLagBoardService } from './leadlagboard'
 import { getStrategy } from '../strategies/builtin'
 import { directionBreakdown } from '../strategies/backtest'
 import { sharpeRatio } from '../analytics/quant'
@@ -2726,6 +2727,13 @@ export class MetaStrategyService {
     try { return fn() } finally { setRegimeBoardReader(null) }
   }
 
+  /** `llboard.*` scope: while a script that mentions llboard runs, the lead/lag board is readable for THIS pair (live only). */
+  private llBoardScope<T>(asset: string, tf: string, script: string, fn: () => T): T {
+    if (!/\bllboard\./.test(script)) return fn()
+    setLlBoardReader({ asset, tf, lookup: (t) => this.ctx.use<LeadLagBoardService>('leadLagBoard').lookup(asset, t) })
+    try { return fn() } finally { setLlBoardReader(null) }
+  }
+
   /** `panels.*` scope: while a script that mentions panels. runs, a saved Panel Builder panel is readable for THIS pair (live only). Saves/restores the previous reader so a nested panel evaluation cannot clear the outer one. */
   private panelsScope<T>(asset: string, tf: string, script: string, fn: () => T): T {
     if (!/\bpanels\./.test(script)) return fn()
@@ -2736,7 +2744,7 @@ export class MetaStrategyService {
 
   /** `otcfp.*` scope: while a script that mentions otcfp runs, the OTC footprint collector's tick buffer for THIS pair is readable through buildFootprint (same function as the panel). Memoised per call. */
   private otcfpScope<T>(asset: string, script: string, fn: () => T, tf = '1m'): T {
-    fn = ((inner) => () => this.panelsScope(asset, tf, script, () => this.regimeBoardScope(asset, tf, script, inner)))(fn)
+    fn = ((inner) => () => this.panelsScope(asset, tf, script, () => this.regimeBoardScope(asset, tf, script, () => this.llBoardScope(asset, tf, script, inner))))(fn)
     if (!/\botcfp\./.test(script)) return fn()
     let ticks: ReturnType<OtcFootprintService['ticksFor']> = []
     try { ticks = this.ctx.use<OtcFootprintService>('otcFootprint').ticksFor(asset) } catch { ticks = [] }

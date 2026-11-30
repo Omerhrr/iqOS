@@ -6293,6 +6293,73 @@ function regimeBoardMethod(name: string, args: MslValue[], tfArg: string | undef
   }
 }
 
+
+/** `llboard.*` - the LEAD / LAG BOARD for THIS pair (plugins/leadlagboard.ts, analytics/leadlagboard.ts). LIVE ONLY (a whole-universe scan: fails closed in a backtest or replay).
+ * Every open, ACTIVE asset (stalled, frozen, flat-feed or closed ones are excluded - see active()/why()) is cross-correlated with every other on one timeframe at lags 1-5 bars, so links nobody listed (US2000 vs EURUSD) are discovered.
+ * Leaders are the assets whose past returns predict THIS pair's next bar (sorted strongest first); i is 1-based. Trailing "<tf>" string picks the timeframe (default = the strategy's own).
+ *   ok() active() why() universe() activeCount()
+ *   corrCount() corrAsset(i) corrRho(i)        assets moving WITH (+) or AGAINST (-) this pair right now (lag 0, |rho|*sqrt(n) >= 4.5 and |rho| >= 0.3)
+ *   leaderCount() leader(i) lag(i) rho(i) rho0(i) z(i) stable(i) trigZ(i) expected(i) dir(i) pWin(i) hits(i) trials(i) hitRate(i)
+ *        lag = bars this pair trails the leader, rho = corr(leader[t-lag], this[t]), z = |rho|*sqrt(n) standard errors, stable = same sign and >= 2 se in both halves of the window,
+ *        trigZ = the leader's z-scored return that lands on this pair's NEXT bar, expected = rho*trigZ in this pair's sigma units, dir = +1/-1/0, pWin = model-implied chance the next bar goes that way (in-sample, optimistic),
+ *        hits/trials/hitRate = what actually happened live for this edge (memory only, NaN below 10 trials)
+ *   followerCount() follower(i) followerLag(i) followerRho(i) followerZ(i)     pairs THIS pair leads
+ *   signal(minTrig?, minExpected?, needStable?) +1/-1/0: net direction of the leaders that pass the gates (defaults 1, 0.3, 1); 0 when none pass or they conflict
+ *   signalExp(...) signalCount(...) signalLeader(...) conflict(...)             the same gates: summed expected move, how many leaders pass, the strongest one's ticker, whether passing leaders disagree
+ * HONESTY: relationships are measured in-sample on the last 240 bars and drift; a lead found at 1m bar resolution is not a tick-speed edge; trade only what the live hits/trials back up. */
+export interface LlEdgeV { leader: string; follower: string; lag: number; rho: number; rho0: number; n: number; z: number; stable: boolean; trigZ: number; trigRet: number; expected: number; dir: number; pWin: number; fresh: boolean; hits: number; trials: number }
+export interface LlBoardLookup { tf: string; asset: string; active: boolean; why: string; universe: number; activeCount: number; correlated: { asset: string; rho: number; n: number }[]; leaders: LlEdgeV[]; followers: LlEdgeV[] }
+export interface LlBoardReader { asset: string; tf: string; lookup: (tf: string) => LlBoardLookup | null }
+let llBoardReader: LlBoardReader | null = null
+export function setLlBoardReader(r: LlBoardReader | null): void { llBoardReader = r }
+function llboardMethod(name: string, args: MslValue[], tfArg: string | undefined): MslValue {
+  const r = llBoardReader
+  if (!r) throw new MslRuntimeError('llboard.*() reads the live lead/lag board (a whole-universe scan), which is not available here (live only: not in a backtest or replay)')
+  const known = ['ok', 'active', 'why', 'universe', 'activeCount', 'corrCount', 'corrAsset', 'corrRho', 'leaderCount', 'leader', 'lag', 'rho', 'rho0', 'z', 'stable', 'trigZ', 'expected', 'dir', 'pWin', 'hits', 'trials', 'hitRate', 'followerCount', 'follower', 'followerLag', 'followerRho', 'followerZ', 'signal', 'signalExp', 'signalCount', 'signalLeader', 'conflict']
+  if (!known.includes(name)) throw new MslRuntimeError(`unknown llboard method "llboard.${name}(...)" - use ${known.join('/')}`)
+  const b = r.lookup(tfArg ?? r.tf)
+  if (name === 'ok') return b !== null
+  if (!b) throw new MslRuntimeError(`llboard.${name}() - the lead/lag board has no read for ${r.asset} on ${tfArg ?? r.tf} (not scanned yet, or the asset is not open)`)
+  const idx = (): number => { const v = args[0]; const i = typeof v === 'number' ? Math.round(v) : 1; if (!(i >= 1)) throw new MslRuntimeError(`llboard.${name}(i): i must be 1 or more (1 = strongest)`); return i - 1 }
+  const gates = (): { tz: number; ex: number; st: boolean } => ({ tz: typeof args[0] === 'number' ? args[0] : 1, ex: typeof args[1] === 'number' ? args[1] : 0.3, st: args[2] === undefined ? true : !!args[2] })
+  const passing = (): LlEdgeV[] => { const g = gates(); return b.leaders.filter((e) => e.fresh && e.dir !== 0 && Math.abs(e.trigZ) >= g.tz && Math.abs(e.expected) >= g.ex && (!g.st || e.stable)) }
+  const L = (): LlEdgeV | undefined => b.leaders[idx()]
+  const F = (): LlEdgeV | undefined => b.followers[idx()]
+  switch (name) {
+    case 'active': return b.active
+    case 'why': return b.why
+    case 'universe': return b.universe
+    case 'activeCount': return b.activeCount
+    case 'corrCount': return b.correlated.length
+    case 'corrAsset': return b.correlated[idx()]?.asset ?? ''
+    case 'corrRho': return b.correlated[idx()]?.rho ?? NaN
+    case 'leaderCount': return b.leaders.length
+    case 'leader': return L()?.leader ?? ''
+    case 'lag': return L()?.lag ?? NaN
+    case 'rho': return L()?.rho ?? NaN
+    case 'rho0': return L()?.rho0 ?? NaN
+    case 'z': return L()?.z ?? NaN
+    case 'stable': return L()?.stable ?? false
+    case 'trigZ': return L()?.trigZ ?? NaN
+    case 'expected': return L()?.expected ?? NaN
+    case 'dir': return L()?.dir ?? 0
+    case 'pWin': return L()?.pWin ?? NaN
+    case 'hits': return L()?.hits ?? 0
+    case 'trials': return L()?.trials ?? 0
+    case 'hitRate': { const e = L(); return e && e.trials >= 10 ? e.hits / e.trials : NaN }
+    case 'followerCount': return b.followers.length
+    case 'follower': return F()?.follower ?? ''
+    case 'followerLag': return F()?.lag ?? NaN
+    case 'followerRho': return F()?.rho ?? NaN
+    case 'followerZ': return F()?.z ?? NaN
+    case 'signalCount': return passing().length
+    case 'signalExp': return passing().reduce((a, e) => a + e.expected, 0)
+    case 'signalLeader': { const p = passing().sort((x, y) => Math.abs(y.expected) - Math.abs(x.expected)); return p[0]?.leader ?? '' }
+    case 'conflict': { const p = passing(); return p.some((e) => e.dir > 0) && p.some((e) => e.dir < 0) }
+    case 'signal': { const p = passing(); if (!p.length) return 0; const up = p.some((e) => e.dir > 0), dn = p.some((e) => e.dir < 0); return up && dn ? 0 : up ? 1 : -1 }
+    default: return false
+  }
+}
 /** `panels.*` - read what a SAVED Panel Builder panel shows for THIS pair (live only; the panel's script is evaluated for the pair, cached for its refresh window).
  *   panels.ok("Panel")              1 when the panel exists and evaluates for this pair
  *   panels.col("Panel", "Column")   the panel's table column value for this pair (a spark column returns its last point)
@@ -6648,6 +6715,11 @@ function evalExpr(e: Expr, env: Record<string, MslValue>, ctx: EvalEnv): MslValu
         const args = e.args.map((a) => evalExpr(a, env, ctx))
         const tf = args.length && typeof args[args.length - 1] === 'string' && !['trend-up', 'trend-down', 'ranging', 'noise'].includes(args[args.length - 1] as string) ? (args.pop() as string) : undefined
         return regimeBoardMethod(e.name, args, tf)
+      }
+      if (e.obj.t === 'ident' && e.obj.name === 'llboard' && !(e.obj.name in env)) {
+        const args = e.args.map((a) => evalExpr(a, env, ctx))
+        const tf = args.length && typeof args[args.length - 1] === 'string' ? (args.pop() as string) : undefined
+        return llboardMethod(e.name, args, tf)
       }
       // `panels.col("Regime tab", "Score")` - read a saved Panel Builder panel for this pair (live only, see panelsMethod above).
       if (e.obj.t === 'ident' && e.obj.name === 'panels' && !(e.obj.name in env)) {
