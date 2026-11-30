@@ -2615,7 +2615,7 @@ export class MetaStrategyService {
         volume: candles.map((k) => k.volume ?? 0),
         time: candles.map((k) => k.time),
         // `smt.*`: another pair's closed candles on the SAME timeframe, built on demand (and only for the one pair that was named)
-        partner: (other: string) => (other && other !== asset ? this.scriptSeries(other, tf) : undefined),
+        partner: (other: string) => (other ? this.scriptSeries(other, tf) : undefined), // the evaluated pair itself is allowed (xp.* panels compare each row with a fixed list that may include it)
       }
     } catch {
       return undefined
