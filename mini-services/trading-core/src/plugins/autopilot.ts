@@ -959,7 +959,19 @@ export class AutopilotService {
     }
   }
 
-  private async tradeForBot(bot: BotConfig, asset: string, tf: Timeframe): Promise<void> {
+  /** Per-bot serialization: candle closes fire per ASSET (different `evaluating` keys), so without this N pairs closing on the same bar all passed the
+   * cooldown / max-open checks before ANY of them had placed its order (lastTradeTs / openCount are only updated after the awaited placeOrder). */
+  private botLocks = new Map<string, Promise<unknown>>()
+  private tradeForBot(bot: BotConfig, asset: string, tf: Timeframe): Promise<void> {
+    const prev = this.botLocks.get(bot.id) ?? Promise.resolve()
+    const run = prev.catch(() => undefined).then(() => this.tradeForBotLocked(bot, asset, tf))
+    const tail = run.catch(() => undefined)
+    this.botLocks.set(bot.id, tail)
+    void tail.then(() => { if (this.botLocks.get(bot.id) === tail) this.botLocks.delete(bot.id) })
+    return run
+  }
+
+  private async tradeForBotLocked(bot: BotConfig, asset: string, tf: Timeframe): Promise<void> {
     const rt = this.runtime.get(bot.id) ?? this.buildRuntime(bot.id)
     const dayKey = new Date().toISOString().slice(0, 10)
 
@@ -1388,6 +1400,8 @@ export class AutopilotService {
     for (let i = 0; i < live.length; i++) {
       const row = live[i]
       if (taken >= maxTrades) break
+      if (taken > 0 && bot.cooldownSec > 0 && Math.floor(Date.now() / 1000) - rt.lastTradeTs < bot.cooldownSec) break // cooldown also separates trades inside ONE sweep
+      if (taken > 0 && rt.openCount >= bot.maxOpen) break
       if (row.direction === 'none') continue
       const wanted: 'call' | 'put' = row.direction === 'call' ? 'call' : 'put'
       const edgePp = Math.abs(row.pUp - 0.5) * 100

@@ -252,6 +252,7 @@ import { WW_MIN_BARS, readWeisWave, type WwRead } from './weiswave'
 import { buildConfig as schedBuild, setSchedule, schedKey, registerSchedule, lookupSchedule, scheduleBlock, recordScheduleTrade, scheduleText, scheduleTradesToday, scheduleTradesThisHour } from './schedule'
 import { SMCX_MIN_BARS, readSmcx, type SmcxRead } from './mslsmcx'
 import { smtDivergence } from './smt'
+import { pairLead, conditionalEdge, pairSignal } from './pairlead'
 import { readBlocks, readJudas, readSoup, type BlockRead, type JudasRead } from './mslpatterns'
 import { computeSwings, nth as swNth, legPrice as swLegPrice, legBars as swLegBars, retraceOfLast, readEw2, ewLen, ewRatio, ewProj, ewInvalid, ewConfirmed, EW_STAGES, SW_MIN_BARS, type Swings } from './swingengine'
 import { luxSmc, LUX_FIELDS } from './luxsmc'
@@ -4753,6 +4754,55 @@ function smtMethod(name: string, args: MslValue[], ctx: EvalEnv): MslValue {
   }
 }
 
+/** `xp.*` - PAIR LEAD / LAG against ONE named partner pair on timestamp-aligned closed bars (analytics/pairlead.ts). Partner = FIRST argument, a quoted ticker.
+ *   xp.leader("EURUSD")   STRING "partner" | "self" | "none" - whose past returns predict the other's next ones (|z| >= 3.5 and 1.5x the other direction)
+ *   xp.lag("EURUSD")      bars (1-6) of the partner's best lead       xp.rho("EURUSD")   correlation at that lag      xp.rho0("EURUSD") same-bar correlation
+ *   xp.z("EURUSD")        the lead link's significance (|rho|*sqrt(n))   xp.stable("EURUSD")  BOOLEAN - partner is the leader AND same sign, >=2 se in both halves
+ *   xp.trig("EURUSD")     the partner's closed-bar return, in sigma, `lag` bars before this pair's next bar
+ *   xp.expected("EURUSD") rho*trig - this pair's expected next-bar move in ITS sigma
+ *   xp.dir("EURUSD" [,minTrig=1 [,minExp=0.3 [,needStable=true]]])  +1 / -1 / 0 - the implied direction for this pair's next bar
+ *   xp.hit("EURUSD", thr, h)   % of past partner moves >= thr sigma after which this pair went the implied way over the next h bars; xp.hitn(...) = sample size; xp.hitlow(...) Wilson lower bound
+ * In-sample over the window this evaluation sees (as the series loaded for the script); it describes the recent past. Fails closed with no partner data. */
+function xpMethod(name: string, args: MslValue[], ctx: EvalEnv): MslValue {
+  const s = requireSeries(ctx, undefined)
+  if (!args.length || typeof args[0] !== 'string') throw new MslRuntimeError(`xp.${name}() needs the partner pair as its first argument, e.g. xp.${name}("EURUSD")`)
+  const partner = String(args[0]).trim()
+  if (!s.partner) throw new MslRuntimeError('xp.*() needs partner-pair candles, which this evaluation context does not carry')
+  const ps = s.partner(partner)
+  if (!ps) throw new MslRuntimeError(`xp.${name}("${partner}") - no candle data for the partner pair "${partner}" (check the ticker, or the pair is not open)`)
+  if (!s.time || !ps.time) throw new MslRuntimeError('xp.*() needs candle timestamps on both pairs to align them')
+  const toCandles = (x: MslSeriesCtx): Candle[] => {
+    const n = x.close.length
+    const out: Candle[] = new Array(n)
+    for (let i = 0; i < n; i++) out[i] = { time: x.time ? x.time[i] : i, open: x.open[i], high: x.high[i], low: x.low[i], close: x.close[i], volume: x.volume[i] }
+    return out
+  }
+  const pl = pairLead(toCandles(s), toCandles(ps))
+  const numArg = (i: number, d: number) => (args.length > i && typeof args[i] === 'number' ? (args[i] as number) : d)
+  if (!pl) {
+    if (name === 'leader') return 'none'
+    if (name === 'stable') return false
+    return 0
+  }
+  switch (name) {
+    case 'leader': return pl.leader
+    case 'lag': return pl.partnerLead.lag
+    case 'rho': return pl.partnerLead.rho
+    case 'rho0': return pl.rho0
+    case 'z': return pl.partnerLead.z
+    case 'stable': return pl.stable && pl.leader === 'partner'
+    case 'trig': return pairSignal(pl, { needStable: false, minTrig: 0, minExp: 0 }).trigZ
+    case 'expected': return pairSignal(pl, { needStable: false, minTrig: 0, minExp: 0 }).expected
+    case 'dir': return pairSignal(pl, { minTrig: numArg(1, 1), minExp: numArg(2, 0.3), needStable: !(args.length > 3 && (args[3] === false || args[3] === 0)) }).dir
+    case 'hit': case 'hitn': case 'hitlow': {
+      const c = conditionalEdge(pl, pl.partnerLead.lag, numArg(1, 1.5), numArg(2, 1))
+      return name === 'hit' ? c.hitRate : name === 'hitn' ? c.trades : c.wilsonLow
+    }
+    default:
+      throw new MslRuntimeError(`unknown xp method "xp.${name}(...)" - use leader/lag/rho/rho0/z/stable/trig/expected/dir/hit/hitn/hitlow`)
+  }
+}
+
 /** `mmxm.*` - MARKET MAKER MODEL (buy / sell) lifecycle on this pair's closed candles (analytics/mslmmxm.ts): original CONSOLIDATION -> a sell-side
  * (buy-side) CURVE through the consolidation low (high) -> the smart-money REVERSAL (a close back through the last lower-high / higher-low = market
  * structure shift) -> the opposite curve back toward the consolidation. Causal (closed bars only), candle-derived, so it works live, in the traders and
@@ -6768,6 +6818,9 @@ function evalExpr(e: Expr, env: Record<string, MslValue>, ctx: EvalEnv): MslValu
         return pvMethod(e.name, args, ctx, tf)
       }
       // `smt.bearish("GBPUSD")` - SMT divergence against a partner pair (see smtMethod above). The partner string is a plain argument, never a timeframe.
+      if (e.obj.t === 'ident' && e.obj.name === 'xp' && !(e.obj.name in env)) {
+        return xpMethod(e.name, e.args.map((a) => evalExpr(a, env, ctx)), ctx)
+      }
       if (e.obj.t === 'ident' && e.obj.name === 'smt' && !(e.obj.name in env)) {
         return smtMethod(e.name, e.args.map((a) => evalExpr(a, env, ctx)), ctx)
       }

@@ -6278,7 +6278,7 @@ const httpServer = createServer(async (req, res) => {
           // `smt.*("PARTNER")`: load each literally-named partner pair's candles (same tf, same depth) so the backtester can hand each evaluated bar the
           // partner bars that were already open at its time. At most 6 partners; a name that is not a quoted literal cannot be preloaded.
           const partners: Record<string, ReturnType<typeof market.getCandlesDeep>> = {}
-          for (const mm of script.matchAll(/\bsmt\s*\.\s*\w+\s*\(\s*["']([^"']+)["']/g)) {
+          for (const mm of script.matchAll(/\b(?:smt|xp)\s*\.\s*\w+\s*\(\s*["']([^"']+)["']/g)) {
             const pn = mm[1].trim()
             if (pn && pn !== asset && !partners[pn] && Object.keys(partners).length < 6) partners[pn] = market.getCandlesDeep(pn, tfv, candleCount, true)
           }
