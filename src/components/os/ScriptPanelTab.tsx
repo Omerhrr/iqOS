@@ -57,6 +57,8 @@ export default function ScriptPanelTab({ asset, onChanged, onPick, editId, onOpe
 
   const set = <K extends keyof Draft>(k: K, v: Draft[K]) => setDraft((d) => ({ ...d, [k]: v }))
   const pairsText = useMemo(() => draft.pairs.join(', '), [draft.pairs])
+  // raw text while typing: re-joining the parsed list on every keystroke ate the comma / space the moment it was typed
+  const [pairsRaw, setPairsRaw] = useState<string | null>(null)
 
   const doPreview = async (c: PanelControls = ctl) => {
     setBusy(true); setMsg(null)
@@ -121,7 +123,7 @@ export default function ScriptPanelTab({ asset, onChanged, onPick, editId, onOpe
         <div className="font-mono text-[8.5px] text-[#4b5a72]">{SOURCES.find((s) => s.id === draft.source)?.hint}</div>
         {draft.source === 'list' && (
           <label className="flex flex-col gap-0.5"><span className={label}>Tickers (comma separated)</span>
-            <input className={field} value={pairsText} onChange={(e) => set('pairs', e.target.value.split(/[,\s]+/).filter(Boolean))} placeholder="EURUSD, GBPUSD-OTC, BTCUSD" /></label>
+            <input className={field} value={pairsRaw ?? pairsText} onChange={(e) => { setPairsRaw(e.target.value); set('pairs', e.target.value.split(/[,\s]+/).filter(Boolean)) }} onBlur={() => setPairsRaw(null)} placeholder="EURUSD, GBPUSD-OTC, BTCUSD" /></label>
         )}
         <div className="flex flex-wrap items-center gap-2">
           <span className={label}>Starter</span>
