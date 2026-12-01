@@ -712,7 +712,7 @@ interface AllRow { id: string; name: string; msl: boolean; result?: BacktestResu
 
 /** compounding ladder + when-to-trade filter for the Optimizer / Walk-Forward / Asset Sweep tabs: the same two controls and request fields as Single Run.
  * `ui` is the controls, `extra` is spread into the request body (stakePlan / timeFilter). Binary settlement only (these tabs have no spot mode). */
-function usePlanTime(): { ui: React.ReactNode; extra: { stakePlan?: Record<string, unknown>; timeFilter?: BacktestTimeFilter } } {
+export function usePlanTime(): { ui: React.ReactNode; extra: { stakePlan?: Record<string, unknown>; timeFilter?: BacktestTimeFilter } } {
   const [compound, setCompound] = useState(false)
   const [compBase, setCompBase] = useState('1')
   const [compRollPct, setCompRollPct] = useState('100')

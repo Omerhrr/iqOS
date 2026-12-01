@@ -6326,6 +6326,8 @@ const httpServer = createServer(async (req, res) => {
             expiryBars: body.expiryBars !== undefined ? Math.max(1, Math.round(Number(body.expiryBars))) : undefined,
             warmupBars: body.warmupBars !== undefined ? Math.max(1, Math.round(Number(body.warmupBars))) : undefined,
             minConfidence: body.minConfidence !== undefined ? Math.max(0, Math.min(100, Number(body.minConfidence))) : undefined,
+            ...planAndTime(body),
+            barSeconds: TIMEFRAME_SECONDS[tfv],
             payout: body.payout !== undefined ? Math.max(0, Number(body.payout)) : undefined,
             expiryBarsList: Array.isArray(body.expiryBarsList) ? body.expiryBarsList.map((n: unknown) => Math.max(1, Math.round(Number(n)))).filter((n: number) => Number.isFinite(n)) : undefined,
             // out-of-sample split (loose-threads-backtesting sweep, closing

@@ -8,6 +8,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import type { PanelAction, PanelAgg, PanelCell, PanelControls, PanelFmt, PanelGroup, PanelItem, PanelRun, PanelSource, ScriptPanelSpec, Timeframe } from '@/lib/os/client'
 import { osPost, runScriptPanel, saveScriptPanelLive } from '@/lib/os/client'
+import { usePlanTime } from './BacktestLab'
 
 type PanelCard = { label: string; value: number | string; fmt: PanelFmt; color?: string; sub?: string }
 const NAMED: Record<string, string> = { green: 'text-emerald-300', red: 'text-rose-300', amber: 'text-amber-300', blue: 'text-sky-300', muted: 'text-[#7c8aa5]' }
@@ -498,7 +499,7 @@ function loadCtl(id: string): PanelControls {
 // ---------- backtest this panel's own script ----------
 // Replays the panel script's call / put rules over the pair's archived candles through the kernel's MSL backtester (POST /meta_strategy_backtest): bar by bar, each bar sees only
 // closed data up to itself (and, for xp.* lead/lag scripts, only the partner bars already open then), so the lead is RE-ESTIMATED from the past at every bar, exactly like the live panel.
-interface BtRes { ok: boolean; error?: string; trades?: { direction: 'call' | 'put'; win: boolean; pnl?: number }[]; wins?: number; losses?: number; winRate?: number | null; expectancy?: number; netPnl?: number; maxDrawdown?: number; barsEvaluated?: number; candlesUsed?: number; inSample?: { trades: number; wins: number; winRate: number | null }; outOfSample?: { trades: number; wins: number; winRate: number | null }; scriptErrors?: { count: number; first?: string } }
+interface BtRes { compound?: { startPot: number; endPot: number; netUsd: number; taken: number; skippedHalted: number; halted: boolean; maxStake: number; maxDrawdownUsd: number }; skippedByTime?: number; ok: boolean; error?: string; trades?: { direction: 'call' | 'put'; win: boolean; pnl?: number }[]; wins?: number; losses?: number; winRate?: number | null; expectancy?: number; netPnl?: number; maxDrawdown?: number; barsEvaluated?: number; candlesUsed?: number; inSample?: { trades: number; wins: number; winRate: number | null }; outOfSample?: { trades: number; wins: number; winRate: number | null }; scriptErrors?: { count: number; first?: string } }
 const wilson = (w: number, n: number): [number, number] => {
   if (n <= 0) return [0, 0]
   const z = 1.96, p = w / n, d = 1 + (z * z) / n, c = p + (z * z) / (2 * n), m = z * Math.sqrt((p * (1 - p)) / n + (z * z) / (4 * n * n))
@@ -517,6 +518,7 @@ function PanelBacktest({ panel, run, ctl }: { panel: ScriptPanelSpec; run: Panel
   const [busy, setBusy] = useState(false)
   const [rows, setRows] = useState<{ asset: string; res: BtRes }[]>([])
   const stop = useRef(false)
+  const planTime = usePlanTime()
   const tf = (ctl.tf ?? run?.tf ?? panel.tf) as string
   const inputs = useMemo(() => {
     const o: Record<string, number | boolean | string> = {}
@@ -532,7 +534,7 @@ function PanelBacktest({ panel, run, ctl }: { panel: ScriptPanelSpec; run: Panel
     for (const a of list) {
       if (stop.current) break
       try {
-        const res = await osPost<BtRes>('/meta_strategy_backtest', { script: panel.script, asset: a, tf, candles: n, scriptExpiry: true, scriptExpiryMaxBars: 60, payout: (Number(payout) || 85) / 100, outOfSampleBars: Math.round((n * (Number(oosPct) || 30)) / 100), inputs })
+        const res = await osPost<BtRes>('/meta_strategy_backtest', { script: panel.script, asset: a, tf, candles: n, scriptExpiry: true, scriptExpiryMaxBars: 60, ...planTime.extra, payout: (Number(payout) || 85) / 100, outOfSampleBars: Math.round((n * (Number(oosPct) || 30)) / 100), inputs })
         setRows((r) => [...r, { asset: a, res }])
       } catch (e) {
         setRows((r) => [...r, { asset: a, res: { ok: false, error: e instanceof Error ? e.message : String(e) } }])
@@ -559,6 +561,7 @@ function PanelBacktest({ panel, run, ctl }: { panel: ScriptPanelSpec; run: Panel
         {busy && <button type="button" onClick={() => { stop.current = true }} className="rounded border border-rose-700 px-2 py-0.5 font-mono text-[9px] uppercase text-rose-300">stop</button>}
         <span className="ml-auto font-mono text-[9px] text-[#4b5a72]">{tf} · break-even {be.toFixed(1)}%</span>
       </div>
+      <div className="mb-1.5 flex flex-col gap-1.5">{planTime.ui}</div>
       {rows.length > 0 && (
         <table className="w-full font-mono text-[10.5px]">
           <thead><tr className="text-left text-[9px] uppercase tracking-wider text-[#4b5a72]">{['pair', 'trades', 'win %', '95% CI', 'call / put', 'exp / $1', 'net / $1', 'held-out win %', 'first part'].map((h) => <th key={h} className="px-2 py-1 font-medium">{h}</th>)}</tr></thead>
@@ -588,6 +591,12 @@ function PanelBacktest({ panel, run, ctl }: { panel: ScriptPanelSpec; run: Panel
           </tbody>
         </table>
       )}
+      {rows.filter((r) => r.res.ok && (r.res.compound || r.res.skippedByTime)).map(({ asset: a, res }) => (
+        <div key={a} className="mt-1 font-mono text-[9.5px] text-[#9aa8bd]">
+          {a}: {res.skippedByTime ? `${res.skippedByTime} signals skipped by the time filter` : ''}
+          {res.compound ? ` · compounding $${res.compound.startPot} -> $${res.compound.endPot.toFixed(2)} (net ${res.compound.netUsd >= 0 ? '+' : ''}$${res.compound.netUsd.toFixed(2)}, max stake $${res.compound.maxStake.toFixed(2)}, max drawdown $${res.compound.maxDrawdownUsd.toFixed(2)}, ${res.compound.taken} trades taken${res.compound.halted ? `, HALTED - ${res.compound.skippedHalted} later signals not traded` : ''})` : ''}
+        </div>
+      ))}
       {rows.some((r) => r.res.ok && (r.res.trades ?? []).length === 0) && <div className="mt-1 font-mono text-[9px] text-amber-400">0 trades = the script never fired on these bars (for a lead/lag panel: no stable lead was ever found), which is itself the answer. Try more bars or a different timeframe.</div>}
       {rows.some((r) => r.res.scriptErrors) && <div className="mt-1 font-mono text-[9px] text-rose-400">script errors on some bars: {rows.find((r) => r.res.scriptErrors)?.res.scriptErrors?.first}</div>}
       <div className="mt-1.5 font-mono text-[9px] leading-snug text-[#4b5a72]">

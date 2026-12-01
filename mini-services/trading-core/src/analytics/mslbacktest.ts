@@ -41,6 +41,9 @@
 import { beginMslBacktest, endMslBacktest } from './mslai'
 import { wilsonLowerBound } from './mslai-stats'
 import { setReplayMode } from './timing'
+import { passesTimeFilter, timeFilterActive, type TimeFilter } from '../strategies/timeslice'
+import { compoundSettle, compoundStakeFor, type CompoundCycle } from '../strategies/backtest'
+import type { StakePlan } from '../plugins/autopilot'
 import type { RiskOutcome } from './mslrisk'
 import type { Candle, Timeframe } from '../types'
 import { parseStrategyScript, evaluateStrategyScript, clearMslState, setRiskSource, type MslInputValue, type MslSeriesCtx, type MslSourceRead, type MslAst, type MslPosView, type MslDraw } from './strategylang'
@@ -65,6 +68,9 @@ export interface MslBacktestTrade {
    * only present when a `payout` fraction was given (see MslBacktestOpts) -
    * undefined, never a fabricated 0, when no payout was supplied. */
   pnl?: number
+  /** compounding only: the stake in $ this trade risked and its $ result */
+  stake?: number
+  usd?: number
 }
 
 /** Win-rate breakdown for one settlement horizon - Section 11's flagged
@@ -122,6 +128,10 @@ export interface MslBacktestResult {
   expectancy?: number
   maxDrawdown?: number
   netPnl?: number
+  /** signals dropped by the time filter (counted, not traded) */
+  skippedByTime?: number
+  /** compounding replay summary (only when a stakePlan was given): $ figures, trades actually taken, whether the ladder halted and how many signals it left untraded */
+  compound?: { startPot: number; endPot: number; netUsd: number; taken: number; skippedHalted: number; halted: boolean; maxStake: number; maxDrawdownUsd: number }
   /** present only when `opts.expiryBarsList` was supplied (overrides
    * `opts.expiryBars` for this breakdown; the top-level trades/wins/losses
    * above still use the single `opts.expiryBars` horizon for backward
@@ -475,6 +485,13 @@ function winRateStdDev(rates: (number | null)[]): number | null {
 }
 
 export interface MslBacktestOpts {
+  /** only trade signals whose ENTRY time (bar open + `barSeconds`) falls on these weekdays / sessions / hours (same filter as Backtest Lab). Skipped signals are counted in `skippedByTime`, never traded. */
+  timeFilter?: TimeFilter
+  /** seconds per bar of `candles`; the entry time the time filter reads is the signal bar's open + this (its close). Omitted -> the open time itself. */
+  barSeconds?: number
+  /** replay the SAME compounding ladder a bot runs (strategies/backtest.ts compoundStakeFor/compoundSettle) over this run's own win/loss sequence. Needs `payout`
+   * (default 0.85 when a plan is given). Adds `stake`/`usd` to each trade and a `compound` summary to the result. */
+  stakePlan?: StakePlan
   /** bars ahead the binary settles against (default 3 - an arbitrary but
    * documented default; callers trading a real minutes-expiry should pass
    * the actual bar count that expiry spans on this asset's native tf). */
@@ -567,12 +584,43 @@ export function backtestMslScript(candles: Candle[], script: string, opts: MslBa
   const lastIdx = candles.length - 1 - maxExpiryNeeded
   const fired = fireSignals(candles, parsed.ast, reads, warmupBars, lastIdx, minConfidence, runId, opts.partners, opts.inputs)
 
-  const settle = (bars: number, own?: MslScriptExpiry): MslBacktestTrade[] => settleFired(fired, candles, bars, payout, own)
+  // time filter: judged on the ENTRY time (the signal bar's close = open + one bar)
+  const tfl = timeFilterActive(opts.timeFilter) ? opts.timeFilter : undefined
+  const barSec = opts.barSeconds && opts.barSeconds > 0 ? opts.barSeconds : 0
+  let skippedByTime = 0
+  const settle = (bars: number, own?: MslScriptExpiry): MslBacktestTrade[] => {
+    const all = settleFired(fired, candles, bars, payout, own)
+    if (!tfl) return all
+    const kept = all.filter((t) => passesTimeFilter(t.time + barSec, tfl))
+    if (bars === expiryBars && own === scriptExpiry) skippedByTime = all.length - kept.length
+    return kept
+  }
 
-  const trades = settle(expiryBars, scriptExpiry)
+  const settled = settle(expiryBars, scriptExpiry)
+  let compound: MslBacktestResult['compound']
+  let trades = settled
+  if (opts.stakePlan && opts.stakePlan.kind === 'compound') {
+    const plan = opts.stakePlan
+    const po = payout ?? 0.85
+    const cycle: CompoundCycle = { pot: 0, rollN: 0, halted: false }
+    const taken: MslBacktestTrade[] = []
+    let cum = 0, peak = 0, dd = 0, maxStake = 0, skippedHalted = 0
+    for (const t of settled) {
+      if (cycle.halted) { skippedHalted++; continue }
+      const stake = compoundStakeFor(plan, cycle)
+      const usd = Math.round((t.win ? stake * po : -stake) * 100) / 100
+      compoundSettle(plan, cycle, t.win, stake, po)
+      taken.push({ ...t, stake, usd })
+      cum += usd; peak = Math.max(peak, cum); dd = Math.max(dd, peak - cum); maxStake = Math.max(maxStake, stake)
+    }
+    trades = taken
+    compound = { startPot: plan.base, endPot: cycle.pot >= 0.01 ? cycle.pot : plan.base, netUsd: Math.round(cum * 100) / 100, taken: taken.length, skippedHalted, halted: cycle.halted, maxStake, maxDrawdownUsd: Math.round(dd * 100) / 100 }
+  }
   const { wins, losses, winRate, avgConfidence } = breakdownOf(trades, payout)
 
   const result: MslBacktestResult = { ok: true, barsEvaluated: lastIdx - warmupBars + 1, trades, wins, losses, winRate, avgConfidence, unavailableSources }
+  if (tfl) result.skippedByTime = skippedByTime
+  if (compound) result.compound = compound
   const fe = lastFireErrors as MslScriptErrors | undefined
   if (fe) {
     result.scriptErrors = fe
