@@ -707,6 +707,76 @@ function buildSweep(
 
 // ---------------------------------------------------------------- single run
 
+type AllSort = 'expectancy' | 'winRate' | 'winLow' | 'netPnl' | 'profitFactor' | 'drawdown' | 'trades'
+interface AllRow { id: string; name: string; msl: boolean; result?: BacktestResult; error?: string }
+
+/** compounding ladder + when-to-trade filter for the Optimizer / Walk-Forward / Asset Sweep tabs: the same two controls and request fields as Single Run.
+ * `ui` is the controls, `extra` is spread into the request body (stakePlan / timeFilter). Binary settlement only (these tabs have no spot mode). */
+function usePlanTime(): { ui: React.ReactNode; extra: { stakePlan?: Record<string, unknown>; timeFilter?: BacktestTimeFilter } } {
+  const [compound, setCompound] = useState(false)
+  const [compBase, setCompBase] = useState('1')
+  const [compRollPct, setCompRollPct] = useState('100')
+  const [compMaxStake, setCompMaxStake] = useState('')
+  const [compPayoutCap, setCompPayoutCap] = useState('70')
+  const [compStopOnLoss, setCompStopOnLoss] = useState(true)
+  const [compPeriods, setCompPeriods] = useState('')
+  const [compDeriskAfter, setCompDeriskAfter] = useState('')
+  const [compDeriskPct, setCompDeriskPct] = useState('')
+  const [compOnComplete, setCompOnComplete] = useState<'halt' | 'reseed'>('halt')
+  const [timeFilter, setTimeFilter] = useState<TimeFilterState>(NO_TIME_FILTER)
+  const stakePlan = compound
+    ? {
+        kind: 'compound' as const,
+        base: Number(compBase) || 1,
+        rollPct: Number(compRollPct) || 100,
+        maxStake: compMaxStake ? Number(compMaxStake) : undefined,
+        payoutCap: Number(compPayoutCap) || 70,
+        stopOnLoss: compStopOnLoss,
+        periods: compPeriods ? Number(compPeriods) : undefined,
+        deriskAfter: compDeriskAfter ? Number(compDeriskAfter) : undefined,
+        deriskPct: compDeriskPct ? Number(compDeriskPct) : undefined,
+        onComplete: compOnComplete,
+      }
+    : undefined
+  const ui = (
+    <>
+      <div className="flex flex-wrap items-center gap-2 rounded-lg border border-[#1c2739] bg-[#0b111c] px-3 py-2">
+        <label className="flex h-8 items-center gap-1.5 rounded border border-[#1c2739] bg-[#101828] px-2">
+          <input type="checkbox" checked={compound} onChange={(e) => setCompound(e.target.checked)} className="h-3 w-3 accent-cyan-500" />
+          <span className="font-mono text-[10px] text-[#9aa8bd]">Compound {compound ? 'on' : 'off'}</span>
+        </label>
+        <span className="font-mono text-[9px] text-[#4b5a72]">{compound ? 'the ladder below replaces the flat Amount: every combo / fold / asset is replayed with the same roll math as a compounding bot' : 'flat stake (Amount)'}</span>
+      </div>
+      <WhenToTradeBar value={timeFilter} onChange={setTimeFilter} />
+      {compound && (
+        <div className="flex flex-wrap items-end gap-2 rounded-lg border border-cyan-900/50 bg-cyan-950/10 p-3">
+          <div className="w-full font-mono text-[9px] uppercase tracking-wider text-cyan-400">Compounding ladder - replays the SAME roll math as bot_create&apos;s stakePlan</div>
+          <Field label="Base $"><Input value={compBase} onChange={(e) => setCompBase(e.target.value)} className={`${inCls} w-14`} /></Field>
+          <Field label="Roll %"><Input value={compRollPct} onChange={(e) => setCompRollPct(e.target.value)} className={`${inCls} w-14`} /></Field>
+          <Field label="Max stake $"><Input value={compMaxStake} onChange={(e) => setCompMaxStake(e.target.value)} placeholder="none" className={`${inCls} w-16`} /></Field>
+          <Field label="Payout cap %"><Input value={compPayoutCap} onChange={(e) => setCompPayoutCap(e.target.value)} className={`${inCls} w-14`} /></Field>
+          <Field label="Periods"><Input value={compPeriods} onChange={(e) => setCompPeriods(e.target.value)} placeholder="unlimited" className={`${inCls} w-16`} /></Field>
+          <Field label="De-risk after"><Input value={compDeriskAfter} onChange={(e) => setCompDeriskAfter(e.target.value)} placeholder="off" className={`${inCls} w-14`} /></Field>
+          <Field label="De-risk %"><Input value={compDeriskPct} onChange={(e) => setCompDeriskPct(e.target.value)} placeholder="off" className={`${inCls} w-14`} /></Field>
+          <Field label="On complete">
+            <select value={compOnComplete} onChange={(e) => setCompOnComplete(e.target.value as 'halt' | 'reseed')} className={selCls}>
+              <option value="halt">halt</option>
+              <option value="reseed">reseed</option>
+            </select>
+          </Field>
+          <Field label="Stop on loss">
+            <label className="flex h-8 items-center gap-1.5 rounded border border-[#1c2739] bg-[#101828] px-2">
+              <input type="checkbox" checked={compStopOnLoss} onChange={(e) => setCompStopOnLoss(e.target.checked)} className="h-3 w-3 accent-cyan-500" />
+              <span className="font-mono text-[10px] text-[#9aa8bd]">{compStopOnLoss ? 'on (reseeds after a loss)' : 'off (legacy re-seed roll)'}</span>
+            </label>
+          </Field>
+        </div>
+      )}
+    </>
+  )
+  return { ui, extra: { stakePlan, timeFilter: timeFilterBody(timeFilter) } }
+}
+
 function SingleTab({ asset, strategies }: { asset: string; strategies: StrategyInfo[] }) {
   const [strategyId, setStrategyId] = useState(strategies[0]?.id ?? 'markov-edge')
   const [tf, setTf] = useState<Timeframe>('1m')
@@ -743,48 +813,54 @@ function SingleTab({ asset, strategies }: { asset: string; strategies: StrategyI
   const strategy = strategies.find((s) => s.id === strategyId)
   const compoundActive = compound && mode === 'binary'
 
+  /** the exact /backtest request body for one strategy, from the form as it is now (shared by Run Backtest and Run all) */
+  const buildBody = (id: string) => {
+    const st = strategies.find((s) => s.id === id)
+    const params: Record<string, number | string> = {}
+    if (st) {
+      for (const p of st.params) {
+        const raw = paramValues[id]?.[p.key] ?? String(p.default)
+        params[p.key] = p.type === 'number' ? Number(raw) : raw
+      }
+    }
+    const stakePlan = compoundActive
+      ? {
+          kind: 'compound' as const,
+          base: Number(compBase) || 1,
+          rollPct: Number(compRollPct) || 100,
+          maxStake: compMaxStake ? Number(compMaxStake) : undefined,
+          payoutCap: Number(compPayoutCap) || 70,
+          stopOnLoss: compStopOnLoss,
+          periods: compPeriods ? Number(compPeriods) : undefined,
+          deriskAfter: compDeriskAfter ? Number(compDeriskAfter) : undefined,
+          deriskPct: compDeriskPct ? Number(compDeriskPct) : undefined,
+          onComplete: compOnComplete,
+        }
+      : undefined
+    return {
+      asset,
+      tf,
+      strategy: id,
+      mode,
+      amount: Number(amount),
+      expiryBars: Number(expiryBars),
+      startEquity: Number(startEquity),
+      spreadPct: Number(spreadPct),
+      slippagePct: Number(slippagePct),
+      commissionPct: Number(commissionPct),
+      params,
+      stakePlan,
+      direction,
+      edgeTrigger,
+      timeFilter: timeFilterBody(timeFilter),
+    }
+  }
+
   const run = async () => {
     setBusy(true)
     setError('')
     try {
-      const params: Record<string, number | string> = {}
-      if (strategy) {
-        for (const p of strategy.params) {
-          const raw = paramValues[strategyId]?.[p.key] ?? String(p.default)
-          params[p.key] = p.type === 'number' ? Number(raw) : raw
-        }
-      }
-      const stakePlan = compoundActive
-        ? {
-            kind: 'compound' as const,
-            base: Number(compBase) || 1,
-            rollPct: Number(compRollPct) || 100,
-            maxStake: compMaxStake ? Number(compMaxStake) : undefined,
-            payoutCap: Number(compPayoutCap) || 70,
-            stopOnLoss: compStopOnLoss,
-            periods: compPeriods ? Number(compPeriods) : undefined,
-            deriskAfter: compDeriskAfter ? Number(compDeriskAfter) : undefined,
-            deriskPct: compDeriskPct ? Number(compDeriskPct) : undefined,
-            onComplete: compOnComplete,
-          }
-        : undefined
-      const res = await osPost<{ ok: boolean; result?: BacktestResult; error?: string }>('/backtest', {
-        asset,
-        tf,
-        strategy: strategyId,
-        mode,
-        amount: Number(amount),
-        expiryBars: Number(expiryBars),
-        startEquity: Number(startEquity),
-        spreadPct: Number(spreadPct),
-        slippagePct: Number(slippagePct),
-        commissionPct: Number(commissionPct),
-        params,
-        stakePlan,
-        direction,
-        edgeTrigger,
-        timeFilter: timeFilterBody(timeFilter),
-      })
+      const res = await osPost<{ ok: boolean; result?: BacktestResult; error?: string }>('/backtest', buildBody(strategyId))
       if (res.ok && res.result) setResult(res.result)
       else setError(res.error ?? 'backtest failed')
     } catch (err) {
@@ -793,6 +869,64 @@ function SingleTab({ asset, strategies }: { asset: string; strategies: StrategyI
       setBusy(false)
     }
   }
+
+  // ---- Run all: every built-in + MSL strategy with the settings above, 3 at a time, into one leaderboard
+  const [allRows, setAllRows] = useState<AllRow[]>([])
+  const [allBusy, setAllBusy] = useState(false)
+  const [allDone, setAllDone] = useState(0)
+  const [allTotal, setAllTotal] = useState(0)
+  const [allSort, setAllSort] = useState<AllSort>('expectancy')
+  const [allMin, setAllMin] = useState('30')
+  const [allScope, setAllScope] = useState<'all' | 'builtin' | 'msl'>('all')
+  const allCancel = useRef(false)
+  const runAll = async () => {
+    const ids = strategies.filter((s) => !s.id.startsWith('custom:') && (allScope === 'all' || (allScope === 'msl') === s.id.startsWith('meta:'))).map((s) => s.id)
+    if (!ids.length) return
+    allCancel.current = false
+    setAllBusy(true)
+    setAllRows([])
+    setAllDone(0)
+    setAllTotal(ids.length)
+    setError('')
+    const queue = [...ids]
+    const worker = async () => {
+      while (queue.length && !allCancel.current) {
+        const id = queue.shift() as string
+        const st = strategies.find((s) => s.id === id)
+        let row: AllRow
+        try {
+          const res = await osPost<{ ok: boolean; result?: BacktestResult; error?: string }>('/backtest', buildBody(id))
+          row = res.ok && res.result ? { id, name: st?.name ?? id, msl: id.startsWith('meta:'), result: res.result } : { id, name: st?.name ?? id, msl: id.startsWith('meta:'), error: res.error ?? 'backtest failed' }
+        } catch (err) {
+          row = { id, name: st?.name ?? id, msl: id.startsWith('meta:'), error: (err as Error).message }
+        }
+        setAllRows((r) => [...r, row])
+        setAllDone((n) => n + 1)
+      }
+    }
+    await Promise.all([worker(), worker(), worker()])
+    setAllBusy(false)
+  }
+  const allSorted = useMemo(() => {
+    const min = Number(allMin) || 0
+    const val = (r: AllRow): number => {
+      const mm = r.result?.metrics
+      if (!mm) return -Infinity
+      switch (allSort) {
+        case 'winRate': return mm.winRate
+        case 'netPnl': return mm.netPnl
+        case 'profitFactor': return mm.profitFactor
+        case 'trades': return mm.totalTrades
+        case 'drawdown': return -mm.maxDrawdownPct
+        case 'winLow': return mm.winRateCiLow ?? 0
+        default: return mm.expectancy
+      }
+    }
+    const ok = allRows.filter((r) => r.result)
+    const enough = ok.filter((r) => (r.result as BacktestResult).metrics.totalTrades >= min).sort((a, b) => val(b) - val(a))
+    const thin = ok.filter((r) => (r.result as BacktestResult).metrics.totalTrades < min).sort((a, b) => val(b) - val(a))
+    return { enough, thin, failed: allRows.filter((r) => r.error) }
+  }, [allRows, allSort, allMin])
 
   const equity = useMemo(() => {
     if (!result || result.equityCurve.length < 2) return null
@@ -899,6 +1033,14 @@ function SingleTab({ asset, strategies }: { asset: string; strategies: StrategyI
         <Button onClick={() => void run()} disabled={busy} className="h-8 bg-cyan-600 px-4 text-[11px] font-semibold text-white hover:bg-cyan-500">
           {busy ? 'Running…' : 'Run Backtest'}
         </Button>
+        <Button
+          onClick={() => (allBusy ? (allCancel.current = true) : void runAll())}
+          disabled={busy}
+          title="Run every built-in and MSL strategy with the settings in this form and rank them"
+          className="h-8 border border-cyan-700 bg-transparent px-4 text-[11px] font-semibold text-cyan-300 hover:bg-cyan-950"
+        >
+          {allBusy ? `Stop (${allDone}/${allTotal})` : 'Run all'}
+        </Button>
         <span className="font-mono text-[10px] text-[#4b5a72]">
           on {asset} · live sim history
         </span>
@@ -953,6 +1095,85 @@ function SingleTab({ asset, strategies }: { asset: string; strategies: StrategyI
       )}
 
       {error && <div className="rounded border border-rose-500/40 bg-rose-500/10 px-3 py-2 text-[11px] text-rose-400">{error}</div>}
+      {(allBusy || allRows.length > 0) && (
+        <div className="rounded-lg border border-[#1c2739] bg-[#0b111c] p-3">
+          <div className="mb-2 flex flex-wrap items-center gap-2">
+            <h4 className="text-[11px] font-semibold uppercase tracking-[0.18em] text-[#7c8aa5]">Run all - leaderboard</h4>
+            <span className="font-mono text-[10px] text-[#4b5a72]">{allDone}/{allTotal} done{allBusy ? ' · running' : ''} · {asset} · {tf} · same settings as above</span>
+            <div className="ml-auto flex flex-wrap items-center gap-1.5">
+              <select value={allScope} onChange={(e) => setAllScope(e.target.value as 'all' | 'builtin' | 'msl')} disabled={allBusy} className="h-6 rounded border border-[#1c2739] bg-[#101828] px-1 font-mono text-[10px] text-[#aab6cc]">
+                <option value="all">Built-in + MSL</option>
+                <option value="builtin">Built-in only</option>
+                <option value="msl">MSL only</option>
+              </select>
+              <span className="font-mono text-[10px] text-[#4b5a72]">min trades</span>
+              <input value={allMin} onChange={(e) => setAllMin(e.target.value)} className="h-6 w-12 rounded border border-[#1c2739] bg-[#101828] px-1 font-mono text-[10px] text-[#aab6cc]" />
+              <span className="font-mono text-[10px] text-[#4b5a72]">sort</span>
+              <select value={allSort} onChange={(e) => setAllSort(e.target.value as AllSort)} className="h-6 rounded border border-[#1c2739] bg-[#101828] px-1 font-mono text-[10px] text-[#aab6cc]">
+                <option value="expectancy">Expectancy / trade</option>
+                <option value="winLow">Win % lower bound</option>
+                <option value="winRate">Win %</option>
+                <option value="netPnl">Net P&amp;L</option>
+                <option value="profitFactor">Profit factor</option>
+                <option value="drawdown">Lowest drawdown</option>
+                <option value="trades">Trades</option>
+              </select>
+            </div>
+          </div>
+          <div className="overflow-x-auto">
+            <table className="w-full font-mono text-[10.5px]">
+              <thead>
+                <tr className="text-left text-[9px] uppercase tracking-wider text-[#4b5a72]">
+                  {['#', 'strategy', 'trades', 'win %', '95% CI', 'net', 'exp / trade', 'PF', 'DD %', 'Sharpe'].map((h) => (
+                    <th key={h} className="px-2 py-1 font-medium">{h}</th>
+                  ))}
+                </tr>
+              </thead>
+              <tbody>
+                {allSorted.enough.map((r, i) => {
+                  const mm = (r.result as BacktestResult).metrics
+                  const beat = (mm.winRateCiLow ?? 0) > BREAKEVEN_85
+                  return (
+                    <tr key={r.id} onClick={() => { setStrategyId(r.id); setResult(r.result as BacktestResult) }} className="cursor-pointer border-t border-[#1c2739] hover:bg-[#101828]">
+                      <td className="px-2 py-1 text-[#4b5a72]">{i + 1}</td>
+                      <td className="px-2 py-1 text-[#e6edf7]">{r.name}{r.msl && <span className="ml-1 rounded bg-violet-500/20 px-1 text-[8px] text-violet-300">MSL</span>}</td>
+                      <td className="px-2 py-1 text-[#aab6cc]">{mm.totalTrades}</td>
+                      <td className={`px-2 py-1 font-bold ${mm.winRate >= BREAKEVEN_85 ? 'text-emerald-400' : 'text-rose-400'}`}>{mm.winRate.toFixed(1)}</td>
+                      <td className={`px-2 py-1 ${beat ? 'text-emerald-400' : 'text-[#7c8aa5]'}`} title={beat ? 'lower bound clears break-even' : 'lower bound does not clear break-even: not proven'}>{(mm.winRateCiLow ?? 0).toFixed(0)}-{(mm.winRateCiHigh ?? 0).toFixed(0)}</td>
+                      <td className={`px-2 py-1 ${mm.netPnl >= 0 ? 'text-emerald-400' : 'text-rose-400'}`}>{fmtMoney(mm.netPnl)}</td>
+                      <td className={`px-2 py-1 ${mm.expectancy >= 0 ? 'text-emerald-400' : 'text-rose-400'}`}>{fmtMoney(mm.expectancy)}</td>
+                      <td className="px-2 py-1 text-[#aab6cc]">{mm.profitFactor.toFixed(2)}</td>
+                      <td className="px-2 py-1 text-amber-400">{mm.maxDrawdownPct.toFixed(1)}</td>
+                      <td className="px-2 py-1 text-[#aab6cc]">{mm.sharpe.toFixed(2)}</td>
+                    </tr>
+                  )
+                })}
+                {allSorted.thin.map((r) => {
+                  const mm = (r.result as BacktestResult).metrics
+                  return (
+                    <tr key={r.id} onClick={() => { setStrategyId(r.id); setResult(r.result as BacktestResult) }} className="cursor-pointer border-t border-[#1c2739] opacity-60 hover:bg-[#101828]">
+                      <td className="px-2 py-1 text-[#4b5a72]">-</td>
+                      <td className="px-2 py-1 text-[#aab6cc]">{r.name}{r.msl && <span className="ml-1 rounded bg-violet-500/20 px-1 text-[8px] text-violet-300">MSL</span>}</td>
+                      <td className="px-2 py-1 text-amber-400" title="under the minimum trade count: noise">{mm.totalTrades}</td>
+                      <td className="px-2 py-1 text-[#7c8aa5]" colSpan={7}>too few trades to judge (win {mm.winRate.toFixed(0)}%, net {fmtMoney(mm.netPnl)})</td>
+                    </tr>
+                  )
+                })}
+                {allSorted.failed.map((r) => (
+                  <tr key={r.id} className="border-t border-[#1c2739]">
+                    <td className="px-2 py-1 text-[#4b5a72]">x</td>
+                    <td className="px-2 py-1 text-[#aab6cc]">{r.name}</td>
+                    <td className="px-2 py-1 text-rose-400" colSpan={8}>{(r.error ?? '').slice(0, 140)}</td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+          <div className="mt-2 font-mono text-[9px] text-[#4b5a72]">
+            Win % is green above break-even at 85% payout ({BREAKEVEN_85.toFixed(1)}%). Only a green 95% CI means the lower bound clears it. Ranking {allRows.filter((r) => r.result).length} strategies on one asset and one window and keeping the best is itself a selection: the top row is optimistic, so confirm it with Walk-Forward and on other assets before trusting it. Click a row to open its full result.
+          </div>
+        </div>
+      )}
 
       {m && equity && (
         <div className="grid grid-cols-1 gap-3 lg:grid-cols-[1fr_320px]">
@@ -1079,6 +1300,7 @@ function OptimizerTab({ asset, strategies }: { asset: string; strategies: Strate
   const [spreadPct, setSpreadPct] = useState('0')
   const [slippagePct, setSlippagePct] = useState('0')
   const [commissionPct, setCommissionPct] = useState('0')
+  const planTime = usePlanTime()
   const [edgeTrigger, setEdgeTrigger] = useState(false)
   const [sweepState, setSweepState] = useState<SweepState>({})
   const [fixedParams, setFixedParams] = useState<Record<string, string>>({})
@@ -1146,6 +1368,7 @@ function OptimizerTab({ asset, strategies }: { asset: string; strategies: Strate
         commissionPct: Number(commissionPct),
         direction,
         edgeTrigger,
+        ...planTime.extra,
       })
       if (res.ok && res.result) {
         setResult(res.result)
@@ -1235,6 +1458,7 @@ function OptimizerTab({ asset, strategies }: { asset: string; strategies: Strate
         <FixedParamsEditor strategy={strategy} strategies={strategies} value={fixedParams} onChange={setFixedParams} />
 
         <div className="space-y-3">
+          {planTime.ui}
           {error && <div className="rounded border border-rose-500/40 bg-rose-500/10 px-3 py-2 text-[11px] text-rose-400">{error}</div>}
 
           {result && (
@@ -1362,6 +1586,7 @@ function WalkForwardTab({ asset, strategies }: { asset: string; strategies: Stra
   const [spreadPct, setSpreadPct] = useState('0')
   const [slippagePct, setSlippagePct] = useState('0')
   const [commissionPct, setCommissionPct] = useState('0')
+  const planTime = usePlanTime()
   const [edgeTrigger, setEdgeTrigger] = useState(false)
   const [sweepState, setSweepState] = useState<SweepState>({})
   const [fixedParams, setFixedParams] = useState<Record<string, string>>({})
@@ -1397,6 +1622,7 @@ function WalkForwardTab({ asset, strategies }: { asset: string; strategies: Stra
         commissionPct: Number(commissionPct),
         direction,
         edgeTrigger,
+        ...planTime.extra,
       })
       if (res.ok && res.result) setResult(res.result)
       else setError(res.error ?? 'walk-forward failed')
@@ -1488,6 +1714,7 @@ function WalkForwardTab({ asset, strategies }: { asset: string; strategies: Stra
         <FixedParamsEditor strategy={strategy} strategies={strategies} value={fixedParams} onChange={setFixedParams} />
 
         <div className="space-y-3">
+          {planTime.ui}
           {error && <div className="rounded border border-rose-500/40 bg-rose-500/10 px-3 py-2 text-[11px] text-rose-400">{error}</div>}
 
           {result && oos && (
@@ -1619,6 +1846,7 @@ function SweepTab({
   const [spreadPct, setSpreadPct] = useState('0')
   const [slippagePct, setSlippagePct] = useState('0')
   const [commissionPct, setCommissionPct] = useState('0')
+  const planTime = usePlanTime()
   const [edgeTrigger, setEdgeTrigger] = useState(false)
   const [sharedWindow, setSharedWindow] = useState(true)
   const [paramValues, setParamValues] = useState<Record<string, Record<string, string>>>({})
@@ -1675,6 +1903,7 @@ function SweepTab({
         sharedWindow,
         direction,
         edgeTrigger,
+        ...planTime.extra,
       })
       if (res.ok && res.result) setResult(res.result)
       else setError(res.error ?? 'asset sweep failed')
@@ -1797,6 +2026,7 @@ function SweepTab({
         ))}
       </div>
 
+      {planTime.ui}
       {error && <div className="rounded border border-rose-500/40 bg-rose-500/10 px-3 py-2 text-[11px] text-rose-400">{error}</div>}
 
       {result && (

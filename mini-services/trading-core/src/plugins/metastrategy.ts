@@ -2601,7 +2601,8 @@ export class MetaStrategyService {
   /** closed bars a script's series carries: 240 normally, 520 when the script reads `nc.*` (the next-candle oracle needs 320+ and reads the last 520 - with 240 `nc.ok()` was ALWAYS false live, so any script gated on it never traded) */
   private seriesBars = 240
   private setSeriesBarsFor(script: string): void {
-    this.seriesBars = /\bnc\./.test(script) ? 520 : 240
+    // `xp.*` (pair lead/lag) needs a long aligned window: at 240 bars the hit table had n~30 and the lag tests were too noisy to separate a real lead from chance
+    this.seriesBars = /\bxp\./.test(script) ? 1000 : /\bnc\./.test(script) ? 520 : 240
   }
   private scriptSeries(asset: string, tf: Timeframe): MslSeriesCtx | undefined {
     try {
@@ -2614,6 +2615,7 @@ export class MetaStrategyService {
         close: candles.map((k) => k.close),
         volume: candles.map((k) => k.volume ?? 0),
         time: candles.map((k) => k.time),
+        asset,
         // `smt.*`: another pair's closed candles on the SAME timeframe, built on demand (and only for the one pair that was named)
         partner: (other: string) => (other ? this.scriptSeries(other, tf) : undefined), // the evaluated pair itself is allowed (xp.* panels compare each row with a fixed list that may include it)
       }

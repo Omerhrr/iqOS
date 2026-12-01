@@ -4,7 +4,10 @@
 // backtester so the numbers the user acts on match the Single-run lab exactly.
 import type { BacktestResult, BacktestTrade, Candle, StrategyDef, Timeframe } from '../types'
 import { defaultParams } from './builtin'
-import { backtest, directionBreakdown, resolveStrategyDef, sliceAuxByStrategy, sliceAuxByStrategyRange, type DirectionMetrics } from './backtest'
+import { backtest, compoundSettle, compoundStakeFor, directionBreakdown, resolveStrategyDef, sliceAuxByStrategy, sliceAuxByStrategyRange, type CompoundCycle, type DirectionMetrics } from './backtest'
+import { passesTimeFilter, timeFilterActive, type TimeFilter } from './timeslice'
+import type { StakePlan } from '../plugins/autopilot'
+import { TIMEFRAME_SECONDS } from '../types'
 import type { CustomSpec } from './custom'
 import { sharpeRatio } from '../analytics/quant'
 import { leadersFor } from '../analytics/leadlag'
@@ -309,6 +312,10 @@ export function fastBacktest(
     direction?: 'call' | 'put' | 'both'
     // Task 58 (P1): edge-trigger simulation (see backtest.ts BacktestOptions)
     edgeTrigger?: boolean
+    // Same compounding ladder + weekday / session / hour filter the Single-Run engine has (backtest.ts). `tf` is needed by the time filter (entry time = signal bar close).
+    tf?: Timeframe
+    stakePlan?: StakePlan
+    timeFilter?: TimeFilter
     // Evaluation context for tick-driven builtins (OTC velocity footprint) -
     // lets them read the right micro-tick buffer during optimizer replays.
     asset?: string
@@ -365,7 +372,13 @@ export function fastBacktest(
   // -------- Task 58 (P1): edge-trigger parity + push accounting --------
   let prevEvalDir: 'call' | 'put' | 'none' = 'none'
   let losses = 0
+  const compoundPlan = opts.stakePlan?.kind === 'compound' ? opts.stakePlan : null
+  const cycle: CompoundCycle = { pot: 0, rollN: 0, halted: false }
+  const useTime = !!opts.tf && timeFilterActive(opts.timeFilter)
+  const tfSec = opts.tf ? TIMEFRAME_SECONDS[opts.tf] : 0
   for (let i = warmup; i < stop; i++) {
+    if (compoundPlan && cycle.halted) { cycle.pot = 0; cycle.rollN = 0; cycle.halted = false } // stopOnLoss ended a cycle: reseed at base like backtest.ts
+
     // Full history up to and including the decision candle - no look-ahead,
     // and no truncation to a fixed trailing window either. Path-dependent
     // strategies (markov-edge's chain, kalman-ou's OU fit, confluence-core's
@@ -383,19 +396,21 @@ export function fastBacktest(
       if (suppress) continue
     }
     if (ev.direction === 'none') continue
+    if (useTime && !passesTimeFilter(candles[i].time + tfSec, opts.timeFilter)) continue
     // Entry price is adjusted for spread/slippage in the unfavorable
     // direction for the side taken, same as a real fill would be worse than
     // the raw mid-price close.
     const rawEntry = candles[i].close
     const entry = ev.direction === 'call' ? rawEntry * (1 + costPct / 100) : rawEntry * (1 - costPct / 100)
     const exitCandle = candles[i + expiryBars]
-    const stake = Math.min(amount, equity)
+    const stake = Math.min(compoundPlan ? compoundStakeFor(compoundPlan, cycle) : amount, equity)
     if (stake <= 0) break
     const commission = stake * (commissionPct / 100)
     const won = ev.direction === 'call' ? exitCandle.close > entry : exitCandle.close < entry
     const draw = exitCandle.close === entry
     const pnl = (draw ? 0 : won ? stake * payout : -stake) - commission
     equity += pnl
+    if (compoundPlan && !draw) compoundSettle(compoundPlan, cycle, won, stake, payout)
     if (pnl > 0) {
       wins++
       grossWin += pnl
@@ -538,6 +553,9 @@ export interface GridSearchOptions {
   direction?: 'call' | 'put' | 'both'
   // Task 58 (P1): edge-trigger simulation, threaded to both engines
   edgeTrigger?: boolean
+  // compounding ladder + weekday / session / hour filter, same as the Single-Run engine
+  stakePlan?: StakePlan
+  timeFilter?: TimeFilter
   // For a lead-lag-style strategy only: the group leader's FULL candle
   // series, index-aligned 1:1 with the `candles` array passed to
   // gridSearch/walkForward (same tf, same length - the caller, e.g.
@@ -577,6 +595,9 @@ export function gridSearch(candles: Candle[], asset: string, tf: Timeframe, opts
     customSpec: opts.customSpec,
     direction: opts.direction,
     edgeTrigger: opts.edgeTrigger,
+    tf,
+    stakePlan: opts.stakePlan,
+    timeFilter: opts.timeFilter,
     asset,
     leaderCandles,
     leaderCandles2,
@@ -644,6 +665,8 @@ export function gridSearch(candles: Candle[], asset: string, tf: Timeframe, opts
           customSpec: opts.customSpec,
           direction: opts.direction,
           edgeTrigger: opts.edgeTrigger,
+          stakePlan: opts.stakePlan,
+          timeFilter: opts.timeFilter,
           leaderCandles,
           leaderCandles2,
           auxByStrategy: opts.auxByStrategy,
@@ -722,6 +745,9 @@ export function walkForward(candles: Candle[], asset: string, tf: Timeframe, opt
     customSpec: opts.customSpec,
     direction: opts.direction,
     edgeTrigger: opts.edgeTrigger,
+    tf,
+    stakePlan: opts.stakePlan,
+    timeFilter: opts.timeFilter,
     asset,
   }
   const warmup = strategyWarmup(strat.id)
@@ -856,6 +882,8 @@ export function walkForward(candles: Candle[], asset: string, tf: Timeframe, opt
       commissionPct: opts.commissionPct,
       customSpec: opts.customSpec,
       direction: opts.direction,
+      stakePlan: opts.stakePlan,
+      timeFilter: opts.timeFilter,
       leaderCandles: oosLeaderSlice,
       leaderCandles2: oosLeaderSlice2,
       auxByStrategy: oosAuxByStrategy,
@@ -983,6 +1011,8 @@ export interface AssetSweepOptions {
   customSpec?: CustomSpec
   direction?: 'call' | 'put' | 'both'
   edgeTrigger?: boolean
+  stakePlan?: StakePlan
+  timeFilter?: TimeFilter
   // triangulation-arb only: the FULL FX ticker universe (not just the
   // assets being swept) so legsForCross can find a triangle leg pair that
   // isn't itself one of the rows being tested. Omit for every other
@@ -1153,6 +1183,9 @@ export function sweepAssets(
         customSpec: opts.customSpec,
         direction: opts.direction,
         edgeTrigger: opts.edgeTrigger,
+        tf,
+        stakePlan: opts.stakePlan,
+        timeFilter: opts.timeFilter,
         leaderCandles,
         leaderCandles2,
         auxByStrategy,

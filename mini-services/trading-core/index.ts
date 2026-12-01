@@ -80,6 +80,7 @@ import { scriptPanelPlugin, ScriptPanelService } from './src/plugins/scriptpanel
 import { pvScanPlugin, PvScanService } from './src/plugins/pvscan'
 import { rangeMapPlugin, RangeMapService } from './src/plugins/rangemap'
 import { smtScanPlugin, SmtScanService } from './src/plugins/smtscan'
+import { otcWatchPlugin, OtcWatchService } from './src/plugins/otcwatch'
 import { dayLevels } from './src/analytics/daylevels'
 import { buildSnrMap, buildFibMap, buildZoneMap, buildTrendMap, lineAt } from './src/analytics/fastlevels'
 import { signalPlugin, SignalService } from './src/plugins/signal'
@@ -363,6 +364,7 @@ kernel.register(scriptPanelPlugin)
 kernel.register(pvScanPlugin)
 kernel.register(rangeMapPlugin)
 kernel.register(smtScanPlugin)
+kernel.register(otcWatchPlugin)
 kernel.register(signalPlugin)
 
 // ---------- Full-universe scanners for Distill / Cointegration / Vol Arb ----------
@@ -1024,6 +1026,11 @@ const httpServer = createServer(async (req, res) => {
   }
   const directionOf = (b: Record<string, unknown>): 'call' | 'put' | 'both' | undefined =>
     b.direction === 'call' || b.direction === 'put' || b.direction === 'both' ? b.direction : undefined
+  // compounding ladder + weekday/session/hour filter for the Optimizer / Walk-Forward / Asset Sweep requests (same shape /backtest takes)
+  const planAndTime = (b: Record<string, unknown>) => ({
+    stakePlan: b.stakePlan && (b.stakePlan as { kind?: string }).kind === 'compound' ? (b.stakePlan as BacktestOptions['stakePlan']) : undefined,
+    timeFilter: cleanTimeFilter(b.timeFilter),
+  })
 
   try {
     const market = kernel.context().use<MarketDataService>('market')
@@ -2947,6 +2954,30 @@ const httpServer = createServer(async (req, res) => {
           const b = q.get('b')
           if (a && b) return json(200, svc.one(a, b, tfv, opts))
           return json(200, svc.board(tfv, opts))
+        } catch (err) {
+          return json(400, { ok: false, error: String(err instanceof Error ? err.message : err) })
+        }
+      }
+
+      // GET /otc_fingerprint[?asset=EURUSD-OTC][&refresh=1][&real=1] -> per OTC pair: generator fingerprint (kurtosis, autocorrelation, vol clustering, variance ratios, gaps) and its recurring daily jump times.
+      // GET|POST /otc_gate[?enabled=0|1&margin=5&minDays=3&jumpSigma=6] -> the jump gate config (the gate refuses OTC entries whose expiry spans the pair's recurring jump). Descriptive; not a forecast.
+      if (path === '/otc_fingerprint') {
+        try {
+          const svc = kernel.context().use<OtcWatchService>('otcwatch')
+          const a = q.get('asset')
+          if (a) return json(200, { ok: true, row: svc.read(a, q.get('refresh') === '1') })
+          return json(200, { ok: true, config: svc.config, rows: svc.board({ includeReal: q.get('real') === '1' }) })
+        } catch (err) {
+          return json(400, { ok: false, error: String(err instanceof Error ? err.message : err) })
+        }
+      }
+      if (path === '/otc_gate') {
+        try {
+          const svc = kernel.context().use<OtcWatchService>('otcwatch')
+          const num = (k: string) => (q.get(k) !== null && q.get(k) !== '' ? Number(q.get(k)) : undefined)
+          const en = q.get('enabled')
+          if (en !== null || q.get('margin') !== null || q.get('minDays') !== null || q.get('jumpSigma') !== null) svc.setConfig({ gateEnabled: en === null ? undefined : en === '1' || en === 'true', marginSec: num('margin'), minDays: num('minDays'), jumpSigma: num('jumpSigma') })
+          return json(200, { ok: true, config: svc.config })
         } catch (err) {
           return json(400, { ok: false, error: String(err instanceof Error ? err.message : err) })
         }
@@ -5176,6 +5207,7 @@ const httpServer = createServer(async (req, res) => {
             customSpec: resolveCustomSpec(strategyId),
             direction: directionOf(body),
             edgeTrigger: Boolean(body.edgeTrigger),
+            ...planAndTime(body),
           })
           return json(200, { ok: true, result: out })
         } catch (err) {
@@ -5246,6 +5278,7 @@ const httpServer = createServer(async (req, res) => {
           customSpec: resolveCustomSpec(strategyId),
           direction: directionOf(body),
           edgeTrigger: Boolean(body.edgeTrigger),
+          ...planAndTime(body),
         })
         // Persist the verdict so the research-gate (bot_create/bot_toggle) can
         // require a recent robust pass before arming a bot on this
@@ -5348,6 +5381,7 @@ const httpServer = createServer(async (req, res) => {
             customSpec: resolveCustomSpec(sweepStrategyId),
             direction: directionOf(body),
             edgeTrigger: Boolean(body.edgeTrigger),
+            ...planAndTime(body),
             // triangulation-arb only: the full FX universe so legsForCross can
             // find a triangle leg pair outside the swept rows themselves.
             // Needed for triangulation-arb itself, AND for a custom:<id>
@@ -6280,7 +6314,8 @@ const httpServer = createServer(async (req, res) => {
           const partners: Record<string, ReturnType<typeof market.getCandlesDeep>> = {}
           for (const mm of script.matchAll(/\b(?:smt|xp)\s*\.\s*\w+\s*\(\s*["']([^"']+)["']/g)) {
             const pn = mm[1].trim()
-            if (pn && pn !== asset && !partners[pn] && Object.keys(partners).length < 6) partners[pn] = market.getCandlesDeep(pn, tfv, candleCount, true)
+            // the evaluated pair itself may be named too (a lead/lag panel script asks each row for both pairs): it is its own partner
+            if (pn && !partners[pn] && Object.keys(partners).length < 6) partners[pn] = pn === asset ? candles : market.getCandlesDeep(pn, tfv, candleCount, true)
           }
           const wantsTicks = setLabFeeds(asset, script)
           let result: ReturnType<typeof backtestMslScript>

@@ -458,6 +458,8 @@ export interface MslSeriesCtx {
   /** `smt.*`: resolves ANOTHER pair's series on this evaluation's timeframe (live: the partner's closed candles; backtest: the partner candles up to
    * the evaluated bar). Absent = the context has no partner support and `smt.*` fails closed. */
   partner?: (asset: string) => MslSeriesCtx | undefined
+  /** the evaluated pair's ticker (live evaluations); `otc.*` needs it to look the pair up. */
+  asset?: string
 }
 
 /** Bundles the three things every evalExpr/explainExpr call threads through
@@ -4763,6 +4765,7 @@ function smtMethod(name: string, args: MslValue[], ctx: EvalEnv): MslValue {
  *   xp.dir("EURUSD" [,minTrig=1 [,minExp=0.3 [,needStable=true]]])  +1 / -1 / 0 - the implied direction for this pair's next bar
  *   xp.hit("EURUSD", thr, h)   % of past partner moves >= thr sigma after which this pair went the implied way over the next h bars; xp.hitn(...) = sample size; xp.hitlow(...) Wilson lower bound
  * In-sample over the window this evaluation sees (as the series loaded for the script); it describes the recent past. Fails closed with no partner data. */
+const xpCache = new Map<string, ReturnType<typeof pairLead>>()
 function xpMethod(name: string, args: MslValue[], ctx: EvalEnv): MslValue {
   const s = requireSeries(ctx, undefined)
   if (!args.length || typeof args[0] !== 'string') throw new MslRuntimeError(`xp.${name}() needs the partner pair as its first argument, e.g. xp.${name}("EURUSD")`)
@@ -4777,7 +4780,17 @@ function xpMethod(name: string, args: MslValue[], ctx: EvalEnv): MslValue {
     for (let i = 0; i < n; i++) out[i] = { time: x.time ? x.time[i] : i, open: x.open[i], high: x.high[i], low: x.low[i], close: x.close[i], volume: x.volume[i] }
     return out
   }
-  const pl = pairLead(toCandles(s), toCandles(ps))
+  // ONE pairLead per (pair, partner, newest bar) however many xp.* readers a script calls: a panel reads ~12 per bar and a backtest evaluates every bar
+  const XP_MAX = 1000 // same window the live panels load (seriesBars), so a backtest sees what the live panel sees
+  const sn = s.close.length, pn = ps.close.length
+  const cacheKey = `${partner}|${sn}|${s.time[sn - 1]}|${s.close[sn - 1]}|${pn}|${ps.time[pn - 1]}|${ps.close[pn - 1]}`
+  let pl = xpCache.get(cacheKey)
+  if (pl === undefined) {
+    const sl = (x: MslSeriesCtx): Candle[] => { const c = toCandles(x); return c.length > XP_MAX ? c.slice(c.length - XP_MAX) : c }
+    pl = pairLead(sl(s), sl(ps))
+    if (xpCache.size > 64) xpCache.delete(xpCache.keys().next().value as string)
+    xpCache.set(cacheKey, pl)
+  }
   const numArg = (i: number, d: number) => (args.length > i && typeof args[i] === 'number' ? (args[i] as number) : d)
   if (!pl) {
     if (name === 'leader') return 'none'
@@ -4800,6 +4813,53 @@ function xpMethod(name: string, args: MslValue[], ctx: EvalEnv): MslValue {
     }
     default:
       throw new MslRuntimeError(`unknown xp method "xp.${name}(...)" - use leader/lag/rho/rho0/z/stable/trig/expected/dir/hit/hitn/hitlow`)
+  }
+}
+
+/** `otc.*` - OTC GENERATOR FINGERPRINT + recurring daily JUMP schedule of THIS pair (plugins/otcwatch.ts, from ~7 days of 5m history, whatever the panel timeframe).
+ *   otc.ok()  BOOLEAN - enough history to read            otc.verdict() STRING "generator-like" | "mixed" | "market-like"    otc.score() 0-5 generator properties that hold
+ *   otc.kurt() kurtosis (normal 3)   otc.acf() lag-1 autocorrelation   otc.absAcf() lag-1 |return| autocorrelation (vol clustering)   otc.vr(4|8|16) variance ratio (1 = random walk)
+ *   otc.vol() annualised vol %   otc.gaps() % of time gaps (real markets close)   otc.flat() % unchanged bars   otc.jumps() jump bars seen   otc.slots() recurring daily jump times
+ *   otc.slotTime(i) "HH:MM" UTC   otc.slotDays(i)   otc.slotPct(i) mean signed % move   otc.slotAbs(i) mean absolute % move   otc.slotUp(i) share of up jumps 0-1   (i = 1..slots)
+ *   otc.minsToJump() minutes until the next recurring jump (-1 = none known)   otc.minsSinceJump()   otc.safe(mins) BOOLEAN - no recurring jump in the next `mins` minutes
+ * Live only (panels, traders); fails closed in backtests. Descriptive: a recurring jump is a random-sign shock, not a signal. */
+let otcReader: ((asset: string) => { ok: boolean; fingerprint: any; slots: any[]; jumpCount: number } | undefined) | null = null
+export function setOtcReader(fn: typeof otcReader): void { otcReader = fn }
+function otcMethod(name: string, args: MslValue[], ctx: EvalEnv): MslValue {
+  const s = requireSeries(ctx, undefined)
+  if (!otcReader) throw new MslRuntimeError('otc.*() is live only (it reads the kernel\'s OTC watch), not available in backtests')
+  if (!s.asset) throw new MslRuntimeError('otc.*() needs the evaluated pair, which this evaluation context does not carry')
+  const row = otcReader(s.asset)
+  const fp = row?.fingerprint
+  const slots: any[] = row?.slots ?? []
+  const idx = args.length ? Math.round(asNum(args[0])) : 1
+  const sl = slots[idx - 1]
+  const nowMod = () => Math.floor((Date.now() / 1000 % 86400) / 60)
+  const toNext = () => { if (!slots.length) return -1; let best = Infinity; for (const x of slots) { let d = x.minuteOfDay - nowMod(); if (d < 0) d += 1440; best = Math.min(best, d) } return best }
+  const sinceLast = () => { if (!slots.length) return -1; let best = Infinity; for (const x of slots) { let d = nowMod() - x.minuteOfDay; if (d < 0) d += 1440; best = Math.min(best, d) } return best }
+  switch (name) {
+    case 'ok': return !!row?.ok
+    case 'verdict': return fp ? fp.verdict : 'none'
+    case 'score': return fp ? fp.generatorScore : 0
+    case 'kurt': return fp ? fp.kurtosis : 0
+    case 'acf': return fp ? fp.acf1 : 0
+    case 'absAcf': return fp ? fp.absAcf1 : 0
+    case 'vr': { const k = args.length ? Math.round(asNum(args[0])) : 8; return fp ? (k <= 4 ? fp.vr4 : k <= 8 ? fp.vr8 : fp.vr16) : 1 }
+    case 'vol': return fp ? fp.annVolPct : 0
+    case 'gaps': return fp ? fp.gapPct : 0
+    case 'flat': return fp ? fp.flatPct : 0
+    case 'jumps': return row ? row.jumpCount : 0
+    case 'slots': return slots.length
+    case 'slotTime': return sl ? `${String(Math.floor(sl.minuteOfDay / 60)).padStart(2, '0')}:${String(sl.minuteOfDay % 60).padStart(2, '0')}` : ''
+    case 'slotDays': return sl ? sl.days : 0
+    case 'slotPct': return sl ? sl.meanPct : 0
+    case 'slotAbs': return sl ? sl.meanAbsPct : 0
+    case 'slotUp': return sl ? sl.upShare : 0
+    case 'minsToJump': return toNext()
+    case 'minsSinceJump': return sinceLast()
+    case 'safe': { const m = args.length ? asNum(args[0]) : 10; const t = toNext(); return t < 0 || t > m }
+    default:
+      throw new MslRuntimeError(`unknown otc method "otc.${name}(...)" - use ok/verdict/score/kurt/acf/absAcf/vr/vol/gaps/flat/jumps/slots/slotTime/slotDays/slotPct/slotAbs/slotUp/minsToJump/minsSinceJump/safe`)
   }
 }
 
@@ -6818,6 +6878,9 @@ function evalExpr(e: Expr, env: Record<string, MslValue>, ctx: EvalEnv): MslValu
         return pvMethod(e.name, args, ctx, tf)
       }
       // `smt.bearish("GBPUSD")` - SMT divergence against a partner pair (see smtMethod above). The partner string is a plain argument, never a timeframe.
+      if (e.obj.t === 'ident' && e.obj.name === 'otc' && !(e.obj.name in env)) {
+        return otcMethod(e.name, e.args.map((a) => evalExpr(a, env, ctx)), ctx)
+      }
       if (e.obj.t === 'ident' && e.obj.name === 'xp' && !(e.obj.name in env)) {
         return xpMethod(e.name, e.args.map((a) => evalExpr(a, env, ctx)), ctx)
       }

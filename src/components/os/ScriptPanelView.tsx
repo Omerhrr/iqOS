@@ -7,7 +7,7 @@
 
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import type { PanelAction, PanelAgg, PanelCell, PanelControls, PanelFmt, PanelGroup, PanelItem, PanelRun, PanelSource, ScriptPanelSpec, Timeframe } from '@/lib/os/client'
-import { runScriptPanel, saveScriptPanelLive } from '@/lib/os/client'
+import { osPost, runScriptPanel, saveScriptPanelLive } from '@/lib/os/client'
 
 type PanelCard = { label: string; value: number | string; fmt: PanelFmt; color?: string; sub?: string }
 const NAMED: Record<string, string> = { green: 'text-emerald-300', red: 'text-rose-300', amber: 'text-amber-300', blue: 'text-sky-300', muted: 'text-[#7c8aa5]' }
@@ -495,6 +495,108 @@ function loadCtl(id: string): PanelControls {
   return emptyControls()
 }
 
+// ---------- backtest this panel's own script ----------
+// Replays the panel script's call / put rules over the pair's archived candles through the kernel's MSL backtester (POST /meta_strategy_backtest): bar by bar, each bar sees only
+// closed data up to itself (and, for xp.* lead/lag scripts, only the partner bars already open then), so the lead is RE-ESTIMATED from the past at every bar, exactly like the live panel.
+interface BtRes { ok: boolean; error?: string; trades?: { direction: 'call' | 'put'; win: boolean; pnl?: number }[]; wins?: number; losses?: number; winRate?: number | null; expectancy?: number; netPnl?: number; maxDrawdown?: number; barsEvaluated?: number; candlesUsed?: number; inSample?: { trades: number; wins: number; winRate: number | null }; outOfSample?: { trades: number; wins: number; winRate: number | null }; scriptErrors?: { count: number; first?: string } }
+const wilson = (w: number, n: number): [number, number] => {
+  if (n <= 0) return [0, 0]
+  const z = 1.96, p = w / n, d = 1 + (z * z) / n, c = p + (z * z) / (2 * n), m = z * Math.sqrt((p * (1 - p)) / n + (z * z) / (4 * n * n))
+  return [((c - m) / d) * 100, ((c + m) / d) * 100]
+}
+function PanelBacktest({ panel, run, ctl }: { panel: ScriptPanelSpec; run: PanelRun | null; ctl: PanelControls }) {
+  const rowAssets = useMemo(() => {
+    const out: string[] = []
+    for (const g of run?.groups ?? []) for (const r of g.rows) if (!out.includes(r.asset)) out.push(r.asset)
+    return out
+  }, [run])
+  const [asset, setAsset] = useState('')
+  const [candles, setCandles] = useState('3000')
+  const [oosPct, setOosPct] = useState('30')
+  const [payout, setPayout] = useState('85')
+  const [busy, setBusy] = useState(false)
+  const [rows, setRows] = useState<{ asset: string; res: BtRes }[]>([])
+  const stop = useRef(false)
+  const tf = (ctl.tf ?? run?.tf ?? panel.tf) as string
+  const inputs = useMemo(() => {
+    const o: Record<string, number | boolean | string> = {}
+    for (const i of run?.inputs ?? []) o[i.decl.name] = i.value
+    return { ...o, ...ctl.inputs }
+  }, [run, ctl.inputs])
+  const go = async (list: string[]) => {
+    if (!list.length) return
+    stop.current = false
+    setBusy(true)
+    setRows([])
+    const n = Math.max(200, Math.min(5000, Math.round(Number(candles) || 3000)))
+    for (const a of list) {
+      if (stop.current) break
+      try {
+        const res = await osPost<BtRes>('/meta_strategy_backtest', { script: panel.script, asset: a, tf, candles: n, scriptExpiry: true, scriptExpiryMaxBars: 60, payout: (Number(payout) || 85) / 100, outOfSampleBars: Math.round((n * (Number(oosPct) || 30)) / 100), inputs })
+        setRows((r) => [...r, { asset: a, res }])
+      } catch (e) {
+        setRows((r) => [...r, { asset: a, res: { ok: false, error: e instanceof Error ? e.message : String(e) } }])
+      }
+    }
+    setBusy(false)
+  }
+  const be = (100 / (1 + (Number(payout) || 85) / 100))
+  const sel = asset || rowAssets[0] || run?.focus || ''
+  const inp = 'h-6 rounded border border-[#1c2739] bg-[#101828] px-1 font-mono text-[10px] text-[#aab6cc]'
+  return (
+    <div className="m-2 rounded-lg border border-[#1c2739] bg-[#0b111c] p-2">
+      <div className="mb-1.5 flex flex-wrap items-center gap-1.5">
+        <span className="font-mono text-[10px] font-bold uppercase tracking-wider text-cyan-300">Backtest this panel</span>
+        <select value={sel} onChange={(e) => setAsset(e.target.value)} className={inp}>{(rowAssets.length ? rowAssets : [run?.focus ?? '']).map((a) => <option key={a}>{a}</option>)}</select>
+        <span className="font-mono text-[9px] text-[#4b5a72]">bars</span>
+        <select value={candles} onChange={(e) => setCandles(e.target.value)} className={inp}>{['1500', '3000', '5000'].map((v) => <option key={v}>{v}</option>)}</select>
+        <span className="font-mono text-[9px] text-[#4b5a72]">held-out %</span>
+        <input value={oosPct} onChange={(e) => setOosPct(e.target.value)} className={`${inp} w-10`} />
+        <span className="font-mono text-[9px] text-[#4b5a72]">payout %</span>
+        <input value={payout} onChange={(e) => setPayout(e.target.value)} className={`${inp} w-10`} />
+        <button type="button" disabled={busy || !sel} onClick={() => void go([sel])} className="rounded border border-cyan-700 px-2 py-0.5 font-mono text-[9px] uppercase text-cyan-300 hover:bg-cyan-950 disabled:opacity-40">{busy ? 'running...' : 'run'}</button>
+        {rowAssets.length > 1 && <button type="button" disabled={busy} onClick={() => void go(rowAssets)} className="rounded border border-[#2a3750] px-2 py-0.5 font-mono text-[9px] uppercase text-[#aab6cc] hover:border-cyan-500/50 disabled:opacity-40">run all rows</button>}
+        {busy && <button type="button" onClick={() => { stop.current = true }} className="rounded border border-rose-700 px-2 py-0.5 font-mono text-[9px] uppercase text-rose-300">stop</button>}
+        <span className="ml-auto font-mono text-[9px] text-[#4b5a72]">{tf} · break-even {be.toFixed(1)}%</span>
+      </div>
+      {rows.length > 0 && (
+        <table className="w-full font-mono text-[10.5px]">
+          <thead><tr className="text-left text-[9px] uppercase tracking-wider text-[#4b5a72]">{['pair', 'trades', 'win %', '95% CI', 'call / put', 'exp / $1', 'net / $1', 'held-out win %', 'first part'].map((h) => <th key={h} className="px-2 py-1 font-medium">{h}</th>)}</tr></thead>
+          <tbody>
+            {rows.map(({ asset: a, res }) => {
+              if (!res.ok) return <tr key={a} className="border-t border-[#1c2739]"><td className="px-2 py-1 text-[#e6edf7]">{a}</td><td className="px-2 py-1 text-rose-400" colSpan={8}>{(res.error ?? 'failed').slice(0, 160)}</td></tr>
+              const t = res.trades ?? []
+              const n = t.length, w = t.filter((x) => x.win).length
+              const [lo, hi] = wilson(w, n)
+              const wr = n ? (w / n) * 100 : 0
+              const calls = t.filter((x) => x.direction === 'call').length
+              const oos = res.outOfSample, ins = res.inSample
+              return (
+                <tr key={a} className="border-t border-[#1c2739]">
+                  <td className="px-2 py-1 text-[#e6edf7]">{a}</td>
+                  <td className={`px-2 py-1 ${n < 30 ? 'text-amber-400' : 'text-[#aab6cc]'}`} title={n < 30 ? 'under 30 trades: noise' : undefined}>{n}</td>
+                  <td className={`px-2 py-1 font-bold ${!n ? 'text-[#4b5a72]' : wr >= be ? 'text-emerald-400' : 'text-rose-400'}`}>{n ? wr.toFixed(1) : '-'}</td>
+                  <td className={`px-2 py-1 ${n && lo > be ? 'text-emerald-400' : 'text-[#7c8aa5]'}`} title={n && lo > be ? 'lower bound clears break-even' : 'lower bound does not clear break-even: not proven'}>{n ? `${lo.toFixed(0)}-${hi.toFixed(0)}` : '-'}</td>
+                  <td className="px-2 py-1 text-[#aab6cc]">{calls} / {n - calls}</td>
+                  <td className={`px-2 py-1 ${(res.expectancy ?? 0) >= 0 ? 'text-emerald-400' : 'text-rose-400'}`}>{res.expectancy === undefined ? '-' : res.expectancy.toFixed(2)}</td>
+                  <td className="px-2 py-1 text-[#aab6cc]">{res.netPnl === undefined ? '-' : res.netPnl.toFixed(1)}</td>
+                  <td className={`px-2 py-1 ${oos && oos.winRate !== null && oos.winRate * 100 >= be ? 'text-emerald-400' : 'text-[#7c8aa5]'}`}>{oos && oos.trades ? `${((oos.winRate ?? 0) * 100).toFixed(1)} (${oos.trades})` : '-'}</td>
+                  <td className="px-2 py-1 text-[#7c8aa5]">{ins && ins.trades ? `${((ins.winRate ?? 0) * 100).toFixed(1)} (${ins.trades})` : '-'}</td>
+                </tr>
+              )
+            })}
+          </tbody>
+        </table>
+      )}
+      {rows.some((r) => r.res.ok && (r.res.trades ?? []).length === 0) && <div className="mt-1 font-mono text-[9px] text-amber-400">0 trades = the script never fired on these bars (for a lead/lag panel: no stable lead was ever found), which is itself the answer. Try more bars or a different timeframe.</div>}
+      {rows.some((r) => r.res.scriptErrors) && <div className="mt-1 font-mono text-[9px] text-rose-400">script errors on some bars: {rows.find((r) => r.res.scriptErrors)?.res.scriptErrors?.first}</div>}
+      <div className="mt-1.5 font-mono text-[9px] leading-snug text-[#4b5a72]">
+        Replays this script bar by bar over archived candles; every bar sees only data closed up to itself, and a lead/lag script re-estimates its lead from the past at each bar, so a high win rate here means the lead really did predict ahead before, not that it was fitted afterwards. It is still one pair and one window: the held-out column is the last {oosPct}% of bars, and a result is only believable when the 95% CI lower bound clears break-even and the held-out part agrees. Archived bars may include simulated-feed periods.
+      </div>
+    </div>
+  )
+}
+
 export function ScriptPanelRunner({ panel, asset, onPick, onEdit, onOpenTab }: { panel: ScriptPanelSpec; asset: string; onPick?: (asset: string, tf: Timeframe) => void; onEdit?: (id: string) => void; onOpenTab?: (name: string) => void }) {
   const [run, setRun] = useState<PanelRun | null>(null)
   const [err, setErr] = useState<string | null>(null)
@@ -502,6 +604,7 @@ export function ScriptPanelRunner({ panel, asset, onPick, onEdit, onOpenTab }: {
   const ctlRef = useRef(ctl)
   ctlRef.current = ctl
   const busy = useRef(false)
+  const [showBt, setShowBt] = useState(false)
   const load = useCallback(async (force?: boolean) => {
     if (busy.current) return
     busy.current = true
@@ -536,10 +639,12 @@ export function ScriptPanelRunner({ panel, asset, onPick, onEdit, onOpenTab }: {
         <span className="font-mono text-[8.5px] text-[#4b5a72]">focus {asset}</span>
         <span className="ml-auto flex gap-1">
           {(ctl.tf || ctl.source || ctl.otc !== undefined || Object.keys(ctl.inputs).length > 0) && <button type="button" onClick={() => { setCtl(emptyControls()); void saveScriptPanelLive(panel.id, { reset: true }).catch(() => undefined) }} className="rounded border border-[#2a3750] px-1.5 py-0.5 font-mono text-[8.5px] uppercase text-[#aab6cc] hover:border-cyan-500/50">reset controls</button>}
+          <button type="button" onClick={() => setShowBt((v) => !v)} className={`rounded border px-1.5 py-0.5 font-mono text-[8.5px] uppercase hover:border-cyan-500/50 ${showBt ? 'border-cyan-500/60 text-cyan-300' : 'border-[#2a3750] text-[#aab6cc]'}`}>backtest</button>
           <button type="button" onClick={() => void load(true)} className="rounded border border-[#2a3750] px-1.5 py-0.5 font-mono text-[8.5px] uppercase text-[#aab6cc] hover:border-cyan-500/50">refresh</button>
           {onEdit && <button type="button" onClick={() => onEdit(panel.id)} className="rounded border border-[#2a3750] px-1.5 py-0.5 font-mono text-[8.5px] uppercase text-[#aab6cc] hover:border-cyan-500/50">edit</button>}
         </span>
       </div>
+      {showBt && <PanelBacktest panel={panel} run={run} ctl={ctl} />}
       {err && <div className="m-2 rounded border border-rose-500/30 bg-rose-500/10 p-2 font-mono text-[10px] text-rose-300">{err}</div>}
       {run ? <PanelViewer run={run} ctl={ctl} onCtl={setCtl} onPick={onPick} onOpenTab={onOpenTab} onRefresh={() => void load(true)} /> : !err && <div className="p-3 font-mono text-[10px] text-[#4b5a72]">loading...</div>}
     </div>
