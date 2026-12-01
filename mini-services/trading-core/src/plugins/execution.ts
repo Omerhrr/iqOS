@@ -406,6 +406,15 @@ export class ExecutionService {
     const isOtcTicker = req.asset.toUpperCase().includes('-OTC')
     if (req.marketScope === 'real' && isOtcTicker) return { ok: false, error: `market scope is REAL only - ${req.asset} is an OTC feed, skipped` }
     if (req.marketScope === 'otc' && !isOtcTicker) return { ok: false, error: `market scope is OTC only - ${req.asset} is a real feed, skipped` }
+    // OTC JUMP GATE (plugins/otcwatch.ts): an OTC pair re-anchors with a random-sign jump at a fixed daily time; an entry whose expiry spans it is pure variance
+    if (isOtcTicker && (req.kind === 'binary' || req.kind === 'turbo' || req.kind === 'blitz' || req.kind === 'digital')) {
+      try {
+        const ow = this.ctx.use<{ check: (a: string, startSec: number, durSec: number) => { block: boolean; reason?: string } }>('otcwatch')
+        const durSec = req.expirySec !== undefined ? req.expirySec : (req.expiryBars ?? 1) * (TIMEFRAME_SECONDS[req.tf] ?? 60)
+        const g = ow.check(req.asset, Math.floor(Date.now() / 1000), durSec)
+        if (g.block) return { ok: false, error: g.reason ?? 'OTC jump gate' }
+      } catch { /* otcwatch plugin not loaded - gate off */ }
+    }
     const mode = req.mode ?? 'paper'
     // THE BUG: riskCheck() (daily-loss limit, max stake, max concurrent
     // positions, loss-streak cooldown, sentinel pre-trade, market-hours) used
