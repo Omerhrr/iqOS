@@ -55,6 +55,7 @@ import TickOraclePanel from './TickOraclePanel'
 import TickTechnicalPanel from './TickTechnicalPanel'
 import TickFootprintPanel from './TickFootprintPanel'
 import { FullscreenBackdrop, FullscreenButton } from './FullscreenButton'
+import CommandPalette, { type PaletteItem } from './CommandPalette'
 
 interface BottomTabsProps {
   asset: string
@@ -254,28 +255,8 @@ export default function BottomTabs(props: BottomTabsProps) {
     if (hit) setTabValue(hit)
   }
 
-  return (
-    <>
-      {full && <FullscreenBackdrop onClose={() => setFull(false)} />}
-      <Tabs
-        value={tabValue}
-        onValueChange={setTabValue}
-        className={
-          full
-            ? 'fixed inset-4 z-50 flex flex-col gap-0 overflow-auto rounded-lg border border-[#1c2739] bg-[#05080f] p-2 shadow-2xl'
-            : 'flex h-full min-h-0 flex-col gap-0'
-        }
-      >
-      {/* max-w-full + hidden-scrollbar overflow: 12 uppercase tabs exceed the
-          center dock at default sizes - without it the last tabs (Patterns,
-          Alerts, ...) were clipped and unreachable. */}
-      <div className="flex items-center gap-1 border-b border-[#1c2739]">
-      <div className="shrink-0 pl-1">
-        <FullscreenButton active={full} onToggle={() => setFull((f) => !f)} />
-      </div>
-      <TabsList className="h-8 w-fit max-w-full shrink-0 justify-start gap-1 overflow-x-auto rounded-none border-b-0 bg-transparent p-0 [scrollbar-width:none] [&::-webkit-scrollbar]:hidden">
-        {(
-          [
+  const tabList: [string, string][] = [
+
             ['positions', `Positions (${positions.length})`],
             ['history', `History (${history.length})`],
             ['screener', 'Screener'],
@@ -312,8 +293,46 @@ export default function BottomTabs(props: BottomTabsProps) {
             ['patterns', `Patterns (${patterns.length})`],
             ['alerts', 'Alerts'],
             ['diagnostics', 'Diagnostics'],
-          ] as [string, string][]
-        ).map(([v, label]) => (
+  ]
+  // Ctrl/Cmd+K palette: every dock tab, saved panel, pair, strategy and bot
+  const paletteItems: PaletteItem[] = [
+    ...tabList.map(([v, label]) => ({ id: `tab:${v}`, kind: 'Tab' as const, label: label.replace(/ \(\d+\)$/, ''), run: () => setTabValue(v) })),
+    ...spanels.map((p) => ({
+      id: `panel:${p.id}`, kind: 'Panel' as const, label: p.name, hint: p.tab ? 'script panel' : 'script panel (opens in Panel Builder)',
+      run: () => { if (p.tab) setTabValue(`sp:${p.id}`); else { setEditSpanel(p.id); setTabValue('script-panels') } },
+    })),
+    ...props.assets.map((a) => ({
+      id: `pair:${a.ticker}`, kind: 'Pair' as const, label: a.ticker, hint: `${a.name}${a.otc ? ' · OTC' : ''}${a.payout ? ` · ${Math.round(a.payout * 100)}%` : ''}`,
+      run: () => props.onSelectAsset?.(a.ticker),
+    })),
+    ...props.strategies.map((st) => ({ id: `strat:${st.id}`, kind: 'Strategy' as const, label: st.name, hint: st.description.slice(0, 80), run: () => setTabValue('strategies') })),
+    ...props.bots.map((b) => ({ id: `bot:${b.bot.id}`, kind: 'Bot' as const, label: b.bot.name, hint: b.bot.enabled ? 'running' : 'stopped', run: () => setTabValue('autopilot') })),
+    { id: 'act:full', kind: 'Action' as const, label: full ? 'Exit fullscreen dock' : 'Fullscreen the dock', run: () => setFull((f) => !f) },
+    { id: 'act:reload-panels', kind: 'Action' as const, label: 'Reload script panels', run: reloadSpanels },
+  ]
+
+  return (
+    <>
+      {full && <FullscreenBackdrop onClose={() => setFull(false)} />}
+      <CommandPalette items={paletteItems} />
+      <Tabs
+        value={tabValue}
+        onValueChange={setTabValue}
+        className={
+          full
+            ? 'fixed inset-4 z-50 flex flex-col gap-0 overflow-auto rounded-lg border border-[#1c2739] bg-[#05080f] p-2 shadow-2xl'
+            : 'flex h-full min-h-0 flex-col gap-0'
+        }
+      >
+      {/* max-w-full + hidden-scrollbar overflow: 12 uppercase tabs exceed the
+          center dock at default sizes - without it the last tabs (Patterns,
+          Alerts, ...) were clipped and unreachable. */}
+      <div className="flex items-center gap-1 border-b border-[#1c2739]">
+      <div className="shrink-0 pl-1">
+        <FullscreenButton active={full} onToggle={() => setFull((f) => !f)} />
+      </div>
+      <TabsList className="h-8 w-fit max-w-full shrink-0 justify-start gap-1 overflow-x-auto rounded-none border-b-0 bg-transparent p-0 [scrollbar-width:none] [&::-webkit-scrollbar]:hidden">
+        {tabList.map(([v, label]) => (
           <TabsTrigger
             key={v}
             value={v}
