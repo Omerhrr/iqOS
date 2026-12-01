@@ -777,6 +777,169 @@ export function usePlanTime(): { ui: React.ReactNode; extra: { stakePlan?: Recor
   return { ui, extra: { stakePlan, timeFilter: timeFilterBody(timeFilter) } }
 }
 
+// ---------------------------------------------------------------- timeframe x expiry scan
+/** one scanned cell: the headline numbers of a run at one timeframe + expiry. winRate / winLow are percent. */
+export interface ScanCell { trades: number; winRate: number; winLow?: number; netPnl?: number; expectancy?: number; note?: string; error?: string }
+const SCAN_TF_SEC: Record<string, number> = { '5s': 5, '15s': 15, '30s': 30, '1m': 60, '2m': 120, '5m': 300, '15m': 900, '30m': 1800, '1h': 3600, '4h': 14400, '1d': 86400 }
+const SCAN_TFS = ['5s', '15s', '30s', '1m', '2m', '5m', '15m', '30m', '1h', '4h']
+const SCAN_EXPIRIES = [1, 2, 3, 5, 10, 15, 30, 60]
+type ScanMetric = 'winRate' | 'winLow' | 'expectancy' | 'netPnl'
+
+/**
+ * "Scan all timeframes x expiries": runs the tab's own request once per (timeframe, expiry) pair with everything else exactly as set above, then shows a grid (timeframes down, expiries across).
+ * Expiries are real MINUTES; a pair whose expiry is not a whole number of bars of that timeframe (1 min on a 5m chart) is skipped, not rounded.
+ * HONESTY: the best of N cells is optimistic by construction - the more cells, the luckier the winner. Treat the winner as a candidate and confirm it on held-out data (Walk-Forward / the held-out split).
+ */
+export function ScanPanel({ label, run, defaultTfs = ['1m', '2m', '5m', '15m'], defaultExpiries = [1, 2, 3, 5, 15], defaultMinTrades = 30 }: {
+  label: string
+  /** run ONE cell: timeframe + expiry in bars of that timeframe (+ the expiry in minutes for display). Throw to mark the cell failed. */
+  run: (tf: Timeframe, expiryBars: number, expiryMin: number) => Promise<ScanCell>
+  defaultTfs?: string[]
+  defaultExpiries?: number[]
+  defaultMinTrades?: number
+}) {
+  const [tfs, setTfs] = useState<string[]>(defaultTfs)
+  const [exps, setExps] = useState<number[]>(defaultExpiries)
+  const [minTrades, setMinTrades] = useState(String(defaultMinTrades))
+  const [payout, setPayout] = useState('85')
+  const [metric, setMetric] = useState<ScanMetric>('winLow')
+  const [cells, setCells] = useState<Record<string, ScanCell | 'skip'>>({})
+  const [busy, setBusy] = useState(false)
+  const [done, setDone] = useState(0)
+  const [total, setTotal] = useState(0)
+  const [open, setOpen] = useState(false)
+  const stop = useRef(false)
+  const key = (t: string, e: number) => `${t}|${e}`
+  const toggle = <T,>(arr: T[], v: T, set: (a: T[]) => void) => set(arr.includes(v) ? arr.filter((x) => x !== v) : [...arr, v])
+  const be = 100 / (1 + (Number(payout) || 85) / 100)
+  const minT = Math.max(1, Number(minTrades) || 30)
+
+  const go = async () => {
+    stop.current = false
+    setBusy(true)
+    setCells({})
+    const plan: { t: string; e: number; bars: number }[] = []
+    const skipped: Record<string, 'skip'> = {}
+    for (const t of tfs) for (const e of exps) {
+      const bars = (e * 60) / (SCAN_TF_SEC[t] ?? 60)
+      if (Number.isInteger(bars) && bars >= 1) plan.push({ t, e, bars })
+      else skipped[key(t, e)] = 'skip'
+    }
+    setCells(skipped)
+    setTotal(plan.length)
+    setDone(0)
+    for (const { t, e, bars } of plan) {
+      if (stop.current) break
+      let cell: ScanCell
+      try { cell = await run(t as Timeframe, bars, e) } catch (err) { cell = { trades: 0, winRate: 0, error: (err as Error).message } }
+      setCells((c) => ({ ...c, [key(t, e)]: cell }))
+      setDone((d) => d + 1)
+    }
+    setBusy(false)
+  }
+
+  const val = (c: ScanCell): number | null => {
+    if (c.error || !c.trades) return null
+    if (metric === 'winRate') return c.winRate
+    if (metric === 'winLow') return c.winLow ?? null
+    if (metric === 'expectancy') return c.expectancy ?? null
+    return c.netPnl ?? null
+  }
+  const fmt = (v: number) => (metric === 'netPnl' ? v.toFixed(0) : metric === 'expectancy' ? v.toFixed(2) : v.toFixed(1))
+  const good = (v: number) => (metric === 'netPnl' || metric === 'expectancy' ? v > 0 : v >= be)
+  const ranked = useMemo(() => {
+    const out: { t: string; e: number; c: ScanCell; v: number }[] = []
+    for (const [k, c] of Object.entries(cells)) {
+      if (c === 'skip' || c.error || c.trades < minT) continue
+      const v = val(c)
+      if (v === null) continue
+      const [t, e] = k.split('|')
+      out.push({ t, e: Number(e), c, v })
+    }
+    return out.sort((a, b) => b.v - a.v)
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [cells, metric, minT])
+  const shownTfs = SCAN_TFS.filter((t) => tfs.includes(t))
+  const shownExps = SCAN_EXPIRIES.filter((e) => exps.includes(e))
+  const chip = (on: boolean) => `rounded border px-1.5 py-0.5 font-mono text-[9px] ${on ? 'border-cyan-600 bg-cyan-950/50 text-cyan-300' : 'border-[#1c2739] text-[#4b5a72] hover:text-[#9aa8bd]'}`
+
+  return (
+    <div className="rounded-lg border border-[#1c2739] bg-[#0b111c] p-2">
+      <div className="flex flex-wrap items-center gap-2">
+        <button type="button" onClick={() => setOpen((o) => !o)} className="font-mono text-[10px] font-bold uppercase tracking-wider text-cyan-300">{open ? '▾' : '▸'} Scan all timeframes x expiries</button>
+        <span className="font-mono text-[9px] text-[#4b5a72]">{label}</span>
+        {busy && <span className="font-mono text-[9px] text-amber-300">{done}/{total}</span>}
+      </div>
+      {open && (
+        <div className="mt-2 space-y-2">
+          <div className="flex flex-wrap items-center gap-1">
+            <span className="w-16 font-mono text-[9px] uppercase text-[#4b5a72]">timeframes</span>
+            {SCAN_TFS.map((t) => <button key={t} type="button" onClick={() => toggle(tfs, t, setTfs)} className={chip(tfs.includes(t))}>{t}</button>)}
+          </div>
+          <div className="flex flex-wrap items-center gap-1">
+            <span className="w-16 font-mono text-[9px] uppercase text-[#4b5a72]">expiry min</span>
+            {SCAN_EXPIRIES.map((e) => <button key={e} type="button" onClick={() => toggle(exps, e, setExps)} className={chip(exps.includes(e))}>{e}m</button>)}
+          </div>
+          <div className="flex flex-wrap items-center gap-2 font-mono text-[9px] text-[#4b5a72]">
+            min trades <input value={minTrades} onChange={(e) => setMinTrades(e.target.value)} className="h-6 w-12 rounded border border-[#1c2739] bg-[#101828] px-1 text-[10px] text-[#aab6cc]" />
+            payout % <input value={payout} onChange={(e) => setPayout(e.target.value)} className="h-6 w-12 rounded border border-[#1c2739] bg-[#101828] px-1 text-[10px] text-[#aab6cc]" />
+            show
+            <select value={metric} onChange={(e) => setMetric(e.target.value as ScanMetric)} className="h-6 rounded border border-[#1c2739] bg-[#101828] px-1 text-[10px] text-[#aab6cc]">
+              <option value="winLow">win % lower bound (95%)</option>
+              <option value="winRate">win %</option>
+              <option value="expectancy">expectancy / $1</option>
+              <option value="netPnl">net P&amp;L</option>
+            </select>
+            <button type="button" disabled={busy || !tfs.length || !exps.length} onClick={() => void go()} className="rounded border border-cyan-700 px-2 py-0.5 uppercase text-cyan-300 hover:bg-cyan-950 disabled:opacity-40">{busy ? 'scanning...' : 'scan'}</button>
+            {busy && <button type="button" onClick={() => { stop.current = true }} className="rounded border border-rose-700 px-2 py-0.5 uppercase text-rose-300">stop</button>}
+            <span className="ml-auto">break-even {be.toFixed(1)}%</span>
+          </div>
+          {Object.keys(cells).length > 0 && (
+            <>
+              <table className="font-mono text-[10.5px]">
+                <thead><tr><th className="px-2 py-1 text-left text-[9px] text-[#4b5a72]">tf / expiry</th>{shownExps.map((e) => <th key={e} className="px-2 py-1 text-[9px] text-[#4b5a72]">{e}m</th>)}</tr></thead>
+                <tbody>
+                  {shownTfs.map((t) => (
+                    <tr key={t} className="border-t border-[#1c2739]">
+                      <td className="px-2 py-1 text-[#e6edf7]">{t}</td>
+                      {shownExps.map((e) => {
+                        const c = cells[key(t, e)]
+                        if (c === undefined) return <td key={e} className="px-2 py-1 text-center text-[#2a3750]">{busy ? '...' : ''}</td>
+                        if (c === 'skip') return <td key={e} className="px-2 py-1 text-center text-[#2a3750]" title="expiry is not a whole number of bars on this timeframe">n/a</td>
+                        if (c.error) return <td key={e} className="px-2 py-1 text-center text-rose-400" title={c.error}>err</td>
+                        const v = val(c)
+                        const low = c.trades < minT
+                        const isBest = ranked[0] && ranked[0].t === t && ranked[0].e === e
+                        return (
+                          <td key={e} title={`${c.trades} trades, win ${c.winRate.toFixed(1)}%${c.winLow !== undefined ? ` (>= ${c.winLow.toFixed(1)}%)` : ''}${c.note ? ` - ${c.note}` : ''}`}
+                            className={`px-2 py-1 text-center ${isBest ? 'ring-1 ring-cyan-400' : ''} ${v === null || low ? 'text-[#4b5a72]' : good(v) ? 'text-emerald-400' : 'text-rose-400'}`}>
+                            {v === null ? '-' : fmt(v)}<span className="ml-1 text-[8.5px] text-[#4b5a72]">{c.trades}</span>
+                          </td>
+                        )
+                      })}
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+              {ranked.length > 0 && (
+                <div className="space-y-0.5 font-mono text-[10px] text-[#9aa8bd]">
+                  <div className="text-[9px] uppercase text-[#4b5a72]">top cells ({minT}+ trades)</div>
+                  {ranked.slice(0, 5).map((r, i) => (
+                    <div key={`${r.t}${r.e}`}>#{i + 1} <b className="text-[#e6edf7]">{r.t} / {r.e}m</b> - win {r.c.winRate.toFixed(1)}%{r.c.winLow !== undefined ? ` (>= ${r.c.winLow.toFixed(1)}%)` : ''}, {r.c.trades} trades{r.c.expectancy !== undefined ? `, exp ${r.c.expectancy.toFixed(2)}` : ''}{r.c.note ? ` - ${r.c.note}` : ''}</div>
+                  ))}
+                </div>
+              )}
+              <div className="font-mono text-[9px] leading-snug text-amber-400/80">
+                {Object.keys(cells).length} cells tried: the best one is the luckiest of them, so it is a candidate, not a result. A cell only counts if its lower bound clears break-even, and confirm it on held-out data (Walk-Forward) before trusting it.
+              </div>
+            </>
+          )}
+        </div>
+      )}
+    </div>
+  )
+}
+
 function SingleTab({ asset, strategies }: { asset: string; strategies: StrategyInfo[] }) {
   const [strategyId, setStrategyId] = useState(strategies[0]?.id ?? 'markov-edge')
   const [tf, setTf] = useState<Timeframe>('1m')
@@ -1094,6 +1257,15 @@ function SingleTab({ asset, strategies }: { asset: string; strategies: StrategyI
         </div>
       )}
 
+      <ScanPanel
+        label="this strategy, one run per cell"
+        run={async (t, eb) => {
+          const res = await osPost<{ ok: boolean; result?: BacktestResult; error?: string }>('/backtest', { ...buildBody(strategyId), tf: t, expiryBars: eb })
+          if (!res.ok || !res.result) throw new Error(res.error ?? 'backtest failed')
+          const m = res.result.metrics
+          return { trades: m.totalTrades, winRate: m.winRate, winLow: m.winRateCiLow, netPnl: m.netPnl, expectancy: m.expectancy }
+        }}
+      />
       {error && <div className="rounded border border-rose-500/40 bg-rose-500/10 px-3 py-2 text-[11px] text-rose-400">{error}</div>}
       {(allBusy || allRows.length > 0) && (
         <div className="rounded-lg border border-[#1c2739] bg-[#0b111c] p-3">
@@ -1339,6 +1511,30 @@ function OptimizerTab({ asset, strategies }: { asset: string; strategies: Strate
     })
   }, [result, rankBy])
 
+  // request body at an optional timeframe / expiry override - the timeframe x expiry scan reuses the tab's own settings
+  const bodyFor = (tfo?: Timeframe, ebo?: number) => {
+    const params = Object.fromEntries(selectParams.map((p) => [p.key, fixedParams[p.key] ?? String(p.default)]))
+    return {
+      asset,
+      tf: tfo ?? tf,
+      strategy: strategyId,
+      sweep,
+      params,
+      objective,
+      minTrades: Number(minTrades),
+      maxCombos: Number(maxCombos),
+      amount: Number(amount),
+      expiryBars: ebo ?? Number(expiryBars),
+      startEquity: Number(startEquity),
+      spreadPct: Number(spreadPct),
+      slippagePct: Number(slippagePct),
+      commissionPct: Number(commissionPct),
+      direction,
+      edgeTrigger,
+      ...planTime.extra,
+    }
+  }
+
   const run = async () => {
     // A custom AI Lab strategy has no StrategyParam[] to sweep (it's one
     // fixed spec, no params grid) - only require a non-empty sweep for a
@@ -1458,6 +1654,17 @@ function OptimizerTab({ asset, strategies }: { asset: string; strategies: Strate
         <FixedParamsEditor strategy={strategy} strategies={strategies} value={fixedParams} onChange={setFixedParams} />
 
         <div className="space-y-3">
+          <ScanPanel
+            label="best combo per cell (in-sample)"
+            run={async (t, eb) => {
+              const res = await osPost<{ ok: boolean; result?: GridSearchResult; error?: string }>('/optimize', bodyFor(t, eb))
+              if (!res.ok || !res.result) throw new Error(res.error ?? 'run failed')
+              const result = res.result
+          const m = result.ranked[0]?.metrics
+      if (!m) return { trades: 0, winRate: 0 }
+      return { trades: m.totalTrades, winRate: m.winRate, winLow: m.winRateCiLow, netPnl: m.netPnl, expectancy: m.expectancy, note: Object.entries(result.ranked[0].params).map(([k, v]) => `${k}=${typeof v === 'number' ? +v.toFixed(3) : v}`).join(' ') }
+            }}
+          />
           {planTime.ui}
           {error && <div className="rounded border border-rose-500/40 bg-rose-500/10 px-3 py-2 text-[11px] text-rose-400">{error}</div>}
 
@@ -1600,6 +1807,30 @@ function WalkForwardTab({ asset, strategies }: { asset: string; strategies: Stra
   const { sweep, count, missing } = useMemo(() => buildSweep(strategy, sweepState), [strategy, sweepState])
   const selectParams = useMemo(() => strategy?.params.filter((p) => p.type === 'select') ?? [], [strategy])
 
+  // request body at an optional timeframe / expiry override - the timeframe x expiry scan reuses the tab's own settings
+  const bodyFor = (tfo?: Timeframe, ebo?: number) => {
+    const params = Object.fromEntries(selectParams.map((p) => [p.key, fixedParams[p.key] ?? String(p.default)]))
+    return {
+      asset,
+      tf: tfo ?? tf,
+      strategy: strategyId,
+      sweep,
+      params,
+      objective,
+      minTrades: Number(minTrades),
+      folds: Number(folds),
+      isRatio: Number(isRatio),
+      amount: Number(amount),
+      expiryBars: ebo ?? Number(expiryBars),
+      spreadPct: Number(spreadPct),
+      slippagePct: Number(slippagePct),
+      commissionPct: Number(commissionPct),
+      direction,
+      edgeTrigger,
+      ...planTime.extra,
+    }
+  }
+
   const run = async () => {
     setBusy(true)
     setError('')
@@ -1714,6 +1945,16 @@ function WalkForwardTab({ asset, strategies }: { asset: string; strategies: Stra
         <FixedParamsEditor strategy={strategy} strategies={strategies} value={fixedParams} onChange={setFixedParams} />
 
         <div className="space-y-3">
+          <ScanPanel
+            label="out-of-sample result per cell"
+            run={async (t, eb) => {
+              const res = await osPost<{ ok: boolean; result?: WalkForwardResult; error?: string }>('/walkforward', bodyFor(t, eb))
+              if (!res.ok || !res.result) throw new Error(res.error ?? 'run failed')
+              const result = res.result
+          const m = result.oos
+      return { trades: m.totalTrades, winRate: m.winRate, winLow: m.winRateCiLow, netPnl: m.netPnl, expectancy: m.expectancy, note: `${result.foldsProfitable}/${result.folds.length} folds profitable` }
+            }}
+          />
           {planTime.ui}
           {error && <div className="rounded border border-rose-500/40 bg-rose-500/10 px-3 py-2 text-[11px] text-rose-400">{error}</div>}
 
@@ -1875,6 +2116,36 @@ function SweepTab({
     })
   }, [result, rankBy])
 
+  // request body at an optional timeframe / expiry override - the timeframe x expiry scan reuses the tab's own settings
+  const bodyFor = (tfo?: Timeframe, ebo?: number) => {
+    const params: Record<string, number | string> = {}
+    if (strategy) {
+      for (const p of strategy.params) {
+        const raw = paramValues[strategyId]?.[p.key] ?? String(p.default)
+        params[p.key] = p.type === 'number' ? Number(raw) : raw
+      }
+    }
+    return {
+      tf: tfo ?? tf,
+      category,
+      openOnly,
+      maxAssets: Number(maxAssets),
+      strategy: strategyId,
+      params,
+      objective,
+      minTrades: Number(minTrades),
+      amount: Number(amount),
+      expiryBars: ebo ?? Number(expiryBars),
+      spreadPct: Number(spreadPct),
+      slippagePct: Number(slippagePct),
+      commissionPct: Number(commissionPct),
+      sharedWindow,
+      direction,
+      edgeTrigger,
+      ...planTime.extra,
+    }
+  }
+
   const run = async () => {
     setBusy(true)
     setError('')
@@ -2026,6 +2297,20 @@ function SweepTab({
         ))}
       </div>
 
+      <ScanPanel
+        label="all assets pooled per cell"
+        run={async (t, eb) => {
+          const res = await osPost<{ ok: boolean; result?: SweepResult; error?: string }>('/asset_sweep', bodyFor(t, eb))
+          if (!res.ok || !res.result) throw new Error(res.error ?? 'run failed')
+          const result = res.result
+      const rows = result.rows.filter((r) => r.metrics.totalTrades > 0)
+      const n = rows.reduce((a, r) => a + r.metrics.totalTrades, 0)
+      if (!n) return { trades: 0, winRate: 0 }
+      const wins = rows.reduce((a, r) => a + (r.metrics.winRate / 100) * r.metrics.totalTrades, 0)
+      const z = 1.96, p = wins / n, d = 1 + (z * z) / n, c = p + (z * z) / (2 * n), mm = z * Math.sqrt((p * (1 - p)) / n + (z * z) / (4 * n * n))
+      return { trades: n, winRate: p * 100, winLow: ((c - mm) / d) * 100, netPnl: rows.reduce((a, r) => a + r.metrics.netPnl, 0), expectancy: rows.reduce((a, r) => a + r.metrics.expectancy * r.metrics.totalTrades, 0) / n, note: `${rows.length} assets traded` }
+        }}
+      />
       {planTime.ui}
       {error && <div className="rounded border border-rose-500/40 bg-rose-500/10 px-3 py-2 text-[11px] text-rose-400">{error}</div>}
 

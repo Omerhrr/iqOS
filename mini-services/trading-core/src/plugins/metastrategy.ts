@@ -60,7 +60,7 @@ import { EXPIRIES_MIN } from '../analytics/nextexpiry'
 import { TECH_LADDER } from '../analytics/technicals'
 import { engineVoteSingle, tickVote, otcFootprintVote, type ChartEngineVote } from '../analytics/chartsignals'
 import { setMetaDefResolver } from '../strategies/backtest'
-import { ALL_TIMEFRAMES, TIMEFRAME_SECONDS, type StrategyDef, type StrategyEval } from '../types'
+import { ALL_TIMEFRAMES, TIMEFRAME_SECONDS, type StrategyDef, type StrategyEval, type StrategyParam } from '../types'
 import { smcNowRead, smcAnyAgrees, ALL_SMC_KINDS, scanSmc, type SmcScanResult } from '../analytics/smc'
 import { buildFootprint, footprintAbsorption, unfinishedAuction } from '../analytics/otcfootprint'
 import { ICT_KINDS, voteForKindSet } from '../analytics/chartindicators'
@@ -962,6 +962,25 @@ export class MetaStrategyService {
     const spec = this.get(specId)
     if (!spec?.script) return false
     return this.dataSourceFor(spec.script, this.inputsFor(slot, spec.id, spec.script)) !== 'iq' || /\bbinance\./.test(spec.script)
+  }
+
+  /** the script's NUMBER inputs as sweepable strategy params (Optimizer / Walk-Forward ranges). A declared min/max is the range; without one the range is a sensible band around the default. */
+  inputParams(specId: string): StrategyParam[] {
+    const out: StrategyParam[] = []
+    for (const d of this.inputDecls(specId)) {
+      if (d.type !== 'number' || typeof d.def !== 'number' || !Number.isFinite(d.def)) continue
+      const def = d.def
+      const isInt = Number.isInteger(def) && (d.min === undefined || Number.isInteger(d.min)) && (d.max === undefined || Number.isInteger(d.max))
+      let min = d.min ?? (def > 0 ? def * 0.25 : def < 0 ? def * 3 : -1)
+      let max = d.max ?? (def > 0 ? def * 3 : def < 0 ? def * 0.25 : 1)
+      if (isInt) { min = Math.round(min); max = Math.round(max) }
+      if (!(max > min)) max = min + 1
+      const raw = (max - min) / 20
+      const mag = Math.pow(10, Math.floor(Math.log10(raw)))
+      const step = isInt ? Math.max(1, Math.round(raw)) : Math.max(mag * Math.round(raw / mag), Number.EPSILON)
+      out.push({ key: d.name, label: d.label ?? d.name, type: 'number', min, max, step: Number(step.toPrecision(3)), default: def } as StrategyParam)
+    }
+    return out
   }
 
   inputDecls(specId: string): MslInputDecl[] {
@@ -2952,13 +2971,14 @@ export class MetaStrategyService {
     }
     const needed: Set<string> = ast ? new Set([...collectFieldSources(ast)].map((n) => (n.includes(':') ? n.slice(0, n.indexOf(':')) : n))) : new Set(spec.conditions.map((c) => c.source as string))
     const cache = new Map<string, StrategyEval>()
+    const defParams = this.inputParams(spec.id)
     const secToTf = (sec: number): Timeframe | undefined => (ALL_TIMEFRAMES as readonly string[]).find((t) => TIMEFRAME_SECONDS[t as Timeframe] === sec) as Timeframe | undefined
     return {
       id: spec.id,
       name: spec.name,
       description: 'Meta-Strategy Lab spec replayed bar by bar',
-      params: [],
-      evaluate: (candles, _params, hints) => {
+      params: this.inputParams(spec.id),
+      evaluate: (candles, params, hints) => {
         const none = (notes: string): StrategyEval => ({ direction: 'none', score: 0, notes })
         const n = candles.length
         const asset = hints?.asset
@@ -2966,7 +2986,11 @@ export class MetaStrategyService {
         const tf = (hints?.tf as Timeframe | undefined) ?? secToTf(candles[n - 1].time - candles[n - 2].time)
         if (!tf) return none('meta replay could not tell the timeframe')
         const t = candles[n - 1].time
-        const key = `${asset}|${tf}|${t}`
+        // the swept `input` values for THIS run (numbers only; anything absent keeps the script's own default)
+        const overrides: Record<string, MslInputValue> = {}
+        for (const pr of defParams) { const v = Number((params as Record<string, unknown> | undefined)?.[pr.key]); if (Number.isFinite(v) && v !== pr.default) overrides[pr.key] = v }
+        const ovSig = Object.keys(overrides).length ? JSON.stringify(overrides) : ''
+        const key = `${asset}|${tf}|${t}|${ovSig}`
         const hit = cache.get(key)
         if (hit) return hit
         const wasReplay = this.inReplay
@@ -2979,7 +3003,7 @@ export class MetaStrategyService {
             let rsv: ReturnType<typeof makeSignalResolver> | undefined, rsvDone = false
             const lazy = ((fn: string, args: unknown) => { if (!rsvDone) { rsv = this.scriptResolver(asset, tf); rsvDone = true } if (!rsv) throw new Error(`unknown function "${fn}"`); return (rsv as (f: string, a: unknown) => MslSourceRead)(fn, args) }) as never
             result = spec.script
-              ? this.scriptMetaResult(evaluateStrategyScript(ast!, this.buildReplaySafeReads(asset, tf, undefined, needed), lazy, this.scriptSeries(asset, tf), this.scriptSeriesFor(asset), undefined, { keyPrefix: `opt:${spec.id}|${asset}|${tf}`, barTimeSec: t }))
+              ? this.scriptMetaResult(evaluateStrategyScript(ast!, this.buildReplaySafeReads(asset, tf, undefined, needed), lazy, this.scriptSeries(asset, tf), this.scriptSeriesFor(asset), undefined, { keyPrefix: `opt:${spec.id}|${asset}|${tf}|${ovSig}`, barTimeSec: t }, undefined, ovSig ? overrides : undefined))
               : this.evaluateConditions(spec, asset, tf)
           } catch (err) {
             result = { direction: 'none', score: 0, confidence: 0, conditions: [], notes: `replay error: ${err instanceof Error ? err.message : String(err)}` }
@@ -3029,10 +3053,15 @@ export class MetaStrategyService {
       amount?: number; payout?: number; expiryBars?: number; warmupBars?: number; startEquity?: number
       stakePlan?: BacktestOptions['stakePlan']; direction?: 'call' | 'put' | 'both'; edgeTrigger?: boolean
       spreadPct?: number; slippagePct?: number; commissionPct?: number; timeFilter?: TimeFilter
+      /** edited values for the script's number `input`s (the Backtest Lab's parameter boxes) */
+      params?: Record<string, number | string>
     } = {},
   ): BacktestResult {
     const spec = this.get(id)
     if (!spec) throw new Error(`unknown meta-strategy ${id}`)
+    const inputOverrides: Record<string, MslInputValue> = {}
+    for (const pr of this.inputParams(id)) { const v = Number(opts.params?.[pr.key]); if (Number.isFinite(v) && v !== pr.default) inputOverrides[pr.key] = v }
+    const ovSig = Object.keys(inputOverrides).length ? JSON.stringify(inputOverrides) : ''
     let ast: MslAst | null = null
     if (spec.script) {
       const parsed = parseStrategyScript(spec.script)
@@ -3112,9 +3141,9 @@ export class MetaStrategyService {
           result = spec.script
             ? this.scriptMetaResult(
                 evaluateStrategyScript(ast!, this.buildReplaySafeReads(asset, tf, undefined, needed), lazyResolver(), this.scriptSeries(asset, tf), this.scriptSeriesFor(asset), undefined, {
-                  keyPrefix: `backtest:${spec.id}|${asset}|${tf}`,
+                  keyPrefix: `backtest:${spec.id}|${asset}|${tf}|${ovSig}`,
                   barTimeSec: candles[i].time,
-                })
+                }, undefined, ovSig ? inputOverrides : undefined)
               )
             : this.evaluateConditions(spec, asset, tf)
         } catch (err) {

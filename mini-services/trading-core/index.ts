@@ -4420,8 +4420,8 @@ const httpServer = createServer(async (req, res) => {
               id: s.id,
               name: `${s.name} (Meta-Strategy)`,
               description: `panel-combinator strategy - backtestable here IF built only from pure-candle sources (renko/technical/reversal/pointFigure/rangeBars/candle/bar/heikinAshi/line/area/baseline/volumeBars/tpo/ivHv/volumeProfile/deltaProfile/lineBreak/kagi/swing); a spec using any other source (footprint/tempo/screener/smc/etc.) stays live-only and a bot using it needs force:true to arm`,
-              params: [],
-              defaults: {},
+              params: kernel.context().use<MetaStrategyService>('metaStrategy').inputParams(s.id),
+              defaults: Object.fromEntries(kernel.context().use<MetaStrategyService>('metaStrategy').inputParams(s.id).map((p) => [p.key, p.default])),
             })),
           ],
         })

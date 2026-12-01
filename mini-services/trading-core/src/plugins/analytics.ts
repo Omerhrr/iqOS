@@ -114,6 +114,7 @@ export class AnalyticsService {
         slippagePct: opts.slippagePct,
         commissionPct: opts.commissionPct,
         timeFilter: opts.timeFilter,
+        params: opts.params,
       })
     }
     // deep read: the backtest lab sees the full accumulated history (up to 2200 bars)

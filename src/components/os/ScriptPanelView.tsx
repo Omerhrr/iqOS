@@ -8,7 +8,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import type { PanelAction, PanelAgg, PanelCell, PanelControls, PanelFmt, PanelGroup, PanelItem, PanelRun, PanelSource, ScriptPanelSpec, Timeframe } from '@/lib/os/client'
 import { osPost, runScriptPanel, saveScriptPanelLive } from '@/lib/os/client'
-import { usePlanTime } from './BacktestLab'
+import { ScanPanel, usePlanTime } from './BacktestLab'
 
 type PanelCard = { label: string; value: number | string; fmt: PanelFmt; color?: string; sub?: string }
 const NAMED: Record<string, string> = { green: 'text-emerald-300', red: 'text-rose-300', amber: 'text-amber-300', blue: 'text-sky-300', muted: 'text-[#7c8aa5]' }
@@ -562,6 +562,20 @@ function PanelBacktest({ panel, run, ctl }: { panel: ScriptPanelSpec; run: Panel
         <span className="ml-auto font-mono text-[9px] text-[#4b5a72]">{tf} · break-even {be.toFixed(1)}%</span>
       </div>
       <div className="mb-1.5 flex flex-col gap-1.5">{planTime.ui}</div>
+      <div className="mb-1.5">
+        <ScanPanel
+          label="this panel's script at a fixed expiry per cell (the script's own `expiry =` is ignored here)"
+          run={async (t, eb) => {
+            const n = Math.max(200, Math.min(5000, Math.round(Number(candles) || 3000)))
+            const res = await osPost<BtRes>('/meta_strategy_backtest', { script: panel.script, asset: sel, tf: t, candles: n, expiryBars: eb, payout: (Number(payout) || 85) / 100, ...planTime.extra, inputs })
+            if (!res.ok) throw new Error(res.error ?? 'failed')
+            const tr = res.trades ?? []
+            const w = tr.filter((x) => x.win).length
+            const [lo] = wilson(w, tr.length)
+            return { trades: tr.length, winRate: tr.length ? (w / tr.length) * 100 : 0, winLow: tr.length ? lo : undefined, netPnl: res.compound ? res.compound.netUsd : res.netPnl, expectancy: res.expectancy }
+          }}
+        />
+      </div>
       {rows.length > 0 && (
         <table className="w-full font-mono text-[10.5px]">
           <thead><tr className="text-left text-[9px] uppercase tracking-wider text-[#4b5a72]">{['pair', 'trades', 'win %', '95% CI', 'call / put', 'exp / $1', 'net / $1', 'held-out win %', 'first part'].map((h) => <th key={h} className="px-2 py-1 font-medium">{h}</th>)}</tr></thead>
