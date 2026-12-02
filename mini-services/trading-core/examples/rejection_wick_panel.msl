@@ -1,0 +1,108 @@
+# Rejection Wick board - long-wick rejection candles at recent extremes, read across the pair universe, one row per pair.
+#   Bullish: long lower wick + small body, low at/below the lowest low of the previous N bars -> CALL. Bearish: mirror at the highest high -> PUT.
+# The CALL / PUT below is the strategy's own verdict, so the panel's "backtest" button replays exactly this rule.
+# HONESTY: a candle-shape heuristic with no measured real-market edge - backtest / optimise before trusting a row.
+input lookback = 20 min 8 max 60 "Extreme lookback (bars)"
+input wickRatio = 0.6 min 0.4 max 0.85 "Min wick / bar range"
+input bodyMax = 0.3 min 0.1 max 0.5 "Max body / bar range"
+input touchTol = 0.2 min 0 max 0.8 "Extreme touch tolerance (avg ranges)"
+input minRange = 0.8 min 0.3 max 2 "Min bar range vs average"
+input showWaiting = false "Also show pairs with no signal"
+input expMin = 5 min 1 max 60 "Expiry (minutes)"
+input maxStale = 1 min 0 max 5 "Hide a row whose newest bar is more than this many bars late (stale feed)"
+panel.title("Rejection Wick - price action at extremes")
+panel.controls("tf", "source", "otc", "filter")
+panel.tfs("1m", "5m", "15m")
+panel.limit(250)
+panel.refresh(5)
+
+let n = clamp(round(lookback), 8, 60)
+if px.close.len() < n + 3
+  panel.hide()
+end
+let spSec = timing.barAge() + timing.barLeft()
+if timing.lag() > maxStale * spSec
+  panel.hide()
+end
+let hi = ohlc(-2).h
+let lo = ohlc(-2).l
+let sumR = 0
+for j = 2 to n + 1
+  let b = ohlc(-j)
+  hi = max(hi, b.h)
+  lo = min(lo, b.l)
+  sumR += b.h - b.l
+end
+let avgR = max(sumR / n, 0.000000001)
+let last = ohlc(-1)
+let range = last.h - last.l
+let body = abs(last.c - last.o)
+let lowW = min(last.o, last.c) - last.l
+let upW = last.h - max(last.o, last.c)
+let lowPct = 0
+let upPct = 0
+let bodyPct = 0
+if range > 0
+  lowPct = lowW / range
+  upPct = upW / range
+  bodyPct = body / range
+end
+
+let dir = 0
+let conf = 0
+let swept = false
+let state = "NO REJECTION"
+let c = "muted"
+if range >= minRange * avgR and range > 0 and bodyPct <= bodyMax
+  if lowPct >= wickRatio and last.l <= lo + touchTol * avgR
+    dir = 1
+    swept = last.l < lo
+    conf = 50 + (lowPct - wickRatio) * 40
+    state = "REJECT LOW -> CALL"
+    c = "green"
+    if swept
+      conf += 8
+      state = "SWEEP LOW -> CALL"
+    end
+  end
+  if upPct >= wickRatio and last.h >= hi - touchTol * avgR
+    dir = -1
+    swept = last.h > hi
+    conf = 50 + (upPct - wickRatio) * 40
+    state = "REJECT HIGH -> PUT"
+    c = "red"
+    if swept
+      conf += 8
+      state = "SWEEP HIGH -> PUT"
+    end
+  end
+end
+conf = clamp(conf, 40, 90)
+if dir == 0 and showWaiting == false
+  panel.hide()
+end
+let distLow = (last.l - lo) / avgR
+let distHigh = (hi - last.h) / avgR
+
+panel.group(state, c, "reject = wick tested the extreme, sweep = wick ran past it (stop run) and was rejected")
+panel.col("State", state, "badge", c)
+panel.col("Lower wick (%)", lowPct * 100, "num", c)
+panel.col("Upper wick (%)", upPct * 100, "num", c)
+panel.col("Body (%)", bodyPct * 100, "num", "muted")
+panel.col("Bar range (avg ranges)", range / avgR, "num", "muted")
+panel.col("Low vs extreme (avg ranges)", distLow, "num", "muted")
+panel.col("High vs extreme (avg ranges)", distHigh, "num", "muted")
+panel.col("Last bar", last.c - last.o, "dir")
+panel.col("Confidence", conf, "int", c)
+panel.detail(join("Last bar: lower wick ", round(lowPct * 100), "%, upper wick ", round(upPct * 100), "%, body ", round(bodyPct * 100), "% of a ", round(range / avgR * 100) / 100, "x-average range. Extremes over ", n, " bars: ", round(lo * 100000) / 100000, " - ", round(hi * 100000) / 100000, "."))
+panel.detail("Needs wick >= wickRatio, body <= bodyMax and the wick at (or past) the lookback extreme. A sweep earns +8 confidence.")
+panel.sort(conf)
+panel.heat(conf, state)
+panel.agg("Pairs read", 1, "sum", "int")
+panel.agg("Sweeps", swept, "count", "int", "amber")
+panel.agg("Signals CALL", dir > 0, "count", "int", "green")
+panel.agg("Signals PUT", dir < 0, "count", "int", "red")
+call when dir == 1
+put when dir == -1
+confidence = conf
+expiry = expMin

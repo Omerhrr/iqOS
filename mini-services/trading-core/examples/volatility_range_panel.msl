@@ -1,0 +1,123 @@
+# Volatility Range board - the adaptive range strategy (fade the edges of a squeeze, follow a break on expansion) across the pair universe.
+#   Box = high/low of the previous N bars; Compression = box avg range / long avg range; Expansion = last bar range / box avg range.
+# CALL / PUT is the strategy's own verdict, so the panel's "backtest" button replays exactly this rule. Rows still compressed but not at an edge show as "range" when "Also show pairs with no signal" is on.
+# HONESTY: a regime heuristic with no measured real-market edge - backtest / optimise before trusting a row.
+input rangeBars = 20 min 10 max 60 "Range box length (bars)"
+input longBars = 60 min 30 max 150 "Long volatility window (bars)"
+input squeezeMax = 0.85 min 0.4 max 1.2 "Max compression ratio to count as a range"
+input expandMult = 1.5 min 1 max 3 "Breakout bar range vs box average"
+input edge = 0.18 min 0.05 max 0.4 "Fade zone (outer fraction of the box)"
+input minBoxAtr = 2.5 min 1 max 8 "Min box height (in average bar ranges)"
+input showWaiting = false "Also show pairs with no signal"
+input expMin = 5 min 1 max 60 "Expiry (minutes)"
+input maxStale = 1 min 0 max 5 "Hide a row whose newest bar is more than this many bars late (stale feed)"
+panel.title("Volatility Range - fade the box, follow the break")
+panel.controls("tf", "source", "otc", "filter")
+panel.tfs("1m", "5m", "15m")
+panel.limit(250)
+panel.refresh(5)
+
+let rb = clamp(round(rangeBars), 10, 60)
+let lb = clamp(round(longBars), rb + 5, 150)
+if px.close.len() < lb + 3
+  panel.hide()
+end
+let spSec = timing.barAge() + timing.barLeft()
+if timing.lag() > maxStale * spSec
+  panel.hide()
+end
+let hi = ohlc(-2).h
+let lo = ohlc(-2).l
+let sumR = 0
+for j = 2 to rb + 1
+  let b = ohlc(-j)
+  hi = max(hi, b.h)
+  lo = min(lo, b.l)
+  sumR += b.h - b.l
+end
+let boxAvg = max(sumR / rb, 0.000000001)
+let sumL = 0
+for j = 2 to lb + 1
+  let b = ohlc(-j)
+  sumL += b.h - b.l
+end
+let longAvg = max(sumL / lb, 0.000000001)
+let compression = boxAvg / longAvg
+let last = ohlc(-1)
+let lastRange = last.h - last.l
+let expansion = lastRange / boxAvg
+let height = hi - lo
+let pos = 0.5
+if height > 0
+  pos = (last.c - lo) / height
+end
+let squeezed = compression <= squeezeMax and height >= minBoxAtr * boxAvg
+
+let dir = 0
+let conf = 0
+let mode = "trending"
+let state = "TRENDING / WIDE"
+let c = "muted"
+if squeezed
+  mode = "range"
+  state = "RANGE"
+  c = "blue"
+  if last.c > hi and expansion >= expandMult
+    dir = 1
+    mode = "breakout"
+    state = "BREAKOUT -> CALL"
+    c = "green"
+    conf = clamp(50 + (expansion - expandMult) * 15 + (squeezeMax - compression) * 20, 40, 90)
+  end
+  if last.c < lo and expansion >= expandMult
+    dir = -1
+    mode = "breakout"
+    state = "BREAKOUT -> PUT"
+    c = "red"
+    conf = clamp(50 + (expansion - expandMult) * 15 + (squeezeMax - compression) * 20, 40, 90)
+  end
+  if dir == 0 and pos >= 0 and pos <= 1
+    if pos <= edge
+      dir = 1
+      mode = "fade"
+      state = "FADE LOW -> CALL"
+      c = "green"
+      conf = clamp(50 + (edge - pos) / edge * 25 + (squeezeMax - compression) * 15, 40, 90)
+    end
+    if pos >= 1 - edge
+      dir = -1
+      mode = "fade"
+      state = "FADE HIGH -> PUT"
+      c = "red"
+      conf = clamp(50 + (pos - (1 - edge)) / edge * 25 + (squeezeMax - compression) * 15, 40, 90)
+    end
+  end
+end
+if dir == 0 and showWaiting == false
+  panel.hide()
+end
+
+panel.group(join("Mode: ", mode), c, "fade = squeeze + price at a box edge, breakout = squeeze + expansion bar closing outside the box, range = squeezed but mid-box, trending = not compressed")
+panel.col("State", state, "badge", c)
+panel.col("Position in box (%)", pos * 100, "num", c)
+panel.col("Compression", compression, "num", "muted")
+panel.col("Expansion", expansion, "num", "muted")
+panel.col("Box height (avg ranges)", height / boxAvg, "num", "muted")
+panel.col("Box high", hi, "num", "muted")
+panel.col("Box low", lo, "num", "muted")
+panel.col("Last bar", last.c - last.o, "dir")
+panel.col("Confidence", conf, "int", c)
+panel.detail(join("Box ", round(lo * 100000) / 100000, " - ", round(hi * 100000) / 100000, " over ", rb, " bars; price sits ", round(pos * 100), "% up the box. Compression ", round(compression * 100) / 100, " (range if <= ", squeezeMax, "), expansion ", round(expansion * 100) / 100, " (break if >= ", expandMult, ")."))
+panel.detail("Fade bets on a return toward the middle of the box; breakout bets the break continues. Not compressed = no trade.")
+panel.sort(conf + (squeezed and 20 or 0))
+panel.heat(pos * 100, state)
+panel.agg("Pairs read", 1, "sum", "int")
+panel.agg("Ranging (squeezed)", squeezed, "count", "int", "blue")
+panel.agg("Fade signals", mode == "fade", "count", "int", "amber")
+panel.agg("Breakout signals", mode == "breakout", "count", "int", "blue")
+panel.agg("Signals CALL", dir > 0, "count", "int", "green")
+panel.agg("Signals PUT", dir < 0, "count", "int", "red")
+call when dir == 1
+put when dir == -1
+confidence = conf
+expiry = expMin

@@ -11,11 +11,16 @@ input periodSec = 1800 min 300 max 86400 "TPO bracket (seconds)"
 input showNear = true "Show 2-of-3 near-misses"
 input showWaiting = false "Also show pairs with 0-1 gates"
 input expMin = 5 min 1 max 60 "Expiry (minutes)"
+input maxStale = 1 min 0 max 5 "Hide a row whose newest bar is more than this many bars late (stale feed)"
 panel.title("Triple Confirm - candle 3/3 + HA 3/3 + POC/IB break")
 panel.controls("tf", "source", "otc", "filter")
 panel.tfs("1m", "5m", "15m")
 panel.limit(250)
 panel.refresh(5)
+let spSec = timing.barAge() + timing.barLeft()
+if timing.lag() > maxStale * spSec
+  panel.hide()
+end
 
 let lb = round(adxLookback)
 let cand = pat.hit(0, lb - 1)

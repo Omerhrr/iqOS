@@ -1,0 +1,237 @@
+# Price Action (actionable patterns only) - six price-action setups, each only counted where it is useful:
+#   Rejection (long wick at an extreme) / Engulfing (at an extreme) / Inside-bar break (with the trend) /
+#   Sweep reversal (stop run that closes back inside) / Star (3-bar reversal at an extreme) / Pullback (trend dip to the fast EMA that closes strongly).
+# Location and context are part of every pattern (an extreme of the lookback box, or the trend) and a pattern below `minScore` is dropped,
+# so a candle shape alone never fires. view = "all" acts on the strongest one; pick a single pattern to trade just that setup (and to optimise it).
+# Confidence = pattern score + 4 per extra pattern agreeing on the same side. HONESTY: candle-shape heuristics, no measured real-market edge - backtest first.
+input view = "all" options "all", "rejection", "engulfing", "inside-break", "sweep", "star", "pullback" "Pattern to read (all = strongest actionable one per pair)"
+input lookback = 20 min 8 max 60 "Extreme lookback (bars)"
+input touchTol = 0.25 min 0 max 0.8 "Extreme / EMA touch tolerance (avg ranges)"
+input minRange = 0.8 min 0.3 max 2 "Min signal-bar range vs average"
+input wickRatio = 0.6 min 0.4 max 0.85 "Rejection: min wick / range"
+input engBody = 0.8 min 0.4 max 2 "Engulfing / star: min body (avg ranges)"
+input trendBars = 50 min 20 max 120 "Trend EMA length"
+input minScore = 55 min 45 max 80 "Min score to act"
+
+let n = clamp(round(lookback), 8, 60)
+let tb = clamp(round(trendBars), 20, 120)
+# box = previous n bars (the signal bar, offset -1, is excluded)
+let hi = ohlc(-2).h
+let lo = ohlc(-2).l
+let sumR = 0
+for j = 2 to n + 1
+  let b = ohlc(-j)
+  hi = max(hi, b.h)
+  lo = min(lo, b.l)
+  sumR += b.h - b.l
+end
+let avgR = max(sumR / n, 0.000000001)
+let k0 = ohlc(-1)
+let k1 = ohlc(-2)
+let k2 = ohlc(-3)
+let r0 = k0.h - k0.l
+let body0 = abs(k0.c - k0.o)
+let body1 = abs(k1.c - k1.o)
+let body2 = abs(k2.c - k2.o)
+let lowW = min(k0.o, k0.c) - k0.l
+let upW = k0.h - max(k0.o, k0.c)
+let cpos = 0.5
+if r0 > 0
+  cpos = (k0.c - k0.l) / r0
+end
+# trend context: price vs a slow EMA and that EMA's 5-bar slope in average ranges
+let emaS = ind.ema(tb)
+let emaF = ind.ema(20)
+let slopeR = (emaS[-1] - emaS[-6]) / avgR
+let trend = 0
+if k0.c > emaS[-1] and slopeR > 0.05
+  trend = 1
+end
+if k0.c < emaS[-1] and slopeR < -0.05
+  trend = -1
+end
+let bigBar = r0 >= minRange * avgR
+
+# 1 REJECTION: long wick + small body probing the lookback extreme
+let d1 = 0
+let s1 = 0
+if bigBar and r0 > 0 and body0 / r0 <= 0.3
+  if lowW / r0 >= wickRatio and k0.l <= lo + touchTol * avgR
+    d1 = 1
+    s1 = 50 + (lowW / r0 - wickRatio) * 40
+    if k0.l < lo
+      s1 += 8
+    end
+  end
+  if upW / r0 >= wickRatio and k0.h >= hi - touchTol * avgR
+    d1 = -1
+    s1 = 50 + (upW / r0 - wickRatio) * 40
+    if k0.h > hi
+      s1 += 8
+    end
+  end
+end
+
+# 2 ENGULFING at an extreme: a body that swallows the prior opposite body, with real size
+let d2 = 0
+let s2 = 0
+if body0 >= engBody * avgR
+  if k1.c < k1.o and k0.c > k0.o and k0.o <= k1.c and k0.c >= k1.o and min(k0.l, k1.l) <= lo + touchTol * avgR
+    d2 = 1
+    s2 = 50 + (body0 / avgR - engBody) * 12
+    if k0.l < lo
+      s2 += 6
+    end
+  end
+  if k1.c > k1.o and k0.c < k0.o and k0.o >= k1.c and k0.c <= k1.o and max(k0.h, k1.h) >= hi - touchTol * avgR
+    d2 = -1
+    s2 = 50 + (body0 / avgR - engBody) * 12
+    if k0.h > hi
+      s2 += 6
+    end
+  end
+end
+
+# 3 INSIDE-BAR BREAK: a meaningful mother bar, an inside bar, then a close beyond the mother IN the trend direction
+let d3 = 0
+let s3 = 0
+let mother = k2.h - k2.l
+if mother >= avgR and k1.h <= k2.h and k1.l >= k2.l
+  if k0.c > k2.h and trend == 1
+    d3 = 1
+    s3 = 50 + (mother / avgR - 1) * 10 + abs(slopeR) * 3
+  end
+  if k0.c < k2.l and trend == -1
+    d3 = -1
+    s3 = 50 + (mother / avgR - 1) * 10 + abs(slopeR) * 3
+  end
+end
+
+# 4 SWEEP REVERSAL: the bar runs the stops beyond the extreme but CLOSES back inside, in the far half of its range
+let d4 = 0
+let s4 = 0
+if bigBar
+  if k0.l < lo and k0.c > lo and cpos >= 0.5
+    d4 = 1
+    s4 = 50 + (lo - k0.l) / avgR * 15 + (cpos - 0.5) * 20
+  end
+  if k0.h > hi and k0.c < hi and cpos <= 0.5
+    d4 = -1
+    s4 = 50 + (k0.h - hi) / avgR * 15 + (0.5 - cpos) * 20
+  end
+end
+
+# 5 STAR (3-bar reversal) at an extreme: big bar, small indecision bar, big opposite bar closing past the first bar's midpoint
+let d5 = 0
+let s5 = 0
+if body2 >= engBody * avgR and body1 <= 0.35 * body2 and body0 >= 0.6 * body2
+  if k2.c < k2.o and k0.c > k0.o and k0.c > (k2.o + k2.c) / 2 and min(k1.l, k2.l) <= lo + touchTol * avgR
+    d5 = 1
+    s5 = 52 + (body0 / body2) * 10 + (body2 / avgR - engBody) * 6
+  end
+  if k2.c > k2.o and k0.c < k0.o and k0.c < (k2.o + k2.c) / 2 and max(k1.h, k2.h) >= hi - touchTol * avgR
+    d5 = -1
+    s5 = 52 + (body0 / body2) * 10 + (body2 / avgR - engBody) * 6
+  end
+end
+
+# 6 PULLBACK CONTINUATION: with the trend, price dips to the fast EMA and closes back strongly in the trend direction
+let d6 = 0
+let s6 = 0
+if bigBar and r0 > 0
+  if trend == 1 and k0.l <= emaF[-1] + touchTol * avgR and k0.c > emaF[-1] and k0.c > k0.o and cpos >= 0.6
+    d6 = 1
+    s6 = 50 + (cpos - 0.6) * 30 + min(slopeR, 3) * 3
+  end
+  if trend == -1 and k0.h >= emaF[-1] - touchTol * avgR and k0.c < emaF[-1] and k0.c < k0.o and cpos <= 0.4
+    d6 = -1
+    s6 = 50 + (0.4 - cpos) * 30 + min(-slopeR, 3) * 3
+  end
+end
+
+# pick the pattern to act on: one chosen in `view`, or the strongest actionable one; a pattern below minScore is not actionable
+let a1 = view == "all" or view == "rejection"
+let a2 = view == "all" or view == "engulfing"
+let a3 = view == "all" or view == "inside-break"
+let a4 = view == "all" or view == "sweep"
+let a5 = view == "all" or view == "star"
+let a6 = view == "all" or view == "pullback"
+if s1 < minScore
+  d1 = 0
+end
+if s2 < minScore
+  d2 = 0
+end
+if s3 < minScore
+  d3 = 0
+end
+if s4 < minScore
+  d4 = 0
+end
+if s5 < minScore
+  d5 = 0
+end
+if s6 < minScore
+  d6 = 0
+end
+let dir = 0
+let best = 0
+let bestName = "none"
+if a1 and d1 != 0 and s1 > best
+  best = s1
+  dir = d1
+  bestName = "Rejection"
+end
+if a2 and d2 != 0 and s2 > best
+  best = s2
+  dir = d2
+  bestName = "Engulfing"
+end
+if a3 and d3 != 0 and s3 > best
+  best = s3
+  dir = d3
+  bestName = "Inside-bar break"
+end
+if a4 and d4 != 0 and s4 > best
+  best = s4
+  dir = d4
+  bestName = "Sweep reversal"
+end
+if a5 and d5 != 0 and s5 > best
+  best = s5
+  dir = d5
+  bestName = "Star"
+end
+if a6 and d6 != 0 and s6 > best
+  best = s6
+  dir = d6
+  bestName = "Pullback"
+end
+# confluence: every other pattern agreeing on the same side adds a little
+let agree = 0
+if d1 == dir and d1 != 0
+  agree += 1
+end
+if d2 == dir and d2 != 0
+  agree += 1
+end
+if d3 == dir and d3 != 0
+  agree += 1
+end
+if d4 == dir and d4 != 0
+  agree += 1
+end
+if d5 == dir and d5 != 0
+  agree += 1
+end
+if d6 == dir and d6 != 0
+  agree += 1
+end
+let conf = 0
+if dir != 0
+  conf = clamp(best + max(agree - 1, 0) * 4, 40, 92)
+end
+
+call when dir == 1
+put when dir == -1
+confidence = conf

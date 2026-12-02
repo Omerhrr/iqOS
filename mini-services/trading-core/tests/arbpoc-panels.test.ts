@@ -9,7 +9,7 @@ let p = 100
 const candles = Array.from({ length: 1800 }, (_, i) => { const phase = Math.floor(i / 120) % 4; const drift = phase === 0 ? 0.05 : phase === 2 ? -0.05 : 0; const o = p; p += drift + (r() - 0.5) * 0.6; return { time: 1_700_000_040 + i * 300, open: o, close: p, high: Math.max(o, p) + r() * 0.25, low: Math.min(o, p) - r() * 0.25, volume: 1 } })
 const run = (src: any, i: number, inputs: Record<string, number | boolean> = {}) => {
   const sl = candles.slice(Math.max(0, i - 239), i + 1)
-  return evaluateStrategyScript(src, {}, undefined, { close: sl.map((c) => c.close), high: sl.map((c) => c.high), low: sl.map((c) => c.low), open: sl.map((c) => c.open), time: sl.map((c) => c.time), volume: sl.map((c) => c.volume) } as any, undefined, undefined, { keyPrefix: 'pn' + Math.random(), barTimeSec: sl[sl.length - 1].time }, undefined, inputs as any)
+  return evaluateStrategyScript(src, {}, undefined, { close: sl.map((c) => c.close), high: sl.map((c) => c.high), low: sl.map((c) => c.low), open: sl.map((c) => c.open), time: sl.map((c) => c.time), volume: sl.map((c) => c.volume) } as any, undefined, { nowMs: (sl[sl.length - 1].time + 301) * 1000 }, { keyPrefix: 'pn' + Math.random(), barTimeSec: sl[sl.length - 1].time }, undefined, inputs as any)
 }
 for (const [file, id] of [['volatility_arb_panel.msl', 'volatility-arb'], ['poc_triple_confirm_panel.msl', 'poc-triple-confirm']] as const) {
   describe(`${file}`, () => {

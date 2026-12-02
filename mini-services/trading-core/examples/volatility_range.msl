@@ -1,0 +1,74 @@
+# Volatility Range (adaptive) - one script, two behaviours chosen by the volatility regime.
+#   Range box   = high/low of the previous `rangeBars` bars (the last, still-deciding bar is excluded)
+#   Compression = average bar range inside the box / average bar range over the long window  (<= squeezeMax = a squeeze / quiet range)
+#   Expansion   = the last bar's range / the box's average bar range (>= expandMult = volatility is waking up)
+# COMPRESSED + last bar CLOSES OUTSIDE the box on an expansion bar -> BREAKOUT: follow the break.
+# COMPRESSED + last bar CLOSES INSIDE the box, in the outer `edge` fraction of it            -> FADE: bet on a return toward the middle.
+# Not compressed (already trending / wide) -> no trade. The box must be at least `minBoxAtr` average-ranges tall so a flat sliver is never traded.
+# HONESTY: a regime heuristic with no measured real-market edge - run Optimizer / Walk-Forward on it before trusting it.
+input rangeBars = 20 min 10 max 60 "Range box length (bars)"
+input longBars = 60 min 30 max 150 "Long volatility window (bars)"
+input squeezeMax = 0.85 min 0.4 max 1.2 "Max compression ratio to count as a range"
+input expandMult = 1.5 min 1 max 3 "Breakout bar range vs box average"
+input edge = 0.18 min 0.05 max 0.4 "Fade zone (outer fraction of the box)"
+input minBoxAtr = 2.5 min 1 max 8 "Min box height (in average bar ranges)"
+
+let rb = clamp(round(rangeBars), 10, 60)
+let lb = clamp(round(longBars), rb + 5, 150)
+
+# box + average range over the previous rb bars (offsets -2 .. -1-rb)
+let hi = ohlc(-2).h
+let lo = ohlc(-2).l
+let sumR = 0
+for j = 2 to rb + 1
+  let b = ohlc(-j)
+  hi = max(hi, b.h)
+  lo = min(lo, b.l)
+  sumR += b.h - b.l
+end
+let boxAvg = max(sumR / rb, 0.000000001)
+
+# long-window average range (offsets -2 .. -1-lb)
+let sumL = 0
+for j = 2 to lb + 1
+  let b = ohlc(-j)
+  sumL += b.h - b.l
+end
+let longAvg = max(sumL / lb, 0.000000001)
+
+let compression = boxAvg / longAvg
+let last = ohlc(-1)
+let lastRange = last.h - last.l
+let expansion = lastRange / boxAvg
+let height = hi - lo
+let pos = 0.5
+if height > 0
+  pos = (last.c - lo) / height
+end
+
+let dir = 0
+let conf = 0
+if compression <= squeezeMax and height >= minBoxAtr * boxAvg
+  if last.c > hi and expansion >= expandMult
+    dir = 1
+    conf = clamp(50 + (expansion - expandMult) * 15 + (squeezeMax - compression) * 20, 40, 90)
+  end
+  if last.c < lo and expansion >= expandMult
+    dir = -1
+    conf = clamp(50 + (expansion - expandMult) * 15 + (squeezeMax - compression) * 20, 40, 90)
+  end
+  if dir == 0 and pos >= 0 and pos <= 1
+    if pos <= edge
+      dir = 1
+      conf = clamp(50 + (edge - pos) / edge * 25 + (squeezeMax - compression) * 15, 40, 90)
+    end
+    if pos >= 1 - edge
+      dir = -1
+      conf = clamp(50 + (pos - (1 - edge)) / edge * 25 + (squeezeMax - compression) * 15, 40, 90)
+    end
+  end
+end
+
+call when dir == 1
+put when dir == -1
+confidence = conf

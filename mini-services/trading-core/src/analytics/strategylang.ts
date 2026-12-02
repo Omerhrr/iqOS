@@ -3543,6 +3543,13 @@ function timingMethod(name: string, args: MslValue[], ctx: EvalEnv): MslValue {
     case 'waited': { const r = holdRec(key()); return r && r.state === 'waiting' ? (nowMs - r.armedMs) / 1000 : 0 }
     case 'left': { const r = holdRec(key()); return r && r.state === 'waiting' ? Math.max(0, r.seconds - (nowMs - r.armedMs) / 1000) : 0 }
     case 'move': return holdRec(key())?.move ?? 0
+    case 'lag': {
+      // UNCAPPED seconds past the moment the newest closed bar's successor should have opened: 0 while the feed is on time, > 0 when the series has stopped advancing (stale feed / closed market). In a backtest it is always 0.
+      const s = requireSeries(ctx, undefined)
+      if (!s.time || s.time.length < 2) throw new MslRuntimeError('timing.lag() needs candle times, which are not available here')
+      const sp = barSpacingSec(s)
+      return Math.max(0, (nowMs - (s.time[s.time.length - 1] + sp) * 1000) / 1000 - sp)
+    }
     case 'barAge': case 'barLeft': {
       const s = requireSeries(ctx, undefined)
       if (!s.time || s.time.length < 2) throw new MslRuntimeError(`timing.${name}() needs candle times, which are not available here`)
@@ -3555,7 +3562,7 @@ function timingMethod(name: string, args: MslValue[], ctx: EvalEnv): MslValue {
     case 'minute': return new Date(nowMs).getUTCMinutes()
     case 'hour': return new Date(nowMs).getUTCHours()
     case 'dow': return new Date(nowMs).getUTCDay()
-    default: throw new MslRuntimeError(`unknown timing method "timing.${name}(...)" - use hold/sage/sageState/sageWhy/sageClass/sageDip/sageText/limit/limitState/limitWhy/limitKind/limitLevel/limitClass/limitText/state/why/waited/left/move/barAge/barLeft/second/minute/hour/dow`)
+    default: throw new MslRuntimeError(`unknown timing method "timing.${name}(...)" - use hold/sage/sageState/sageWhy/sageClass/sageDip/sageText/limit/limitState/limitWhy/limitKind/limitLevel/limitClass/limitText/state/why/waited/left/move/barAge/barLeft/lag/second/minute/hour/dow`)
   }
 }
 function barSpacingSec(s: MslSeriesCtx): number {
