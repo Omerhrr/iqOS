@@ -2,6 +2,7 @@
 // Fast windowed evaluation paths for the Strategy Lab. Binary settlement only (what
 // autopilot bots trade). Results for the finalists are re-verified through the full
 // backtester so the numbers the user acts on match the Single-run lab exactly.
+import { BudgetError, checkBudget, overBudget } from '../lib/budget'
 import type { BacktestResult, BacktestTrade, Candle, StrategyDef, Timeframe } from '../types'
 import { defaultParams } from './builtin'
 import { backtest, compoundSettle, compoundStakeFor, directionBreakdown, resolveStrategyDef, sliceAuxByStrategy, sliceAuxByStrategyRange, type CompoundCycle, type DirectionMetrics } from './backtest'
@@ -70,6 +71,8 @@ export interface GridSearchResult {
   ranked: OptRow[]
   heatmap: HeatmapData | null
   best: OptRow | null
+  /** set when the server time budget ended the search early: only `done` of `total` combinations were tested */
+  stoppedEarly?: { done: number; total: number }
 }
 
 export interface WalkForwardFold {
@@ -113,6 +116,8 @@ export interface SweepRow {
 }
 
 export interface SweepResult {
+  /** set when the server time budget ended the sweep early: only `done` of `total` assets were tested */
+  stoppedEarly?: { done: number; total: number }
   strategy: string
   tf: Timeframe
   params: Record<string, number | string>
@@ -377,6 +382,7 @@ export function fastBacktest(
   const useTime = !!opts.tf && timeFilterActive(opts.timeFilter)
   const tfSec = opts.tf ? TIMEFRAME_SECONDS[opts.tf] : 0
   for (let i = warmup; i < stop; i++) {
+    if ((i & 31) === 0) checkBudget('backtest')
     if (compoundPlan && cycle.halted) { cycle.pot = 0; cycle.rollN = 0; cycle.halted = false } // stopOnLoss ended a cycle: reseed at base like backtest.ts
 
     // Full history up to and including the decision candle - no look-ahead,
@@ -624,8 +630,14 @@ export function gridSearch(candles: Candle[], asset: string, tf: Timeframe, opts
 
   const scored: { params: Record<string, number | string>; metrics: FastMetrics; score: number }[] = []
   let skipped = 0
+  let stoppedEarly: { done: number; total: number } | undefined
   for (const combo of combos) {
-    const m = fastBacktest(candles, strat.id, combo, common)
+    if (overBudget()) { stoppedEarly = { done: scored.length, total: combos.length }; break }
+    let m: FastMetrics
+    try { m = fastBacktest(candles, strat.id, combo, common) } catch (err) {
+      if (err instanceof BudgetError && scored.length) { stoppedEarly = { done: scored.length, total: combos.length }; break }
+      throw err
+    }
     for (const k of sweptKeys) {
       const v = Number(combo[k])
       if (Number.isFinite(v)) valueLists.get(k)!.add(v)
@@ -715,6 +727,7 @@ export function gridSearch(candles: Candle[], asset: string, tf: Timeframe, opts
     ranked,
     heatmap: sweptKeys.length >= 1 ? heatmap : null,
     best: ranked[0] ?? null,
+    ...(stoppedEarly ? { stoppedEarly } : {}),
   }
 }
 
@@ -788,6 +801,7 @@ export function walkForward(candles: Candle[], asset: string, tf: Timeframe, opt
   let bestParams: Record<string, number | string> = { ...fixedBase }
 
   for (let f = 0; f < folds; f++) {
+    checkBudget('walk-forward')
     const isStart = warmup + f * foldSize
     const isBars = Math.max(80, Math.floor(foldSize * isRatio))
     const oosStart = isStart + isBars
@@ -1108,7 +1122,9 @@ export function sweepAssets(
     }
   }
 
+  let stoppedEarly: { done: number; total: number } | undefined
   for (const { a, candles: allCandles } of fetched) {
+    if (overBudget()) { stoppedEarly = { done: rows.length + skipped, total: fetched.length }; break }
     try {
       const candles = sharedWindow && winStart < winEnd ? allCandles.filter((c) => c.time >= winStart && c.time <= winEnd) : allCandles
       if (candles.length < 300) {
@@ -1215,5 +1231,6 @@ export function sweepAssets(
     elapsedMs: Date.now() - t0,
     rows,
     sharedWindow: sharedWindow && winStart < winEnd ? { start: winStart, end: winEnd } : null,
+    ...(stoppedEarly ? { stoppedEarly } : {}),
   }
 }

@@ -940,6 +940,17 @@ export function ScanPanel({ label, run, defaultTfs = ['1m', '2m', '5m', '15m'], 
   )
 }
 
+/** the kernel stops a long optimizer / sweep run at its time budget (a long run freezes the whole server) and returns what it finished - say so, so a partial ranking is never mistaken for a full one */
+function StoppedEarlyNote({ result }: { result: unknown }) {
+  const st = (result as { stoppedEarly?: { done: number; total: number } } | null)?.stoppedEarly
+  if (!st) return null
+  return (
+    <div className="rounded border border-amber-700/60 bg-amber-950/20 px-3 py-2 font-mono text-[10px] text-amber-300">
+      Stopped early at the server time budget: {st.done} of {st.total} tested. This ranking is PARTIAL. Use fewer combinations, bars or assets (narrower ranges, a larger step) for a complete run.
+    </div>
+  )
+}
+
 function SingleTab({ asset, strategies }: { asset: string; strategies: StrategyInfo[] }) {
   const [strategyId, setStrategyId] = useState(strategies[0]?.id ?? 'markov-edge')
   const [tf, setTf] = useState<Timeframe>('1m')
@@ -1667,6 +1678,7 @@ function OptimizerTab({ asset, strategies }: { asset: string; strategies: Strate
           />
           {planTime.ui}
           {error && <div className="rounded border border-rose-500/40 bg-rose-500/10 px-3 py-2 text-[11px] text-rose-400">{error}</div>}
+          <StoppedEarlyNote result={result} />
 
           {result && (
             <>
@@ -2313,6 +2325,7 @@ function SweepTab({
       />
       {planTime.ui}
       {error && <div className="rounded border border-rose-500/40 bg-rose-500/10 px-3 py-2 text-[11px] text-rose-400">{error}</div>}
+      <StoppedEarlyNote result={result} />
 
       {result && (
         <div className="space-y-2">

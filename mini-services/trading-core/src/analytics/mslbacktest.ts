@@ -41,6 +41,7 @@
 import { beginMslBacktest, endMslBacktest } from './mslai'
 import { wilsonLowerBound } from './mslai-stats'
 import { setReplayMode } from './timing'
+import { checkBudget } from '../lib/budget'
 import { passesTimeFilter, timeFilterActive, type TimeFilter } from '../strategies/timeslice'
 import { compoundSettle, compoundStakeFor, type CompoundCycle } from '../strategies/backtest'
 import type { StakePlan } from '../plugins/autopilot'
@@ -415,6 +416,7 @@ function fireSignalsInner(
   const liveAt = makeLiveWindow(candles)
   try {
     for (let i = warmupBars; i <= lastIdx; i++) {
+      if ((i & 15) === 0) checkBudget('MSL backtest')
       const series = seriesUpTo(candles, i, partners)
       const seriesFor = crossTf(i)
       const state = { keyPrefix: runId, barTimeSec: candles[i].time }

@@ -88,6 +88,8 @@ import {
   computeTickSmc, computeTickOracle, computeTickTechnical, computeTickFootprint, medianTickGapMs,
 } from './src/analytics/tickdesk'
 import { gridSearch, walkForward, sweepAssets, type Objective } from './src/strategies/optimize'
+import { runHeavy, BusyError, heavyStats } from './src/lib/heavy'
+import { BudgetError } from './src/lib/budget'
 import { backtest } from './src/strategies/backtest'
 import { readBuiltinStrategySource, saveBuiltinStrategySource } from './src/strategies/sourceedit'
 import { readBuiltinMetaSourceCode, saveBuiltinMetaSourceCode } from './src/strategies/metasourceedit'
@@ -1027,6 +1029,12 @@ const httpServer = createServer(async (req, res) => {
   const directionOf = (b: Record<string, unknown>): 'call' | 'put' | 'both' | undefined =>
     b.direction === 'call' || b.direction === 'put' || b.direction === 'both' ? b.direction : undefined
   // compounding ladder + weekday/session/hour filter for the Optimizer / Walk-Forward / Asset Sweep requests (same shape /backtest takes)
+  // a heavy-job failure: busy queue -> 429, server time budget -> 408 (both carry a plain message the UI shows), anything else -> 400 like before
+  const heavyErr = (err: unknown) => {
+    if (err instanceof BusyError) return json(429, { ok: false, busy: true, error: err.message })
+    if (err instanceof BudgetError) return json(408, { ok: false, budget: true, error: err.message })
+    return json(400, { ok: false, error: (err as Error).message })
+  }
   const planAndTime = (b: Record<string, unknown>) => ({
     stakePlan: b.stakePlan && (b.stakePlan as { kind?: string }).kind === 'compound' ? (b.stakePlan as BacktestOptions['stakePlan']) : undefined,
     timeFilter: cleanTimeFilter(b.timeFilter),
@@ -5179,7 +5187,7 @@ const httpServer = createServer(async (req, res) => {
           // its own aux series one level down - the same lookup
           // plugins/analytics.ts's runBacktest uses for a custom backtest.
           const optAuxByStrategy = strategyId.startsWith('custom:') ? analytics.auxByStrategyMap(optAsset, optTf, 2200, optCandles.length) : undefined
-          const out = gridSearch(optCandles, optAsset, optTf, {
+          const optOpts: Parameters<typeof gridSearch>[3] = {
             strategy: strategyId,
             leaderCandles: optLeaderCandles,
             leaderCandles2: optLeaderCandles2,
@@ -5208,10 +5216,11 @@ const httpServer = createServer(async (req, res) => {
             direction: directionOf(body),
             edgeTrigger: Boolean(body.edgeTrigger),
             ...planAndTime(body),
-          })
+          }
+          const out = await runHeavy<ReturnType<typeof gridSearch>>({ label: 'optimize', fn: 'gridSearch', args: [optCandles, optAsset, optTf, optOpts], offload: !strategyId.startsWith('meta:'), inline: () => gridSearch(optCandles, optAsset, optTf, optOpts) })
           return json(200, { ok: true, result: out })
         } catch (err) {
-          return json(400, { ok: false, error: (err as Error).message })
+          return heavyErr(err)
         }
       }
 
@@ -5253,7 +5262,7 @@ const httpServer = createServer(async (req, res) => {
         }
         // Same custom-spec aux lookup as /optimize.
         const wfAuxByStrategy = strategyId.startsWith('custom:') ? analytics.auxByStrategyMap(wfAsset, wfTf, 2200, wfCandles.length) : undefined
-        const out = walkForward(wfCandles, wfAsset, wfTf, {
+        const wfOpts: Parameters<typeof walkForward>[3] = {
           strategy: strategyId,
           leaderCandles: wfLeaderCandles,
           leaderCandles2: wfLeaderCandles2,
@@ -5279,7 +5288,8 @@ const httpServer = createServer(async (req, res) => {
           direction: directionOf(body),
           edgeTrigger: Boolean(body.edgeTrigger),
           ...planAndTime(body),
-        })
+        }
+        const out = await runHeavy<ReturnType<typeof walkForward>>({ label: 'walk-forward', fn: 'walkForward', args: [wfCandles, wfAsset, wfTf, wfOpts], offload: !strategyId.startsWith('meta:'), inline: () => walkForward(wfCandles, wfAsset, wfTf, wfOpts) })
         // Persist the verdict so the research-gate (bot_create/bot_toggle) can
         // require a recent robust pass before arming a bot on this
         // (asset, tf, strategy) - same grading rubric as the kalman-ou
@@ -5329,7 +5339,7 @@ const httpServer = createServer(async (req, res) => {
         }
         return json(200, { ok: true, result: out, verdict })
         } catch (err) {
-          return json(400, { ok: false, error: (err as Error).message })
+          return heavyErr(err)
         }
       }
 
@@ -5345,11 +5355,9 @@ const httpServer = createServer(async (req, res) => {
         const sweepTf = tf(String(body.tf ?? '1m') as string)
         const sweepStrategyId = String(body.strategy ?? 'confluence-core')
         const provStore = kernel.context().use<{ archiveBounds: (asset: string, tf: string) => { oldest: number; newest: number; n: number } | null }>('storeRaw')
-        const out = sweepAssets(
-          pool.map((a) => ({ ticker: a.ticker, category: a.category, open: a.open, payout: a.payout })),
-          (asset) => market.getCandlesDeep(asset, sweepTf, 1200),
-          sweepTf,
-          {
+        const sweepPool = pool.map((a) => ({ ticker: a.ticker, category: a.category, open: a.open, payout: a.payout }))
+        const sweepFetch = (asset: string) => market.getCandlesDeep(asset, sweepTf, 1200)
+        const sweepOpts: Parameters<typeof sweepAssets>[3] = {
             // Lets each row report liveDataPct: what share of the candles it
             // was actually tested on are real archived bars vs the market
             // simulator's deterministic synthetic fill (see store.archiveBounds
@@ -5391,17 +5399,33 @@ const httpServer = createServer(async (req, res) => {
                 ? market.assets.filter((a) => a.category === 'forex').map((a) => a.ticker)
                 : undefined,
           }
-        )
+        // worker offload (built-in strategies only): the worker can not call back into the market, so it gets every candle series it can ask for up front - each picked asset and its lead-lag leader
+        const sweepOffload = !sweepStrategyId.startsWith('meta:') && !sweepStrategyId.startsWith('custom:') && sweepStrategyId !== 'triangulation-arb'
+        const cap = Math.max(1, Math.min(80, body.maxAssets !== undefined ? Number(body.maxAssets) : 40))
+        const sweepArgs: unknown[] = []
+        if (sweepOffload) {
+          const candlesBy: Record<string, Candle[]> = {}
+          const provBy: Record<string, { oldest: number; newest: number; n: number } | null> = {}
+          for (const a of sweepPool.slice(0, cap)) {
+            try { candlesBy[a.ticker] = sweepFetch(a.ticker) } catch { /* the engine skips an asset with no data */ }
+            try { provBy[a.ticker] = provStore.archiveBounds(a.ticker, sweepTf) } catch { provBy[a.ticker] = null }
+            for (const l of leadersFor(a.ticker).slice(0, 1)) { if (!candlesBy[l]) { try { candlesBy[l] = sweepFetch(l) } catch { /* leader unavailable: lead-lag stands aside */ } } }
+          }
+          const { provenance: _p, ...plainOpts } = sweepOpts as unknown as Record<string, unknown>
+          sweepArgs.push(sweepPool, candlesBy, sweepTf, plainOpts, provBy)
+        }
+        const out = await runHeavy<ReturnType<typeof sweepAssets>>({ label: 'asset-sweep', fn: 'sweepAssets', args: sweepArgs, offload: sweepOffload, inline: () => sweepAssets(sweepPool, sweepFetch, sweepTf, sweepOpts) })
         return json(200, { ok: true, result: out })
         } catch (err) {
-          return json(400, { ok: false, error: (err as Error).message })
+          return heavyErr(err)
         }
       }
 
       if (path === '/backtest') {
         try {
         const backtestStrategyId = String(body.strategy ?? 'confluence-core')
-        const result = analytics.runBacktest(String(body.asset ?? market.activeAsset), tf(String(body.tf ?? '1m') as string), {
+        const btAsset = String(body.asset ?? market.activeAsset), btTf = tf(String(body.tf ?? '1m') as string)
+        const btOpts: Parameters<typeof analytics.runBacktest>[2] = {
           strategy: backtestStrategyId,
           params: (body.params as Record<string, number | string>) ?? undefined,
           mode: (body.mode as 'binary' | 'spot') ?? 'binary',
@@ -5427,10 +5451,12 @@ const httpServer = createServer(async (req, res) => {
           customSpec: resolveCustomSpec(backtestStrategyId),
           direction: directionOf(body),
           timeFilter: cleanTimeFilter(body.timeFilter),
-        })
+        }
+        // one at a time and under the server time budget (an MSL strategy replays through live services, so this one stays on the main thread)
+        const result = await runHeavy({ label: 'backtest', fn: 'backtest', args: [], offload: false, inline: () => analytics.runBacktest(btAsset, btTf, btOpts) })
         return json(200, { ok: true, result })
         } catch (err) {
-          return json(400, { ok: false, error: (err as Error).message })
+          return heavyErr(err)
         }
       }
 
@@ -6317,9 +6343,7 @@ const httpServer = createServer(async (req, res) => {
             // the evaluated pair itself may be named too (a lead/lag panel script asks each row for both pairs): it is its own partner
             if (pn && !partners[pn] && Object.keys(partners).length < 6) partners[pn] = pn === asset ? candles : market.getCandlesDeep(pn, tfv, candleCount, true)
           }
-          const wantsTicks = setLabFeeds(asset, script)
-          let result: ReturnType<typeof backtestMslScript>
-          try { result = backtestMslScript(candles, script, {
+          const mslOpts: Parameters<typeof backtestMslScript>[2] = {
             partners: Object.keys(partners).length ? partners : undefined,
             // scriptExpiry: true -> settle each fire against the script's own `expiry = <minutes>` (converted to bars of this tf); scriptExpiryMaxBars caps the history reserved for it (default 15)
             scriptExpiry: body.scriptExpiry === true ? { barSeconds: TIMEFRAME_SECONDS[tfv], maxBars: body.scriptExpiryMaxBars !== undefined ? Number(body.scriptExpiryMaxBars) : undefined } : undefined,
@@ -6339,10 +6363,14 @@ const httpServer = createServer(async (req, res) => {
             outOfSampleBars: body.outOfSampleBars !== undefined ? Math.max(1, Math.round(Number(body.outOfSampleBars))) : undefined,
             // `inputs` = the values for the script's input statements (e.g. a slot's edits), so the backtest runs the SAME settings the slot trades with
             inputs: body.inputs && typeof body.inputs === 'object' && !Array.isArray(body.inputs) ? (body.inputs as Record<string, number | boolean | string>) : undefined,
-          }) } finally { clearLabFeeds() }
+          }
+          // worker thread when the script needs no live feeds (no tick / fast-bar / Binance / OTC reads): the kernel stays responsive; otherwise one at a time under the time budget
+          const feedless = !LAB_TICK_RE.test(script) && !LAB_FAST_RE.test(script) && !/\b(?:binance|otc|ai)\s*\./.test(script)
+          let wantsTicks = false
+          const result = await runHeavy<ReturnType<typeof backtestMslScript>>({ label: 'msl-backtest', fn: 'mslBacktest', args: [candles, script, mslOpts], offload: feedless, inline: () => { wantsTicks = setLabFeeds(asset, script); try { return backtestMslScript(candles, script, mslOpts) } finally { clearLabFeeds() } } })
           return json(200, { ...result, asset, tf: tfv, candlesUsed: candles.length, ...(wantsTicks ? { tickCoverage: getBacktestTickCoverage() ?? null } : {}), ts: Date.now() })
         } catch (err) {
-          return json(400, { ok: false, error: String(err instanceof Error ? err.message : err) })
+          return heavyErr(err)
         }
       }
 
@@ -6367,19 +6395,19 @@ const httpServer = createServer(async (req, res) => {
           if (!script.trim()) return json(400, { ok: false, error: 'script is required' })
           const candleCount = Math.max(100, Math.min(5000, Math.round(Number(body.candles) || 1500)))
           const candles = market.getCandlesDeep(asset, tfv, candleCount, true)
-          const wantsTicksW = setLabFeeds(asset, script)
-          let result: ReturnType<typeof backtestMslScriptWalkForward>
-          try { result = backtestMslScriptWalkForward(candles, script, {
+          let wantsTicksW = false
+          const wfOptsM: Parameters<typeof backtestMslScriptWalkForward>[2] = {
             folds: body.folds !== undefined ? Math.max(1, Math.round(Number(body.folds))) : undefined,
             scriptExpiry: body.scriptExpiry === true ? { barSeconds: TIMEFRAME_SECONDS[tfv], maxBars: body.scriptExpiryMaxBars !== undefined ? Number(body.scriptExpiryMaxBars) : undefined } : undefined,
             expiryBars: body.expiryBars !== undefined ? Math.max(1, Math.round(Number(body.expiryBars))) : undefined,
             warmupBars: body.warmupBars !== undefined ? Math.max(1, Math.round(Number(body.warmupBars))) : undefined,
             minConfidence: body.minConfidence !== undefined ? Math.max(0, Math.min(100, Number(body.minConfidence))) : undefined,
             payout: body.payout !== undefined ? Math.max(0, Number(body.payout)) : undefined,
-          }) } finally { clearLabFeeds() }
+          }
+          const result = await runHeavy<ReturnType<typeof backtestMslScriptWalkForward>>({ label: 'msl-walkforward', fn: 'mslWalkForward', args: [], offload: false, inline: () => { wantsTicksW = setLabFeeds(asset, script); try { return backtestMslScriptWalkForward(candles, script, wfOptsM) } finally { clearLabFeeds() } } })
           return json(200, { ...result, asset, tf: tfv, candlesUsed: candles.length, ...(wantsTicksW ? { tickCoverage: getBacktestTickCoverage() ?? null } : {}), ts: Date.now() })
         } catch (err) {
-          return json(400, { ok: false, error: String(err instanceof Error ? err.message : err) })
+          return heavyErr(err)
         }
       }
 
@@ -6408,16 +6436,16 @@ const httpServer = createServer(async (req, res) => {
           const feeds: Record<string, { ticks?: { ts: number; price: number }[]; fast?: Record<string, Candle[]> }> = {}
           for (const a of assetsReq) { const f = labFeedsFor(a, script); if (f.ticks || f.fast) feeds[a] = f }
           clearLabFeeds()
-          let result: ReturnType<typeof backtestMslScriptCrossAsset>
-          try { result = backtestMslScriptCrossAsset(assetCandles, script, {
+          const xaOpts: Parameters<typeof backtestMslScriptCrossAsset>[2] = {
             expiryBars: body.expiryBars !== undefined ? Math.max(1, Math.round(Number(body.expiryBars))) : undefined,
             warmupBars: body.warmupBars !== undefined ? Math.max(1, Math.round(Number(body.warmupBars))) : undefined,
             minConfidence: body.minConfidence !== undefined ? Math.max(0, Math.min(100, Number(body.minConfidence))) : undefined,
             payout: body.payout !== undefined ? Math.max(0, Number(body.payout)) : undefined,
-          }, feeds) } finally { clearLabFeeds() }
+          }
+          const result = await runHeavy<ReturnType<typeof backtestMslScriptCrossAsset>>({ label: 'msl-crossasset', fn: 'mslCrossAsset', args: [], offload: false, inline: () => { try { return backtestMslScriptCrossAsset(assetCandles, script, xaOpts, feeds) } finally { clearLabFeeds() } } })
           return json(200, { ...result, tf: tfv, ts: Date.now() })
         } catch (err) {
-          return json(400, { ok: false, error: String(err instanceof Error ? err.message : err) })
+          return heavyErr(err)
         }
       }
 

@@ -60,6 +60,7 @@ import { EXPIRIES_MIN } from '../analytics/nextexpiry'
 import { TECH_LADDER } from '../analytics/technicals'
 import { engineVoteSingle, tickVote, otcFootprintVote, type ChartEngineVote } from '../analytics/chartsignals'
 import { setMetaDefResolver } from '../strategies/backtest'
+import { checkBudget } from '../lib/budget'
 import { ALL_TIMEFRAMES, TIMEFRAME_SECONDS, type StrategyDef, type StrategyEval, type StrategyParam } from '../types'
 import { smcNowRead, smcAnyAgrees, ALL_SMC_KINDS, scanSmc, type SmcScanResult } from '../analytics/smc'
 import { buildFootprint, footprintAbsorption, unfinishedAuction } from '../analytics/otcfootprint'
@@ -3130,6 +3131,7 @@ export class MetaStrategyService {
     try {
       const deadline = Date.now() + 90_000
       for (let i = warmup; i < candles.length - expiryBars; i++) {
+        if ((i & 7) === 0) checkBudget('meta-strategy backtest')
         // never hang silently: the replay is synchronous, so say plainly when it is too heavy instead of leaving the lab on "Running..."
         if ((i - warmup) % 25 === 0 && Date.now() > deadline) throw new Error(`replay too slow: ${i - warmup} of ${candles.length - expiryBars - warmup} bars in 90 s - this strategy reads heavy chart-engine sources every bar; try a shorter history, a larger timeframe, or remove the heavy sources`)
         this.market.setReplayAsof(candles[i].time)
