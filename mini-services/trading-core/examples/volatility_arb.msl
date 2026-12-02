@@ -1,0 +1,76 @@
+# Volatility Arb (Close-vs-Range) - native MSL port of the built-in 'volatility-arb' strategy.
+# No options chain / IV surface exists here, so this arbs the two realized-vol estimators the OHLC feed does give:
+#   closeVol = EWMA (lambda 0.94, 30-return seed) of close-to-close log returns
+#   rangeVol = Parkinson high-low estimator over the same window
+#   ratio    = rangeVol / closeVol  (1 = the two agree)
+# ratio >= fade threshold : bars wick hard without displacing closes -> FADE the last bar's close direction
+# ratio <= continue thresh: orderly grind (close vol dominant)       -> CONTINUE the window's net drift
+# Same maths as analytics/volarb.ts, written out in MSL (no builtinSig call-through), so you can edit it, add filters and backtest / optimise
+# its three inputs. Confidence = the strategy's own score (45 + distance past the threshold, clamped 40..90), not a fixed number.
+# HONESTY: a bar-shape heuristic, no measured real-market edge - backtest it (Optimizer / Walk-Forward) before trusting it.
+input window = 40 min 20 max 120 "Vol estimation window (bars)"
+input ratioHigh = 1.6 min 1.1 max 4 "Range/close ratio - fade threshold"
+input ratioLow = 0.6 min 0.1 max 0.9 "Range/close ratio - continuation threshold"
+
+let w = clamp(round(window), 20, 120)
+let seedN = min(30, w)
+let k4ln2 = 4 * ln(2)
+
+# walk the w return transitions oldest -> newest; offset j is ohlc(-1-j), so j = w is the oldest close
+let prev = ohlc(-1 - w).c
+let first = prev
+let seedSum = 0
+let v = 0
+let rangeSq = 0
+let n = 0
+for j = w - 1 to 0 step -1
+  let bar = ohlc(-1 - j)
+  let r = ln(bar.c / prev)
+  if n < seedN
+    seedSum += r * r
+    if n == seedN - 1
+      v = seedSum / seedN
+    end
+  else
+    v = 0.94 * v + 0.06 * r * r
+  end
+  let lr = ln(bar.h / bar.l)
+  rangeSq += lr * lr
+  prev = bar.c
+  n += 1
+end
+
+let closeVol = max(sqrt(v), 0.000000001)
+let rangeVol = sqrt(rangeSq / (k4ln2 * n))
+let ratio = rangeVol / closeVol
+let last = ohlc(-1)
+let body = last.c - last.o
+let momentum = last.c - first
+
+let dir = 0
+let conf = 0
+if ratio >= ratioHigh
+  # fade: wicking without follow-through -> bet against the last bar's close direction (a doji has nothing to fade)
+  if body > 0
+    dir = -1
+  end
+  if body < 0
+    dir = 1
+  end
+  conf = clamp(45 + (ratio - ratioHigh) * 30, 40, 90)
+else
+  if ratio <= ratioLow
+    # continuation: close vol dominant, an orderly grind -> follow the window's net drift
+    if momentum > 0
+      dir = 1
+    end
+    if momentum < 0
+      dir = -1
+    end
+    conf = clamp(45 + (ratioLow - ratio) * 40, 40, 90)
+  end
+end
+
+call when dir == 1
+put when dir == -1
+confidence = conf

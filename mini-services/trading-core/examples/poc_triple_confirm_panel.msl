@@ -1,0 +1,165 @@
+# Triple Confirm board - the 'poc-triple-confirm' strategy read across the pair universe, one row per pair, with each of the three gates shown so you can watch a setup build.
+#   Gate 1 CANDLE : the newest candle pattern is reliability 3/3 and directional
+#   Gate 2 HA     : the newest Heikin Ashi pattern is reliability 3/3 and points the SAME way as the candle pattern
+#   Gate 3 TPO    : price sits outside BOTH the 70% value area and the Initial Balance, on the same side of the POC as the patterns (an "IB break")
+# All three at once = a SIGNAL (CALL if bullish, PUT if bearish; confidence 80 + how far past the IB, capped 97). 2 of 3 is a near-miss, shown so you can see what is missing.
+# To keep the scan light the TPO profile is only built for pairs where at least one 3/3 pattern exists; other pairs show "not checked".
+# HONESTY: a stack of shape filters with no measured real-market edge - press "backtest" (or sweep it in Backtest Lab) before trusting a signal.
+input adxLookback = 8 min 3 max 20 "Pattern scan lookback (bars)"
+input tpoWindow = 200 min 60 max 400 "TPO profile window (candles)"
+input periodSec = 1800 min 300 max 86400 "TPO bracket (seconds)"
+input showNear = true "Show 2-of-3 near-misses"
+input showWaiting = false "Also show pairs with 0-1 gates"
+input expMin = 5 min 1 max 60 "Expiry (minutes)"
+panel.title("Triple Confirm - candle 3/3 + HA 3/3 + POC/IB break")
+panel.controls("tf", "source", "otc", "filter")
+panel.tfs("1m", "5m", "15m")
+panel.limit(250)
+panel.refresh(5)
+
+let lb = round(adxLookback)
+let cand = pat.hit(0, lb - 1)
+let ha = pat.haHit(0, lb - 1)
+let candGood = cand.ok and cand.dir != 0 and cand.rel >= 3
+let haGood = ha.ok and ha.dir != 0 and ha.rel >= 3
+let g1 = 0
+if candGood
+  g1 = 1
+end
+let g2 = 0
+if haGood and candGood
+  if ha.dir == cand.dir
+    g2 = 1
+  end
+end
+
+# which way the patterns lean (candle first, else HA) - what the TPO gate has to match
+let lean = 0
+if candGood
+  lean = cand.dir
+end
+if lean == 0 and haGood
+  lean = ha.dir
+end
+
+let tpoState = "not checked"
+let g3 = 0
+let ibBreak = 0
+let pocDist = 0
+let price = ohlc(-1).c
+if candGood or haGood
+  let wn = round(tpoWindow)
+  let per = round(periodSec)
+  let poc = tpo.poc(wn, per)
+  let vah = tpo.vah(wn, per)
+  let val = tpo.val(wn, per)
+  let ibH = tpo.ibHigh(wn, per)
+  let ibL = tpo.ibLow(wn, per)
+  let built = poc == poc and vah == vah and val == val and ibH == ibH and ibL == ibL
+  if built == false
+    tpoState = "no profile yet"
+  else
+    let insideVA = price <= vah and price >= val
+    let insideIB = price <= ibH and price >= ibL
+    pocDist = (price - poc) / poc * 100
+    let side = -1
+    if price > poc
+      side = 1
+    end
+    tpoState = "inside value area"
+    if insideVA == false and insideIB
+      tpoState = "inside Initial Balance"
+    end
+    if insideVA == false and insideIB == false
+      tpoState = "IB break below POC"
+      if side > 0
+        tpoState = "IB break above POC"
+      end
+      if lean == 0 or side == lean
+        g3 = 1
+        let ibSpan = max(0.000000001, ibH - ibL)
+        ibBreak = (ibL - price) / ibSpan
+        if side > 0
+          ibBreak = (price - ibH) / ibSpan
+        end
+      else
+        tpoState = "IB break but against the patterns"
+      end
+    end
+  end
+end
+
+let gates = g1 + g2 + g3
+let dir = 0
+let conf = 0
+if gates == 3
+  dir = cand.dir
+  conf = clamp(80 + ibBreak * 40, 80, 97)
+end
+
+let state = "waiting"
+let c = "muted"
+if dir > 0
+  state = "SIGNAL CALL"
+  c = "green"
+elseif dir < 0
+  state = "SIGNAL PUT"
+  c = "red"
+elseif gates == 2
+  c = "amber"
+  state = "2/3 - missing candle 3/3"
+  if g1 == 0 and g2 == 0
+    state = "2/3 - missing candle + HA agreement"
+  end
+  if g1 == 1 and g2 == 0
+    state = "2/3 - missing HA 3/3 agreement"
+  end
+  if g1 == 1 and g2 == 1
+    state = "2/3 - missing the IB break"
+  end
+  if g1 == 0 and g2 == 1
+    state = "2/3 - missing candle 3/3"
+  end
+elseif gates == 1
+  state = "1/3"
+end
+let hideRow = false
+if dir == 0 and gates == 2 and showNear == false
+  hideRow = true
+end
+if dir == 0 and gates < 2 and showWaiting == false
+  hideRow = true
+end
+if hideRow
+  panel.hide()
+end
+
+let candText = "none"
+if cand.ok
+  candText = join(cand.name, " ", cand.rel, "/3")
+end
+let haText = "none"
+if ha.ok
+  haText = join(ha.name, " ", ha.rel, "/3")
+end
+panel.group(join("Gates passed: ", gates, "/3"), c, "3/3 = signal; 2/3 = near-miss, see what is missing")
+panel.col("State", state, "badge", c)
+panel.col("Gates", gates, "int", c)
+panel.col("Candle pattern", candText, "text")
+panel.col("Candle dir", cand.dir, "dir")
+panel.col("HA pattern", haText, "text")
+panel.col("HA dir", ha.dir, "dir")
+panel.col("TPO", tpoState, "text")
+panel.col("Price vs POC (%)", pocDist, "signed", "muted")
+panel.col("Past IB (x IB range)", ibBreak, "num", c)
+panel.col("Confidence", conf, "int", c)
+panel.detail(join("Candle: ", candText, " (age ", cand.age, " bar(s)); Heikin Ashi: ", haText, " (age ", ha.age, "); TPO: ", tpoState, ". Gate 1 candle 3/3 = ", g1 == 1, ", gate 2 HA 3/3 agreeing = ", g2 == 1, ", gate 3 IB break on the pattern side = ", g3 == 1, "."))
+panel.sort(gates * 100 + conf)
+panel.heat(gates * 33, state)
+panel.agg("Signals CALL", dir > 0, "count", "int", "green")
+panel.agg("Signals PUT", dir < 0, "count", "int", "red")
+panel.agg("Near-misses (2/3)", gates == 2, "count", "int", "amber")
+call when dir == 1
+put when dir == -1
+confidence = conf
+expiry = expMin

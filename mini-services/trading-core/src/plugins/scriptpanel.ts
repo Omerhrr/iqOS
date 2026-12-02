@@ -70,6 +70,8 @@ export interface PanelOverrides { tf?: string; source?: string; includeOtc?: boo
 
 export interface PanelRunResult {
   ok: true
+  /** how often the panel is re-run (the script's panel.refresh(), else the saved refresh) */
+  refreshSec?: number
   id: string | null
   title: string
   tf: Timeframe
@@ -119,6 +121,8 @@ export class ScriptPanelService {
   private panels = new Map<string, ScriptPanelSpec>()
   private path = join(process.cwd(), 'data', 'script_panels.json')
   private cache = new Map<string, Evaluated>()
+  /** the refresh (seconds) a script declared with panel.refresh(), by script+inputs signature - known before the next run so even the focus pair's cache honours it */
+  private declRefresh = new Map<string, number>()
   /** cross-pair stat history: panel|tf|source|label -> samples (memory only, resets on restart) */
   private history = new Map<string, { ts: number; v: number[] }>()
 
@@ -282,7 +286,8 @@ export class ScriptPanelService {
     const { pairs, names } = this.pairsFor(spec, focus)
     if (!pairs.length) return { ok: false, error: spec.source === 'best' ? 'the Best pairs board is empty right now' : "no open pairs match this panel's source" }
     const order = [focus, ...pairs.filter((p) => p !== focus)]
-    const ttl = spec.refreshSec * 1000
+    const minRefresh = spec.source === 'current' ? 1 : 3
+    let ttl = Math.min(spec.refreshSec, Math.max(minRefresh, this.declRefresh.get(sig) ?? Infinity)) * 1000
     const prefix = saved.id.startsWith('panel:') ? saved.id : 'draft'
     let evaluated = 0
     let cached = 0
@@ -291,13 +296,14 @@ export class ScriptPanelService {
     for (const asset of order) {
       const key = `${sig}|${asset}|${spec.tf}`
       const hit = this.cache.get(key)
-      if (!opts.force && hit && t0 - hit.ts < ttl) { results.set(asset, hit.res); cached++; continue }
+      if (!opts.force && hit && t0 - hit.ts < ttl) { results.set(asset, hit.res); cached++; if (asset === focus && hit.res.ok && hit.res.panel?.refresh) ttl = Math.min(ttl, Math.max(minRefresh, hit.res.panel.refresh) * 1000); continue }
       if (asset !== focus && Date.now() - t0 > RUN_BUDGET_MS) { truncated = true; if (hit) results.set(asset, hit.res); continue }
       let res: Evaluated['res']
       try { res = meta.testScript(spec.script, asset, spec.tf, spec.inputs, prefix) } catch (err) { res = { ok: false, error: err instanceof Error ? err.message : String(err) } }
       this.cache.set(key, { ts: Date.now(), res })
       results.set(asset, res)
       evaluated++
+      if (asset === focus && res.ok && res.panel?.refresh) { this.declRefresh.set(sig, res.panel.refresh); ttl = Math.min(ttl, Math.max(minRefresh, res.panel.refresh) * 1000) }
     }
     if (this.cache.size > CACHE_CAP) for (const k of [...this.cache.keys()].slice(0, 1000)) this.cache.delete(k)
 
@@ -391,6 +397,7 @@ export class ScriptPanelService {
       ok: true, id: saved.id.startsWith('panel:') ? saved.id : null, title, tf: spec.tf, source: spec.source, includeOtc: spec.includeOtc, focus,
       groups: grpList, heat, aggs, items, secs, layout, controls, tfs: tfs.length ? tfs : ALL_TFS_UI, inputs,
       rowCount, scanned: pairs.length, evaluated, cached, hidden, failed, errors, truncated, ms: Date.now() - t0, ts: Date.now(),
+      refreshSec: Math.round(ttl / 1000),
     }
   }
 

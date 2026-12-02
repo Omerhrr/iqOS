@@ -1,0 +1,61 @@
+# POC + Candle 3/3 + HA 3/3 (Triple Confirm) - native MSL port of the built-in 'poc-triple-confirm' strategy (no builtinSig call-through).
+# The strictest gate in the catalog: trade ONLY when three independent reads agree on direction AND each is at its strongest tier:
+#   1. the newest CANDLE pattern (pat.hit) is reliability 3/3 and directional
+#   2. the newest HEIKIN ASHI pattern (pat.haHit) is reliability 3/3, directional, and points the SAME way
+#   3. TPO: price sits outside BOTH the 70% value area AND the Initial Balance (an "IB break"), on the same side of the POC as the patterns
+# Any single miss stands the strategy aside - it trades rarely on purpose. Confidence = 80 + how far past the IB price has pushed (clamped 80..97).
+# Same logic as analytics (fitAdxPatternBias + computeTpo), written out in MSL so you can add filters, backtest it and sweep its three inputs.
+# NOTE: the script only sees the bars the engine hands it (about 240 live, more in a backtest), so a TPO window above that is clipped to what exists.
+# HONESTY: a stack of shape filters, no measured real-market edge - backtest it (Optimizer / Walk-Forward) before trusting it.
+input adxLookback = 8 min 3 max 20 "Pattern scan lookback (bars)"
+input tpoWindow = 200 min 60 max 400 "TPO profile window (candles)"
+input periodSec = 1800 min 300 max 86400 "TPO bracket (seconds)"
+
+let lb = round(adxLookback)
+let cand = pat.hit(0, lb - 1)
+let ha = pat.haHit(0, lb - 1)
+
+let dir = 0
+let conf = 0
+let patternsAgree = false
+if cand.ok and ha.ok
+  if cand.dir != 0 and cand.rel >= 3 and ha.rel >= 3 and ha.dir == cand.dir
+    patternsAgree = true
+  end
+end
+
+if patternsAgree
+  let w = round(tpoWindow)
+  let per = round(periodSec)
+  let poc = tpo.poc(w, per)
+  let vah = tpo.vah(w, per)
+  let val = tpo.val(w, per)
+  let ibH = tpo.ibHigh(w, per)
+  let ibL = tpo.ibLow(w, per)
+  # a profile that could not be built reads NaN - NaN never equals itself, so this stands aside instead of passing every comparison
+  let built = poc == poc and vah == vah and val == val and ibH == ibH and ibL == ibL
+  if built
+    let price = ohlc(-1).c
+    let insideVA = price <= vah and price >= val
+    let insideIB = price <= ibH and price >= ibL
+    if not insideVA and not insideIB
+      let pocDir = -1
+      if price > poc
+        pocDir = 1
+      end
+      if pocDir == cand.dir
+        dir = cand.dir
+        let ibSpan = max(0.000000001, ibH - ibL)
+        let ibBreak = (ibL - price) / ibSpan
+        if dir == 1
+          ibBreak = (price - ibH) / ibSpan
+        end
+        conf = clamp(80 + ibBreak * 40, 80, 97)
+      end
+    end
+  end
+end
+
+call when dir == 1
+put when dir == -1
+confidence = conf

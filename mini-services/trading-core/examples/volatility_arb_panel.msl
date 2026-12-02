@@ -1,0 +1,133 @@
+# Volatility Arb board - the 'volatility-arb' strategy (range vol vs close vol) read across the pair universe, one row per pair.
+#   closeVol = EWMA (lambda 0.94, 30-return seed) of close-to-close log returns; rangeVol = Parkinson high-low estimator over the same window; ratio = rangeVol / closeVol.
+#   ratio >= fade threshold  : bars wick hard without displacing closes -> FADE the last bar's close direction (exhaustion / failed breakout)
+#   ratio <= continue thresh : orderly grind (close vol dominant)       -> CONTINUE the window's net drift
+# The CALL / PUT below is the strategy's own verdict, so the panel's "backtest" button replays exactly this rule on the pair. Confidence = 45 + distance past the threshold (40..90).
+# HONESTY: a bar-shape heuristic with no measured real-market edge - press "backtest" (or Optimizer / Walk-Forward on the strategy version) before trusting a row.
+input window = 40 min 20 max 120 "Vol estimation window (bars)"
+input ratioHigh = 1.6 min 1.1 max 4 "Range/close ratio - fade threshold"
+input ratioLow = 0.6 min 0.1 max 0.9 "Range/close ratio - continuation threshold"
+input showWaiting = false "Also show pairs with no signal"
+input expMin = 5 min 1 max 60 "Expiry (minutes)"
+panel.title("Volatility Arb - range vol vs close vol")
+panel.controls("tf", "source", "otc", "filter")
+panel.tfs("1m", "5m", "15m")
+panel.limit(250)
+panel.refresh(5)
+
+let w = clamp(round(window), 20, 120)
+if px.close.len() < w + 3
+  panel.hide()
+end
+let seedN = min(30, w)
+let k4ln2 = 4 * ln(2)
+let prev = ohlc(-1 - w).c
+let first = prev
+let seedSum = 0
+let v = 0
+let rangeSq = 0
+let n = 0
+for j = w - 1 to 0 step -1
+  let bar = ohlc(-1 - j)
+  let r = ln(bar.c / prev)
+  if n < seedN
+    seedSum += r * r
+    if n == seedN - 1
+      v = seedSum / seedN
+    end
+  else
+    v = 0.94 * v + 0.06 * r * r
+  end
+  let lr = ln(bar.h / bar.l)
+  rangeSq += lr * lr
+  prev = bar.c
+  n += 1
+end
+let closeVol = max(sqrt(v), 0.000000001)
+let rangeVol = sqrt(rangeSq / (k4ln2 * n))
+let ratio = rangeVol / closeVol
+let last = ohlc(-1)
+let body = last.c - last.o
+let momentum = last.c - first
+let momPct = momentum / first * 100
+
+let dir = 0
+let conf = 0
+let mode = "balanced"
+let state = "balanced"
+let c = "muted"
+let past = 0
+if ratio >= ratioHigh
+  mode = "fade"
+  past = ratio - ratioHigh
+  conf = clamp(45 + past * 30, 40, 90)
+  if body > 0
+    dir = -1
+  end
+  if body < 0
+    dir = 1
+  end
+  state = "FADE: last bar was a doji"
+  if dir > 0
+    state = "FADE -> CALL"
+    c = "green"
+  end
+  if dir < 0
+    state = "FADE -> PUT"
+    c = "red"
+  end
+  if dir == 0
+    conf = 0
+    c = "amber"
+  end
+end
+if ratio <= ratioLow
+  mode = "grind"
+  past = ratioLow - ratio
+  conf = clamp(45 + past * 40, 40, 90)
+  if momentum > 0
+    dir = 1
+  end
+  if momentum < 0
+    dir = -1
+  end
+  state = "GRIND: no net drift"
+  if dir > 0
+    state = "CONTINUE -> CALL"
+    c = "green"
+  end
+  if dir < 0
+    state = "CONTINUE -> PUT"
+    c = "red"
+  end
+  if dir == 0
+    conf = 0
+    c = "amber"
+  end
+end
+if dir == 0 and showWaiting == false
+  panel.hide()
+end
+
+panel.group(join("Mode: ", mode), c, "fade = range vol dominates, continue = close vol dominates, balanced = the two estimators agree")
+panel.col("State", state, "badge", c)
+panel.col("Ratio (range/close)", ratio, "num", c)
+panel.col("Past threshold", past, "num", c)
+panel.col("Range vol (bps/bar)", rangeVol * 10000, "num", "muted")
+panel.col("Close vol (bps/bar)", closeVol * 10000, "num", "muted")
+panel.col("Net drift (%)", momPct, "signed", c)
+panel.col("Last bar", body, "dir")
+panel.col("Confidence", conf, "int", c)
+panel.detail(join("range vol ", round(rangeVol * 100000) / 10, " bps vs close vol ", round(closeVol * 100000) / 10, " bps per bar over ", w, " bars: ratio ", round(ratio * 100) / 100, " (fade at >= ", ratioHigh, ", continue at <= ", ratioLow, ")"))
+panel.detail(join("Net drift over the window ", round(momPct * 1000) / 1000, "%; last bar body ", round(body * 100000) / 100000, ". Fade bets AGAINST the last bar, continue bets WITH the drift."))
+panel.sort(abs(ratio - 1) * 100 + conf)
+panel.heat(ratio * 50, state)
+panel.agg("Pairs read", 1, "sum", "int")
+panel.agg("Fade signals", mode == "fade" and dir != 0, "count", "int", "amber")
+panel.agg("Continue signals", mode == "grind" and dir != 0, "count", "int", "blue")
+panel.agg("Signals CALL", dir > 0, "count", "int", "green")
+panel.agg("Signals PUT", dir < 0, "count", "int", "red")
+call when dir == 1
+put when dir == -1
+confidence = conf
+expiry = expMin

@@ -652,9 +652,10 @@ export function ScriptPanelRunner({ panel, asset, onPick, onEdit, onOpenTab }: {
   const ctlSig = JSON.stringify([ctl.tf, ctl.source, ctl.otc, ctl.inputs])
   useEffect(() => { void load(true) }, [ctlSig, load])
   useEffect(() => {
-    const t = setInterval(() => void load(), Math.max(1, panel.refreshSec) * 1000)
+    // a script's own panel.refresh(sec) wins over the saved refresh (the kernel reports the effective value)
+    const t = setInterval(() => void load(), Math.max(1, (run as { refreshSec?: number } | null)?.refreshSec ?? panel.refreshSec) * 1000)
     return () => clearInterval(t)
-  }, [load, panel.refreshSec, panel.updatedAt])
+  }, [load, panel.refreshSec, panel.updatedAt, run])
   return (
     <div className="flex h-full min-h-0 flex-col overflow-auto">
       <div className="flex items-center gap-2 border-b border-[#141d2e] px-2 py-1">

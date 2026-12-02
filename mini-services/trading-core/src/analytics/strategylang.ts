@@ -744,6 +744,8 @@ export interface MslPanelOut {
   secs: { name: string; closed: boolean }[]
   layout?: { mode: 'stack' | 'columns' | 'tabs'; n?: number }
   limit?: number
+  /** panel.refresh(sec): how often the panel re-runs (and how long a pair's result may be reused) - overrides the panel's saved refresh */
+  refresh?: number
   controls?: string[]
   tfs?: string[]
   /** the placement the NEXT item gets (set by panel.section / panel.tab) */
@@ -3666,20 +3668,25 @@ function cpMethod(name: string, args: MslValue[], ctx: EvalEnv, tf: string | und
 
 const CHART_PATTERN_NAMES_SET = new Set(CHART_PATTERN_NAMES.filter((n) => !n.startsWith('Elliott') && !n.startsWith('Auto Trend') && !n.includes('Trendline')))
 const patCache = new WeakMap<MslSeriesCtx, Map<number, PatternHit[]>>()
+const haPatCache = new WeakMap<MslSeriesCtx, Map<number, PatternHit[]>>()
 const patKind = (n: string): number => ((n.startsWith('Elliott') || n.startsWith('Auto Trend') || n.includes('Trendline')) ? 3 : (CHART_PATTERN_NAMES_SET.has(n) ? 2 : 1))
 /** `pat.*` - the app's PATTERNS LIST as a script reads it (analytics/patterns.ts detectPatterns): all 74 candlestick patterns + chart patterns + Elliott + trendline reads, each with direction, reliability 1-3, bars ago and the note the Patterns panel shows. Candle-derived and backtestable; needs 60+ closed bars.
  * hit(i [, maxAge [, kind]]) is the i-th hit (newest first, then most reliable) as a bundle {ok, name, dir, rel, age, note, kind}; kind 0 all, 1 candle, 2 chart pattern, 3 Elliott/trend. has/dir/age/rel/note take the pattern name first and an optional lookback (default 8, max 30). */
-function patMethod(name: string, args: MslValue[], ctx: EvalEnv, tf: string | undefined): MslValue {
+function patMethod(name0: string, args: MslValue[], ctx: EvalEnv, tf: string | undefined): MslValue {
   const s = requireSeries(ctx, tf)
-  if (name === 'ok') return s.close.length >= 60
-  if (s.close.length < 60) throw new MslRuntimeError(`pat.${name}() needs at least 60 closed bars - history is too thin`)
-  const takesName = ['has', 'dir', 'age', 'rel', 'note'].includes(name)
+  if (name0 === 'ok') return s.close.length >= 60
+  if (s.close.length < 60) throw new MslRuntimeError(`pat.${name0}() needs at least 60 closed bars - history is too thin`)
+  // haHit / haCount / haBull / haBear / haNet: the SAME reads run on the HEIKIN ASHI transform of the series (the Pair Signal header's HA pattern strip) - e.g. pat.haHit(0, 7).rel == 3
+  const useHa = /^ha(Hit|Count|Bull|Bear|Net)$/.test(name0)
+  const name = useHa ? name0.charAt(2).toLowerCase() + name0.slice(3) : name0
+  const takesName = !useHa && ['has', 'dir', 'age', 'rel', 'note'].includes(name)
   const numArg = (k: number, d: number, lo: number, hi: number): number => { const v = args[k]; return typeof v === 'number' && isFinite(v) ? Math.max(lo, Math.min(hi, Math.round(v))) : d }
   const lookback = takesName ? numArg(1, 8, 1, 30) : 30
-  let m = patCache.get(s)
-  if (!m) patCache.set(s, (m = new Map()))
+  const cacheMap = useHa ? haPatCache : patCache
+  let m = cacheMap.get(s)
+  if (!m) cacheMap.set(s, (m = new Map()))
   let hits = m.get(lookback)
-  if (!hits) m.set(lookback, (hits = detectPatterns(candlesWithTime(s), lookback)))
+  if (!hits) m.set(lookback, (hits = detectPatterns(useHa ? heikinAshiSeries(candlesWithTime(s)) : candlesWithTime(s), lookback)))
   const sgn = (h: PatternHit | undefined): number => (!h ? 0 : h.direction === 'bullish' ? 1 : h.direction === 'bearish' ? -1 : 0)
   if (takesName) {
     if (typeof args[0] !== 'string') throw new MslRuntimeError(`pat.${name}("pattern name") needs the pattern name as a quoted string, e.g. pat.${name}("Bullish Engulfing")`)
@@ -3706,7 +3713,7 @@ function patMethod(name: string, args: MslValue[], ctx: EvalEnv, tf: string | un
       const h = list[i]
       return bundleValue({ ok: h !== undefined, name: h ? h.name : '', dir: sgn(h), rel: h ? h.reliability : 0, age: h ? h.barsAgo : 99, note: h ? h.note ?? '' : '', kind: h ? patKind(h.name) : 0 })
     }
-    default: throw new MslRuntimeError(`unknown pat method "pat.${name}(...)" - use ok/has(name)/dir(name)/age(name)/rel(name)/note(name)/count/bull/bear/net/hit(i, maxAge, kind)`)
+    default: throw new MslRuntimeError(`unknown pat method "pat.${name0}(...)" - use ok/has(name)/dir(name)/age(name)/rel(name)/note(name)/count/bull/bear/net/hit(i, maxAge, kind) and the Heikin Ashi reads haHit/haCount/haBull/haBear/haNet`)
   }
 }
 
@@ -5181,8 +5188,16 @@ function volumebarsMethod(name: string, args: MslValue[], ctx: EvalEnv, tf: stri
  * doesn't exist anywhere yet (Volume Profile is a separate, not-yet-built
  * engine). */
 function tpoMethod(name: string, args: MslValue[], ctx: EvalEnv, tf: string | undefined): MslValue {
-  const candles = seriesToCandles(requireSeries(ctx, tf))
-  const r = computeTpo(candles)
+  let candles = seriesToCandles(requireSeries(ctx, tf))
+  // poc/vah/val/ibHigh/ibLow take two OPTIONAL numbers: window (profile built from the last `window` candles, default all of them) and periodSec (TPO bracket, default the engine's 30 min)
+  let tpoOpts: { periodSec?: number } | undefined
+  if (['poc', 'vah', 'val', 'ibHigh', 'ibLow'].includes(name)) {
+    // explicit window / bracket: the profile is bucketed by the REAL bar times (the bare tpo.poc() form keeps its historical bar-index clock)
+    if (typeof args[0] === 'number' || typeof args[1] === 'number') candles = candlesWithTime(requireSeries(ctx, tf))
+    if (typeof args[0] === 'number' && Number.isFinite(args[0])) candles = candles.slice(-Math.max(10, Math.min(5000, Math.round(args[0]))))
+    if (typeof args[1] === 'number' && Number.isFinite(args[1]) && args[1] > 0) tpoOpts = { periodSec: Math.max(60, Math.round(args[1])) }
+  }
+  const r = computeTpo(candles, tpoOpts)
   const num = (v: number | null): number => (v === null ? NaN : v)
   switch (name) {
     case 'poc':
@@ -7674,7 +7689,7 @@ const DRAW_COLOR = /^(#[0-9a-fA-F]{3,8}|[a-zA-Z]{3,20})$/
  *   panel.heat(value [, "text" [, color]])             this pair's cell in a HEATMAP grid (colored by value; panel.heatscale(lo, hi) sets the range, default = the data)
  *   panel.agg("Trending", value [, fn [, fmt [, color]]])   this pair's contribution to a CROSS-PAIR stat tile: fn = count (how many are non-zero/true) | sum | avg | min | max | pct (share that are true, as a fraction). The tile also keeps a short history sparkline
  * PANEL-WIDE (taken from the focus pair = the pair on the user's chart; call them in every run, they are cheap):
- *   panel.title("text")   panel.layout("stack"|"columns"|"tabs" [, n])   how groups lay out (columns: n side by side)   panel.limit(n)   keep the top n rows of every group
+ *   panel.title("text")   panel.layout("stack"|"columns"|"tabs" [, n])   how groups lay out (columns: n side by side)   panel.limit(n)   keep the top n rows of every group   panel.refresh(sec)   re-run every `sec` seconds (1-600) whatever the panel's saved refresh says
  *   panel.controls("tf","source","filter","otc")   show live controls: timeframe chips, pair-source switch, a name filter box, an OTC toggle      panel.tfs("1m","5m","15m")   the timeframe chips offered
  *   (every `input` line in the script is ALSO a live control: sliders, dropdown chips, toggles; the viewer's choice is remembered)
  * FOCUS WIDGETS (stacked in the order declared; panel.section("Title" [, "closed"]) starts a collapsible section, panel.tab("Name") starts an inner tab; panel.section("") / panel.tab("") end them):
@@ -7778,6 +7793,7 @@ function panelMethod(name: string, args: MslValue[], ctx: EvalEnv): MslValue {
       p.layout = { mode: m, ...(m === 'columns' ? { n: Math.max(2, Math.min(6, Math.round(num(1, 'a column count 2-6')))) } : {}) }; return 1
     }
     case 'limit': p.limit = Math.max(1, Math.min(200, Math.round(num(0, 'a row count')))); return 1
+    case 'refresh': p.refresh = Math.max(1, Math.min(600, Math.round(num(0, 'seconds')))); return 1
     case 'controls': {
       const out: string[] = []
       for (const a of args) { if (typeof a !== 'string' || !PANEL_CONTROLS.includes(a)) throw new MslRuntimeError(`panel.controls(): use ${PANEL_CONTROLS.join(', ')}`); if (!out.includes(a)) out.push(a) }
@@ -7828,11 +7844,11 @@ function panelMethod(name: string, args: MslValue[], ctx: EvalEnv): MslValue {
       c.levels.push({ price: num(0), color: color(1), text: args[2] === undefined ? undefined : String(args[2]).slice(0, 20) }); return 1
     }
     case 'button': push({ k: 'button', ...place(), label: label(0), act: action(1), color: color(4) }); return 1
-    default: throw new MslRuntimeError(`unknown panel method "panel.${name}(...)" - use title/col/sort/hide/group/detail/heat/heatscale/agg/rowbtn/layout/limit/controls/tfs/section/tab/card/text/spark/bars/line/gauge/ladder/candles/level/button/dial`)
+    default: throw new MslRuntimeError(`unknown panel method "panel.${name}(...)" - use title/col/sort/hide/group/detail/heat/heatscale/agg/rowbtn/layout/limit/refresh/controls/tfs/section/tab/card/text/spark/bars/line/gauge/ladder/candles/level/button/dial`)
   }
 }
 
-function panelUsed(p: MslPanelOut): boolean { return !!(p.title || p.cols.length || p.items.length || p.hide || p.sort || p.group || p.heat || p.aggs.length || p.detail.length || p.layout || p.controls || p.tfs || p.limit) }
+function panelUsed(p: MslPanelOut): boolean { return !!(p.title || p.cols.length || p.items.length || p.hide || p.sort || p.group || p.heat || p.aggs.length || p.detail.length || p.layout || p.controls || p.tfs || p.limit || p.refresh) }
 function drawMethod(name: string, args: MslValue[], ctx: EvalEnv): MslValue {
   if (!ctx.draws) return 0
   const n = (i: number): number => { const v = args[i]; if (typeof v === 'boolean') return v ? 1 : 0; if (typeof v !== 'number') throw new MslRuntimeError(`draw.${name}(): argument ${i + 1} must be a number`); return v }
