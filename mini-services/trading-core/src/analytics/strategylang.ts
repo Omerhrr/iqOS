@@ -458,7 +458,10 @@ export interface MslSeriesCtx {
   /** `smt.*`: resolves ANOTHER pair's series on this evaluation's timeframe (live: the partner's closed candles; backtest: the partner candles up to
    * the evaluated bar). Absent = the context has no partner support and `smt.*` fails closed. */
   partner?: (asset: string) => MslSeriesCtx | undefined
-  /** the evaluated pair's ticker (live evaluations); `otc.*` needs it to look the pair up. */
+  /** WHICH pair this series is (the evaluator's own asset, live and backtest);
+   * `otc.*` resolves its per-pair anchor clock through it, so a script can trade
+   * AROUND the pair's daily re-anchor instead of through it. Optional: callers
+   * that don't set it make `otc.*` fail closed with "needs the evaluated pair". */
   asset?: string
 }
 
@@ -6562,6 +6565,98 @@ function otcfpMethod(name: string, args: MslValue[]): MslValue {
   return bundleValue({ ok: true, barTime: b.time, open: b.open, high: b.high, low: b.low, close: b.close, delta: b.velDelta, ratio: b.speedRatio, stagnation: b.stagnation, closePos: b.closePos, poc: b.pocPrice, pocTicks: b.pocTicks, closeOnPoc: Math.abs(b.close - b.pocPrice) < 1e-12,
     divergence: b.divergence ?? 'none', exhaustion: b.exhaustion ?? 'none', up: b.upTicks, dn: b.dnTicks, upMs: b.upAvgMs, dnMs: b.dnAvgMs, forming: back === 0 })
 }
+/** `otc.*` - the OTC ANCHOR CLOCK (plugins/otcwatch.ts) as MSL reads. The research (work reports Dec 2026, 24+ days of harvested candles, 275 anchor
+ * events on 11 exotic pairs + probes of the 10 iqOS OTC pairs) says an OTC feed is a quantized geometric random walk with constant per-pair vol,
+ * Gaussian steps, no autocorrelation / vol clustering / mean reversion - interrupted ONCE A DAY by a scheduled re-anchor jump at a FIXED wall-clock
+ * minute per pair (100% of events on the pair's minute; feed goes dark ~300s before the jump bar; the jump direction is a coin flip and the path
+ * gives zero warning). The clock is therefore perfectly predictable in TIME and in NOTHING else: use it to keep expiries clear of the pair's anchor,
+ * never to pick direction. The reader supplies the per-pair fingerprint + the LEARNED jump slots (otcfinger.ts jumpSchedule, >= minDays recurrence)
+ * and optionally a MEASURED prior minute (research table) used only while no learned slot exists. */
+export interface OtcReaderRow {
+  ok: boolean
+  reason?: string
+  jumpCount: number
+  spanDays: number
+  fingerprint: { verdict: string; generatorScore: number; kurtosis: number; acf1: number; absAcf1: number; vr4: number; vr8: number; vr16: number; annVolPct: number; gapPct: number; flatPct: number } | null
+  slots: { minuteOfDay: number; days: number; hits: number; meanPct: number; meanAbsPct: number; upShare: number; lastTs: number }[]
+  /** measured prior (research table): jump-bar OPEN minute-of-day UTC. Used ONLY when no learned slot exists yet; `state()`/`noTrade()` stay honest
+   * about the difference through `anchorSource()`. */
+  priorMinute?: number
+}
+export type OtcReader = (asset?: string) => OtcReaderRow | null
+let otcReader: OtcReader | null = null
+export function setOtcReader(r: OtcReader | null): void { otcReader = r }
+/** the jump lands inside the bar that OPENS at minuteOfDay - a 5m feed makes the exposed bar [M, M+5); the measured feed blackout is the ~300s BEFORE it. */
+const OTC_JUMP_BAR_MIN = 5
+const OTC_ANCHOR_WINDOW_MIN = 15
+const OTC_FP_METHODS = new Set(['verdict', 'score', 'kurt', 'gaps', 'volPct'])
+const pad2 = (n: number): string => String(Math.floor(n)).padStart(2, '0')
+const otcHhmm = (minuteOfDay: number): string => `${pad2((minuteOfDay % 1440) / 60)}:${pad2(minuteOfDay % 60)}`
+function otcMethod(name: string, args: MslValue[], ctx: EvalEnv): MslValue {
+  const USE = 'use ok/verdict/score/kurt/vr(n)/gaps/volPct/jumps/slots/slotTime(n)/slotDays(n)/slotUp(n)/slotPct(n)/anchorMinute/anchorSource/minsToJump/minsToAnchor/minsSinceJump/safe(mins)/state/noTrade'
+  if (!(OTC_FP_METHODS.has(name) || name === 'ok' || name === 'vr' || name === 'jumps' || name === 'slots' || name === 'slotTime' || name === 'slotDays' || name === 'slotUp' || name === 'slotPct' || name === 'anchorMinute' || name === 'anchorSource' || name === 'minsToJump' || name === 'minsToAnchor' || name === 'minsSinceJump' || name === 'safe' || name === 'state' || name === 'noTrade')) throw new MslRuntimeError(`unknown otc method "otc.${name}(...)" - ${USE}`)
+  if (!otcReader) throw new MslRuntimeError(`otc.${name}() reads the live OTC anchor-clock service (plugins/otcwatch.ts), which is not available here (live only: the kernel process has it)`)
+  const asset = ctx.series?.asset
+  if (!asset) throw new MslRuntimeError(`otc.${name}() needs the evaluated pair (the reader is per-asset) - the caller built no series asset for this evaluation`)
+  const row = otcReader(asset)
+  if (!row) throw new MslRuntimeError(`otc.${name}() could not read the OTC watch row for ${asset} (no candle history yet?)`)
+  const fp = row.fingerprint
+  if (OTC_FP_METHODS.has(name) && (!row.ok || !fp)) throw new MslRuntimeError(`otc.${name}() needs a fingerprint for ${asset} - ${row.reason ?? 'not enough closed 5m bars yet'} - guard the call with otc.ok()`)
+  const rawSlots = row.slots ?? []
+  const slots = rawSlots.length ? rawSlots : (row.priorMinute !== undefined ? [{ minuteOfDay: row.priorMinute, days: 0, hits: 0, meanPct: 0, meanAbsPct: NaN, upShare: NaN, lastTs: 0 }] : [])
+  const idx = (): number => { const n = args[0]; if (typeof n !== 'number' || !Number.isFinite(n)) throw new MslRuntimeError(`otc.${name}(n) needs the 1-indexed slot number`); const i = Math.round(n) - 1; if (i < 0 || i >= rawSlots.length) throw new MslRuntimeError(`otc.${name}(${n}) - ${asset} has ${rawSlots.length} learned slot(s)`); return i }
+  switch (name) {
+    case 'ok': return row.ok
+    case 'verdict': return fp!.verdict
+    case 'score': return fp!.generatorScore
+    case 'kurt': return fp!.kurtosis
+    case 'vr': { const n = args[0]; if (n !== 4 && n !== 8 && n !== 16) throw new MslRuntimeError('otc.vr(n) needs n = 4, 8 or 16 (variance ratios at those horizons)'); return n === 4 ? fp!.vr4 : n === 8 ? fp!.vr8 : fp!.vr16 }
+    case 'gaps': return fp!.gapPct
+    case 'volPct': return fp!.annVolPct
+    case 'jumps': return row.jumpCount
+    case 'slots': return rawSlots.length
+    case 'slotTime': return otcHhmm(slots[idx()].minuteOfDay)
+    case 'slotDays': return slots[idx()].days
+    case 'slotUp': return slots[idx()].upShare
+    case 'slotPct': return slots[idx()].meanAbsPct
+    case 'anchorMinute': { const i = args.length && typeof args[0] === 'number' && Number.isFinite(args[0]) ? idx() : 0; return slots.length ? otcHhmm(slots[Math.min(i, slots.length - 1)].minuteOfDay) : (row.priorMinute !== undefined ? otcHhmm(row.priorMinute) : '') }
+    case 'anchorSource': return rawSlots.length ? 'learned' : (row.priorMinute !== undefined ? 'prior' : 'none')
+    case 'minsToJump': case 'minsToAnchor': {
+      if (!slots.length) return -1
+      const mod = Math.floor(evalNowMs(ctx) / 60000) % 1440
+      return Math.min(...slots.map((s) => (s.minuteOfDay - mod + 1440) % 1440))
+    }
+    case 'minsSinceJump': {
+      if (!slots.length) return -1
+      const mod = Math.floor(evalNowMs(ctx) / 60000) % 1440
+      return Math.min(...slots.map((s) => (mod - s.minuteOfDay + 1440) % 1440))
+    }
+    case 'safe': {
+      const mins = args[0]
+      if (typeof mins !== 'number' || !Number.isFinite(mins) || mins < 0) throw new MslRuntimeError(`otc.safe(mins) needs the trade's expiry in minutes as a number`)
+      if (!slots.length) return true
+      const mod = Math.floor(evalNowMs(ctx) / 60000) % 1440
+      return !slots.some((s) => {
+        const inJumpBar = (mod - s.minuteOfDay + 1440) % 1440 < OTC_JUMP_BAR_MIN // the jump bar is happening NOW
+        const to = (s.minuteOfDay - mod + 1440) % 1440
+        return inJumpBar || (to > 0 && to <= Math.round(mins)) // an expiry at now+mins lands on/inside the jump minute
+      })
+    }
+    case 'state': {
+      if (!slots.length) return 'unknown'
+      const mod = Math.floor(evalNowMs(ctx) / 60000) % 1440
+      const since = Math.min(...slots.map((s) => (mod - s.minuteOfDay + 1440) % 1440))
+      const to = Math.min(...slots.map((s) => (s.minuteOfDay - mod + 1440) % 1440))
+      if (since < OTC_JUMP_BAR_MIN) return 'jump' // inside the re-anchor bar itself: direction is a coin flip
+      if (to <= OTC_JUMP_BAR_MIN) return 'blackout' // [M-5, M): the measured ~300s feed silence before the jump bar
+      if (to <= OTC_ANCHOR_WINDOW_MIN) return 'pre' // [M-15, M-5): last clean window - keep expiries shorter than minsToAnchor - 5
+      return 'open'
+    }
+    case 'noTrade': return otcMethod('state', args, ctx) === 'jump' || otcMethod('state', args, ctx) === 'blackout' || otcMethod('state', args, ctx) === 'pre'
+    default: throw new MslRuntimeError(`unknown otc method "otc.${name}(...)" - ${USE}`)
+  }
+}
+
 let binanceReader: BinanceReader | null = null
 export function setBinanceReader(r: BinanceReader | null): void { binanceReader = r }
 const BINANCE_LEAD_METHODS = new Set(['gap', 'leadMs', 'leadCorr', 'leadStable', 'leadOk'])
@@ -6864,6 +6959,12 @@ function evalExpr(e: Expr, env: Record<string, MslValue>, ctx: EvalEnv): MslValu
       if (e.obj.t === 'ident' && e.obj.name === 'otcfp' && !(e.obj.name in env)) {
         const args = e.args.map((a) => evalExpr(a, env, ctx))
         return otcfpMethod(e.name, args)
+      }
+      // `otc.state()` etc - the OTC anchor clock (plugins/otcwatch.ts reader): per-pair generator fingerprint + the daily re-anchor schedule
+      // (learned slots, or the measured research prior while none is learned yet) - so a script can trade AROUND the pair's anchor. See otcMethod.
+      if (e.obj.t === 'ident' && e.obj.name === 'otc' && !(e.obj.name in env)) {
+        const args = e.args.map((a) => evalExpr(a, env, ctx))
+        return otcMethod(e.name, args, ctx)
       }
       // `tickfp.poc(...)` etc - the 'tickfootprint' chart type's own engine
       // (tickdesk.ts#computeTickFootprint), same omni-trader-only contract

@@ -126,14 +126,15 @@ export function jumpSchedule(c: Candle[], opts: { jumpSigma?: number; minDays?: 
   return { slots, jumps: d.jumps, spanDays }
 }
 
-/** does any recurring jump fall inside [startSec, endSec] (epoch s) widened by marginSec each side? Returns the first slot hit with its UTC time. */
-export function jumpInWindow(slots: JumpSlot[], startSec: number, endSec: number, marginSec = 0): { slot: JumpSlot; at: number } | null {
+/** does any recurring jump fall inside [startSec, endSec] (epoch s) widened by marginSec each side? Returns the first slot hit with its UTC time.
+ * spanSec = how long the jump bar stays exposed (60s on a 1m feed, 300s on the 5m feed otcwatch reads - the jump lands inside the bar that OPENS at minuteOfDay). */
+export function jumpInWindow(slots: JumpSlot[], startSec: number, endSec: number, marginSec = 0, spanSec = 60): { slot: JumpSlot; at: number } | null {
   const a = startSec - marginSec, b = endSec + marginSec
   const day0 = Math.floor(a / 86400) - 1, day1 = Math.floor(b / 86400) + 1
   for (let day = day0; day <= day1; day++) for (const s of slots) {
     const t = day * 86400 + s.minuteOfDay * 60
-    // the jump bar OPENS at minuteOfDay and the jump lands inside it, so the exposed span is [open, open + 60s)
-    if (t + 60 >= a && t <= b) return { slot: s, at: t }
+    // the jump bar OPENS at minuteOfDay and the jump lands inside it, so the exposed span is [open, open + spanSec)
+    if (t + spanSec >= a && t <= b) return { slot: s, at: t }
   }
   return null
 }

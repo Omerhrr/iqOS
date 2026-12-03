@@ -1,0 +1,42 @@
+# OTC ANCHOR CLOCK - trade AROUND the re-anchor, never through it.
+# Research (Dec 2026, 24+ days of harvested candles, 275 anchor events on 11 exotic pairs + probes of the iqOS pairs):
+#   * every OTC pair re-anchors ONCE A DAY at a FIXED wall-clock minute (100% of events; zero drift). otc.anchorMinute() reads it.
+#   * the feed goes dark ~300s before the jump bar (blackout), the jump direction is a COIN FLIP, and the path gives zero warning
+#     (every candle around the anchor is <= 0.9 sigma, then the jump itself is ~31 sigma). So the clock is perfectly predictable
+#     in TIME and in NOTHING else: use it to keep expiries clear, never to pick direction.
+# Window map (M = otc.anchorMinute(), jump-bar open, UTC):  open ... M-15 | pre [M-15, M-5) | blackout [M-5, M) | jump [M, M+5) | open ...
+#
+# HOW TO USE THE CLOCK (honest versions):
+#   1. GUARD: `otc.noTrade() == false` - never hold an entry whose expiry reaches the pre/blackout/jump window. This is the one hard edge.
+#   2. EXPIRY: cap the trade's expiry so it settles BEFORE the next anchor - `expiry = max(1, min(12, otc.minsToAnchor() - 7))`.
+#   3. CONFIRM THE PAIR: `otc.ok() and otc.verdict() == "generator-like"` - only trade pairs the fingerprint confirms are generator-like
+#      (kurtosis normal, no autocorrelation, no vol clustering, no gaps). A "market-like" verdict means the feed is behaving like a real
+#      market and the anchor model may not hold for it.
+#   4. SIZE BY VOL: `otc.volPct()` is the pair's annualized vol (pegged SAR ~1-2%, majors ~20-70%, managed exotics higher) - keep stakes
+#      small on high-vol pairs; same stake ≠ same risk across the fleet.
+# There is NO direction edge anywhere on a confirmed generator pair (settled 52.5% +/- 2.7% over n=1313 direction trades) - the SIGNAL
+# below is a placeholder for YOUR edge; the clock's job is to make sure it never settles through a re-anchor.
+
+# ---- your signal (placeholder: a plain EMA cross - replace with your own edge) ----
+let bull = ind.ma("ema", 9).crossed("up", ind.ma("ema", 21))
+let bear = ind.ma("ema", 9).crossed("down", ind.ma("ema", 21))
+
+# ---- the anchor-clock guard (this is the research) ----
+let pairOk  = otc.ok() and otc.verdict() == "generator-like"   # fingerprint confirms the generator model on THIS pair
+let clear   = otc.noTrade() == false                            # not inside pre/blackout/jump
+let safeExp = otc.safe(12)                                      # a 12-min expiry from now would NOT land on the jump minute
+
+let allowed = pairOk and clear and safeExp
+
+call when bull and allowed
+put  when bear and allowed
+
+# settle BEFORE the next anchor, always: minsToAnchor - 7 leaves the blackout (5) plus one candle of margin
+expiry = max(1, min(12, otc.minsToAnchor() - 7))
+confidence = 60
+
+# REMINDERS
+# * /otc_clock in the kernel shows every pair's anchor minute, state and countdown (Lagos = UTC+1).
+# * otc.anchorSource() says "learned" (jumpSchedule has seen >= minDays on THIS pair - trust it) or "prior"
+#   (the measured research table - correct, but let it learn: a prior is only a stopgap).
+# * The execution jump gate blocks entries whose expiry spans a learned jump anyway - this script just refuses earlier and cleaner.

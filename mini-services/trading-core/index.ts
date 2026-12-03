@@ -41,6 +41,7 @@ import { watchdogPlugin, WatchdogService, type WatchdogConfig } from './src/plug
 import { adaptivePlugin, AdaptiveService, type AdaptiveConfig } from './src/plugins/adaptive'
 import { otcGuardPlugin, OtcGuardService, type OtcDefenseReport } from './src/plugins/otcguard'
 import { otcFootprintPlugin, OtcFootprintService } from './src/plugins/otcfootprint'
+import { otcWatchPlugin, OtcWatchService } from './src/plugins/otcwatch'
 import { chartSignalsPlugin, ChartSignalsService } from './src/plugins/chartsignals'
 import { leadLagScanPlugin, LeadLagScanService } from './src/plugins/leadlagscan'
 import { leadLagBoardPlugin, LeadLagBoardService } from './src/plugins/leadlagboard'
@@ -331,6 +332,9 @@ kernel.register(watchdogPlugin)
 kernel.register(adaptivePlugin)
 kernel.register(otcGuardPlugin)
 kernel.register(otcFootprintPlugin)
+// OTC anchor clock: the plugin existed but was never registered (the otc.* MSL readers and the execution jump gate were silently dead). Registering it lights up:
+// the per-pair generator fingerprint, the learned daily re-anchor schedule (+ the measured research prior), `otc.*` in MSL, and execution.ts's jump gate.
+kernel.register(otcWatchPlugin)
 kernel.register(chartSignalsPlugin)
 kernel.register(leadLagScanPlugin)
 kernel.register(leadLagBoardPlugin)
@@ -1706,6 +1710,21 @@ const httpServer = createServer(async (req, res) => {
         const asset = q.get('asset') ?? market.activeAsset
         const strategyKey = q.get('strategy') ?? 'confluence-core'
         return json(200, { ok: true, ...guard.statusFor(asset, strategyKey) })
+      }
+
+      // ---------- OTC anchor clock: per-pair fingerprint + daily re-anchor schedule + live window state ----------
+      // The research (Dec 2026): every OTC pair re-anchors ONCE A DAY at a fixed UTC minute (jump-bar open; feed dark the ~300s before it). The
+      // clock is perfectly predictable in TIME and nothing else - the jump direction is a coin flip - so trade AROUND the anchor, never through it.
+      //   /otc_clock?asset=EURUSD-OTC  one pair's full row (fingerprint, learned slots + measured prior, state, minsToAnchor)
+      //   /otc_clock                   every open OTC pair's clock, compact
+      if (path === '/otc_clock') {
+        const watch = kernel.context().use<OtcWatchService>('otcwatch')
+        const asset = q.get('asset')
+        if (asset) return json(200, { ok: true, ...watch.read(asset, q.get('force') === '1') })
+        const rows = watch.board().map((r) => ({ asset: r.asset, ok: r.ok, verdict: r.fingerprint?.verdict ?? null, score: r.fingerprint?.generatorScore ?? null,
+          annVolPct: r.fingerprint?.annVolPct ?? null, anchorMinute: r.anchorMinute ?? null, anchorSource: r.anchorSource ?? 'none',
+          slotDays: r.slots[0]?.days ?? 0, slotAbsPct: r.slots[0]?.meanAbsPct ?? null, state: r.state ?? 'unknown', minsToAnchor: r.minsToAnchor ?? -1 }))
+        return json(200, { ok: true, pairs: rows, note: 'state = open | pre (M-15..M-5) | blackout (M-5..M, feed dark) | jump (M..M+5, coin flip) | unknown - M = jump-bar open minute UTC; Lagos = UTC+1' })
       }
 
       if (path === '/otc_verdicts') {
