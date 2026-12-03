@@ -1,0 +1,38 @@
+# REAL-MARKET CLOCK - trade AROUND the mechanical schedule, lean INTO the hot session.
+# Research (Dec 2026, ~52 days of 5m candles on 3 real (volume>0) IQ instruments, scripts/iq_realclock.py):
+#   * real markets also run on a time schedule, but the events are STRUCTURAL, not generator-anchored:
+#       - a DAILY maintenance break: the feed goes dark ~10 min before the daily close (21:00 UTC in DST / 22:00 UTC in winter),
+#         every single day, exact minute - the real-market cousin of the OTC blackout.
+#       - a WEEKLY closure: exactly 49.2h dark, Fri ~21:55 UTC -> Sun ~22:00 UTC.
+#       - a SESSION vol curve: london 06-12 UTC and newyork 12-17 UTC run ~1.5-2.9x robust sigma; 17-23 UTC decays to ~0.5x.
+#       - a fixed DATA minute: 8:30 ET (13:30 UTC winter / 12:30 UTC summer) shows recurring fixed-minute bursts up to ~9.7x sigma -
+#         but it only carries a shock on days a release actually lands (calendar), and unlike the OTC jump it BUILDS UP before it hits
+#         (vol clustering), so it is not a clean coin-flip wall.
+#   * unlike otc.* (live only), clock.* is pure time math off the evaluated bar - it works in BACKTESTS too.
+#
+# HOW TO USE THE CLOCK:
+#   1. GUARD: `clock.safe(15)` - never open a trade whose expiry reaches the daily maintenance break or the weekly closure.
+#   2. SESSION FILTER: trade signals only in the hot sessions (`clock.session() == "london" or clock.session() == "newyork"`),
+#      or deliberately scalp the dead session ONLY if your edge is mean-reversion (vol is half).
+#   3. DATA MINUTE: either stand aside `clock.usData()` or treat it as an event bar with reduced size - the minute is mechanical,
+#      the shock is not guaranteed.
+#   4. CLOCK MATH: `clock.minuteOfDay()`, `clock.hour()`, `clock.dow()`, `clock.utc()`, `clock.minsToMaintenance()`,
+#      `clock.minsToWeekend()` let a strategy express any schedule rule (e.g. trade only 07:00-11:00 UTC).
+
+# ---- your signal (placeholder: a plain EMA cross - replace with your own edge) ----
+let bull = ind.ma("ema", 9).crossed("up", ind.ma("ema", 21))
+let bear = ind.ma("ema", 9).crossed("down", ind.ma("ema", 21))
+
+# ---- the real-market clock guard (this is the research) ----
+let clockOk  = clock.safe(15) and not clock.usData()      # entry horizon clear of maintenance/weekend, not the 8:30 ET bar
+let sessionOk = clock.session() == "london" or clock.session() == "newyork"   # trade where vol lives
+
+# ---- combine: your edge x the clock ----
+call when bull and clockOk and sessionOk
+put when bear and clockOk and sessionOk
+
+# notes
+#   - clock.safe(15) blocks the ~10 min pre-close dark window and the 49.2h weekend closure; raise the number to also keep
+#     expiry margins (safe(30) keeps 30 min clear).
+#   - clock.* works for ANY instrument on a wall-clock schedule; for OTC pairs prefer otc.noTrade(), whose window is the
+#     per-pair measured anchor, not the global maintenance break.

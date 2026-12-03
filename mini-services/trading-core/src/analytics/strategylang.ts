@@ -3568,6 +3568,42 @@ function timingMethod(name: string, args: MslValue[], ctx: EvalEnv): MslValue {
     default: throw new MslRuntimeError(`unknown timing method "timing.${name}(...)" - use hold/sage/sageState/sageWhy/sageClass/sageDip/sageText/limit/limitState/limitWhy/limitKind/limitLevel/limitClass/limitText/state/why/waited/left/move/barAge/barLeft/lag/second/minute/hour/dow`)
   }
 }
+/** `clock.*` - REAL-MARKET TIME SCHEDULE (measured, research-backed): deterministic off the evaluated
+ * bar's UTC time, so it works in live evaluations AND candle backtests (unlike `otc.*`, which is live only).
+ *   clock.utc() "HH:MM" UTC      clock.minuteOfDay() 0-1439     clock.hour() 0-23     clock.dow() 0=Sun..6
+ *   clock.weekend() BOOLEAN - inside the weekly closure (measured: exactly 49.2h dark, Fri ~21:55 UTC -> Sun ~22:00 UTC; DST shifts it)
+ *   clock.maintenance() BOOLEAN - inside the daily FX maintenance break (measured: the feed goes dark ~10 min before the daily close, 21:00 UTC EDT / 22:00 UTC EST; the OTC blackout's real-market cousin)
+ *   clock.minsToMaintenance() minutes until the next daily break (0 = inside it)      clock.minsToWeekend() minutes until the weekly closure
+ *   clock.safe(mins) BOOLEAN - no maintenance and no weekend in the next `mins` minutes (the real-market version of otc.safe())
+ *   clock.session() "asia"|"london"|"newyork"|"dead" - from the measured hour-of-day vol curve (london 06-12 UTC and newyork 12-17 UTC run ~1.5-2.9x robust sigma; 17-23 UTC decays to ~0.5x)
+ *   clock.usData() BOOLEAN - inside the fixed 8:30 ET US data bar (13:30 UTC winter / 12:30 UTC summer; measured: recurring fixed-minute bursts, up to ~9.7x sigma). The minute is mechanical; whether a release actually lands on a given day follows the calendar.
+ * All reads are pure time math: no reader, no fail-closed conditions. */
+function clockMethod(name: string, args: MslValue[], ctx: EvalEnv): MslValue {
+  // anchor to the EVALUATED BAR's time (deterministic in backtests; live this is the forming bar), wall clock only as a fallback
+  const s = ctx.series
+  const nowMs = s?.time?.length ? (s.time[s.time.length - 1] + barSpacingSec(s)) * 1000 : evalNowMs(ctx)
+  const d = new Date(nowMs)
+  const mod = d.getUTCHours() * 60 + d.getUTCMinutes()
+  const dow = d.getUTCDay()
+  const isEDT = (dt: Date): boolean => { const m = dt.getUTCMonth() + 1; return m >= 4 && m <= 10 } // coarse DST rule (Apr-Oct); the daily close is 21:00 UTC EDT / 22:00 UTC EST
+  const dailyCloseMin = (): number => isEDT(d) ? 21 * 60 : 22 * 60
+  const minsTo = (target: number): number => { let x = target - mod; if (x < 0) x += 1440; return x }
+  const nArg = (): number => { const n = args[0]; if (typeof n !== 'number' || !Number.isFinite(n) || n < 0) throw new MslRuntimeError(`clock.${name}(mins) needs a non-negative number of minutes`); return n }
+  switch (name) {
+    case 'utc': return `${String(d.getUTCHours()).padStart(2, '0')}:${String(d.getUTCMinutes()).padStart(2, '0')}`
+    case 'minuteOfDay': return mod
+    case 'hour': return d.getUTCHours()
+    case 'dow': return dow
+    case 'weekend': return dow === 6 || (dow === 5 && mod >= dailyCloseMin() - 5) || (dow === 0 && mod < dailyCloseMin() + 5)
+    case 'maintenance': { const off = minsTo(dailyCloseMin()); return off === 0 || off <= 10 || off >= 1440 - 10 }
+    case 'minsToMaintenance': return minsTo(dailyCloseMin())
+    case 'minsToWeekend': { if (dow === 6 || dow === 0) return 0; if (dow === 5) return Math.max(0, dailyCloseMin() - 5 - mod); return minsTo(dailyCloseMin()) + (4 - dow) * 1440 }
+    case 'safe': { const n = nArg(); if (clockMethod('weekend', [], ctx)) return false; const toMaint = minsTo(dailyCloseMin()); if (toMaint <= n + 10 || toMaint >= 1440 - 10) return false; return true }
+    case 'session': { const h = d.getUTCHours(); if (h >= 6 && h < 12) return 'london'; if (h >= 12 && h < 17) return 'newyork'; if (h >= 17 && h < 23) return 'dead'; return 'asia' }
+    case 'usData': { const dataMin = isEDT(d) ? 12 * 60 + 30 : 13 * 60 + 30; return dow >= 1 && dow <= 5 && Math.abs(mod - dataMin) < 5 }
+    default: throw new MslRuntimeError(`unknown clock method "clock.${name}(...)" - use utc/minuteOfDay/hour/dow/weekend/maintenance/minsToMaintenance/minsToWeekend/safe(mins)/session/usData`)
+  }
+}
 function barSpacingSec(s: MslSeriesCtx): number {
   let sp = Infinity
   const t = s.time ?? []
@@ -6946,6 +6982,11 @@ function evalExpr(e: Expr, env: Record<string, MslValue>, ctx: EvalEnv): MslValu
       // `smt.bearish("GBPUSD")` - SMT divergence against a partner pair (see smtMethod above). The partner string is a plain argument, never a timeframe.
       if (e.obj.t === 'ident' && e.obj.name === 'otc' && !(e.obj.name in env)) {
         return otcMethod(e.name, e.args.map((a) => evalExpr(a, env, ctx)), ctx)
+      }
+      // `clock.session()` / `clock.safe(mins)` etc - the REAL-market time schedule (maintenance break, weekend closure,
+      // sessions, the 8:30 ET US data minute). Pure time math off the evaluated bar: works in backtests too. See clockMethod.
+      if (e.obj.t === 'ident' && e.obj.name === 'clock' && !(e.obj.name in env)) {
+        return clockMethod(e.name, e.args.map((a) => evalExpr(a, env, ctx)), ctx)
       }
       if (e.obj.t === 'ident' && e.obj.name === 'xp' && !(e.obj.name in env)) {
         return xpMethod(e.name, e.args.map((a) => evalExpr(a, env, ctx)), ctx)
