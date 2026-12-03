@@ -4833,63 +4833,6 @@ function xpMethod(name: string, args: MslValue[], ctx: EvalEnv): MslValue {
   }
 }
 
-/** `otc.*` - OTC GENERATOR FINGERPRINT + recurring daily JUMP schedule of THIS pair (plugins/otcwatch.ts, from ~7 days of 5m history, whatever the panel timeframe).
- *   otc.ok()  BOOLEAN - enough history to read            otc.verdict() STRING "generator-like" | "mixed" | "market-like"    otc.score() 0-5 generator properties that hold
- *   otc.kurt() kurtosis (normal 3)   otc.acf() lag-1 autocorrelation   otc.absAcf() lag-1 |return| autocorrelation (vol clustering)   otc.vr(4|8|16) variance ratio (1 = random walk)
- *   otc.vol() annualised vol %   otc.gaps() % of time gaps (real markets close)   otc.flat() % unchanged bars   otc.jumps() jump bars seen   otc.slots() recurring daily jump times
- *   otc.slotTime(i) "HH:MM" UTC   otc.slotDays(i)   otc.slotPct(i) mean signed % move   otc.slotAbs(i) mean absolute % move   otc.slotUp(i) share of up jumps 0-1   (i = 1..slots)
- *   otc.minsToJump() minutes until the next recurring jump (-1 = none known)   otc.minsSinceJump()   otc.safe(mins) BOOLEAN - no recurring jump in the next `mins` minutes
- * Live only (panels, traders); fails closed in backtests. Descriptive: a recurring jump is a random-sign shock, not a signal. */
-let otcReader: ((asset: string) => { ok: boolean; fingerprint: any; slots: any[]; jumpCount: number } | undefined) | null = null
-export function setOtcReader(fn: typeof otcReader): void { otcReader = fn }
-function otcMethod(name: string, args: MslValue[], ctx: EvalEnv): MslValue {
-  const s = requireSeries(ctx, undefined)
-  if (!otcReader) throw new MslRuntimeError('otc.*() is live only (it reads the kernel\'s OTC watch), not available in backtests')
-  if (!s.asset) throw new MslRuntimeError('otc.*() needs the evaluated pair, which this evaluation context does not carry')
-  const row = otcReader(s.asset)
-  const fp = row?.fingerprint
-  const slots: any[] = row?.slots ?? []
-  const idx = args.length ? Math.round(asNum(args[0])) : 1
-  const sl = slots[idx - 1]
-  const nowMod = () => Math.floor((Date.now() / 1000 % 86400) / 60)
-  const toNext = () => { if (!slots.length) return -1; let best = Infinity; for (const x of slots) { let d = x.minuteOfDay - nowMod(); if (d < 0) d += 1440; best = Math.min(best, d) } return best }
-  const sinceLast = () => { if (!slots.length) return -1; let best = Infinity; for (const x of slots) { let d = nowMod() - x.minuteOfDay; if (d < 0) d += 1440; best = Math.min(best, d) } return best }
-  switch (name) {
-    case 'ok': return !!row?.ok
-    case 'verdict': return fp ? fp.verdict : 'none'
-    case 'score': return fp ? fp.generatorScore : 0
-    case 'kurt': return fp ? fp.kurtosis : 0
-    case 'acf': return fp ? fp.acf1 : 0
-    case 'absAcf': return fp ? fp.absAcf1 : 0
-    case 'vr': { const k = args.length ? Math.round(asNum(args[0])) : 8; return fp ? (k <= 4 ? fp.vr4 : k <= 8 ? fp.vr8 : fp.vr16) : 1 }
-    case 'vol': return fp ? fp.annVolPct : 0
-    case 'gaps': return fp ? fp.gapPct : 0
-    case 'flat': return fp ? fp.flatPct : 0
-    case 'jumps': return row ? row.jumpCount : 0
-    case 'slots': return slots.length
-    case 'slotTime': return sl ? `${String(Math.floor(sl.minuteOfDay / 60)).padStart(2, '0')}:${String(sl.minuteOfDay % 60).padStart(2, '0')}` : ''
-    case 'slotDays': return sl ? sl.days : 0
-    case 'slotPct': return sl ? sl.meanPct : 0
-    case 'slotAbs': return sl ? sl.meanAbsPct : 0
-    case 'slotUp': return sl ? sl.upShare : 0
-    case 'minsToJump': return toNext()
-    case 'minsSinceJump': return sinceLast()
-    case 'safe': { const m = args.length ? asNum(args[0]) : 10; const t = toNext(); return t < 0 || t > m }
-    default:
-      throw new MslRuntimeError(`unknown otc method "otc.${name}(...)" - use ok/verdict/score/kurt/acf/absAcf/vr/vol/gaps/flat/jumps/slots/slotTime/slotDays/slotPct/slotAbs/slotUp/minsToJump/minsSinceJump/safe`)
-  }
-}
-
-/** `mmxm.*` - MARKET MAKER MODEL (buy / sell) lifecycle on this pair's closed candles (analytics/mslmmxm.ts): original CONSOLIDATION -> a sell-side
- * (buy-side) CURVE through the consolidation low (high) -> the smart-money REVERSAL (a close back through the last lower-high / higher-low = market
- * structure shift) -> the opposite curve back toward the consolidation. Causal (closed bars only), candle-derived, so it works live, in the traders and
- * in meta_strategy_backtest.
- *   ok()             60+ bars        model() STRING "buy"|"sell"|"none"        phase() 0 none, 2 curve done / awaiting reversal, 3 reversal just confirmed,
- *                                    4 reversal curve running, 5 target reached
- *   buy() / sell()   the model is in phase 3 or 4 (the entry window: reversal confirmed, target not yet reached, still on its side of the invalidation)
- *   progress()       0..1.5 of the way from the curve extreme to the target     target()  consolidation high (buy) / low (sell)
- *   invalidation()   the curve extreme (a new extreme beyond it voids the model) mss()     the reversal trigger level (last lower-high / higher-low)
- *   consolHigh() / consolLow()  the original consolidation range      sinceMss() / sinceExtreme()  bars       swept()  the curve's end also swept a prior low/high */
 const mmxmCache = new WeakMap<MslSeriesCtx, MmxmRead | null>()
 function mmxmMethod(name: string, args: MslValue[], ctx: EvalEnv, tf: string | undefined): MslValue {
   void args
