@@ -266,10 +266,12 @@ function applyPayoutRead(reads: Record<string, MslSourceRead>, payout: number | 
   return Object.keys(reads).filter((k) => !(k === 'payout' && payout !== undefined && payout > 0))
 }
 
+let btAsset: string | undefined
 function seriesUpTo(candles: Candle[], i: number, partners?: Record<string, Candle[]>): MslSeriesCtx {
   const slice = candles.slice(0, i + 1)
   const tNow = candles[i].time
   return {
+    asset: btAsset,
     partner: partners
       ? (asset: string): MslSeriesCtx | undefined => {
           const pc = partners[asset]
@@ -487,6 +489,8 @@ function winRateStdDev(rates: (number | null)[]): number | null {
 }
 
 export interface MslBacktestOpts {
+  /** the pair being tested - lets the pair-aware namespaces (otc.* time methods via the measured anchor prior) work in a backtest */
+  asset?: string
   /** only trade signals whose ENTRY time (bar open + `barSeconds`) falls on these weekdays / sessions / hours (same filter as Backtest Lab). Skipped signals are counted in `skippedByTime`, never traded. */
   timeFilter?: TimeFilter
   /** seconds per bar of `candles`; the entry time the time filter reads is the signal bar's open + this (its close). Omitted -> the open time itself. */
@@ -560,6 +564,7 @@ export interface MslScriptExpiry {
 }
 
 export function backtestMslScript(candles: Candle[], script: string, opts: MslBacktestOpts = {}): MslBacktestResult {
+  btAsset = opts.asset
   const expiryBars = Math.max(1, Math.round(opts.expiryBars ?? 3))
   const warmupBars = Math.max(1, Math.round(opts.warmupBars ?? 60))
   const minConfidence = Math.max(0, Math.min(100, opts.minConfidence ?? 0))
@@ -764,7 +769,7 @@ export function backtestMslScriptCrossAsset(
     if (assetFeeds?.[asset]) { tickFeed = assetFeeds[asset].ticks?.length ? assetFeeds[asset].ticks! : null; fastFeed = assetFeeds[asset].fast ?? null }
     const runId = baseRunId ?? `mslbacktest-xasset:${asset}:${Date.now()}:${Math.random().toString(36).slice(2)}:${i}`
     let result: MslBacktestResult
-    try { result = backtestMslScript(assetCandles[asset], script, { ...opts, runId }) } finally { tickFeed = savedTick; fastFeed = savedFast }
+    try { result = backtestMslScript(assetCandles[asset], script, { ...opts, runId, asset }) } finally { tickFeed = savedTick; fastFeed = savedFast }
     const tc = assetFeeds?.[asset] ? getBacktestTickCoverage() : undefined
     return { asset, result, ...(tc ? { tickCoverage: tc } : {}) }
   })

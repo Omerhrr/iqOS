@@ -58,11 +58,11 @@ describe('cnn in MSL', () => {
     clearCnnCache(); const t0 = Date.now(); const r = walk(mk(11, 900, 0.7)); console.log('planted', r, Date.now() - t0, 'ms')
     expect(r.w + r.l).toBeGreaterThan(40); expect(r.wr).toBeGreaterThan(0.58)
   })
-  test('on a pure random walk the honest gate keeps it near a coin flip', () => {
-    clearCnnCache(); let w = 0, l = 0
-    for (const sd of [21, 22, 23]) { clearCnnCache(); const r = walk(mk(sd, 900, 0)); w += r.w; l += r.l }
-    console.log('null', { w, l, wr: w / Math.max(1, w + l) })
-    if (w + l > 40) { expect(w / (w + l)).toBeGreaterThan(0.4); expect(w / (w + l)).toBeLessThan(0.6) }
+  test('on pure random walks the honest-gated trades stay within chance (statistical bound, not a fixed band)', () => {
+    let w = 0, l = 0
+    for (const sd of [21, 22, 23, 24, 25, 26]) { clearCnnCache(); const r = walk(mk(sd, 900, 0)); w += r.w; l += r.l }
+    const n = w + l, wr = w / Math.max(1, n); console.log('null', { w, l, wr })
+    if (n > 30) expect(Math.abs(wr - 0.5)).toBeLessThan(3 * 0.5 / Math.sqrt(n))
   })
   test('weights are reused between refits (age grows, no refit)', () => {
     clearCnnCache(); const pr = parseStrategyScript('let a = cnn.age()\ncall when a >= 0\nexpiry = 1\n'); if (!pr.ok) throw new Error('p')
@@ -96,5 +96,48 @@ describe('cnn examples', () => {
     for (let i = 300; i < 520; i++) { const o: any = run(pr.ast, c, i, { showWaiting: true }); if (o.error) throw new Error(o.error); if (o.panel && !o.panel.hide) rows++; if (o.direction !== 'none') fired++ }
     console.log(f, { rows, fired })
     if (f === 'cnn_panel.msl') expect(rows).toBeGreaterThan(50)
+  })
+})
+
+import { binomP, setCnnHistory, readCnn } from '../src/analytics/mslcnn'
+describe('cnn stats, modes and causality', () => {
+  test('binomP behaves like a one-sided coin-flip p-value', () => {
+    expect(binomP(25, 50)).toBeGreaterThan(0.4); expect(binomP(32, 50)).toBeLessThan(0.05); expect(binomP(27, 50)).toBeGreaterThan(0.2); expect(binomP(0, 0)).toBe(1)
+  })
+  test('deep and pooled modes train on stored history and a pooled model is shared across pairs', () => {
+    clearCnnCache()
+    const names = ["AAA", "BBB", "CCC", "DDD"]
+    const data: Record<string, any[]> = Object.fromEntries(names.map((nm, i) => [nm, mk(50 + i, 1500, 0.7)]))
+    let calls = 0
+    setCnnHistory({ candles: (a, sp, lim, until) => { calls++; const c = data[a]; if (!c) return null; const t = c.filter((k) => k.time <= until).slice(-lim); return { time: t.map((k) => k.time), open: t.map((k) => k.open), high: t.map((k) => k.high), low: t.map((k) => k.low), close: t.map((k) => k.close), volume: t.map((k) => k.volume) } }, peers: () => names })
+    try {
+      const pr = parseStrategyScript('let h = cnn.honest(1, 32, 10, 25, 2)\nlet v = cnn.valN(1, 32, 10, 25, 2)\nlet pv = cnn.pValue(1, 32, 10, 25, 2)\nlet e = cnn.ece(1, 32, 10, 25, 2)\ncall when cnn.dir(1, 32, 10, 25, 2) == 1\nconfidence = 60\nexpiry = 1\n'); if (!pr.ok) throw new Error((pr as any).error)
+      const runAs = (asset: string, i: number) => { const c = data[asset]; const sl = c.slice(Math.max(0, i - 239), i + 1); return evaluateStrategyScript(pr.ast, {}, undefined, { close: sl.map((k) => k.close), high: sl.map((k) => k.high), low: sl.map((k) => k.low), open: sl.map((k) => k.open), time: sl.map((k) => k.time), volume: sl.map((k) => k.volume), asset } as any, undefined, { nowMs: (sl[sl.length - 1].time + 61) * 1000 }, { keyPrefix: 'pl' + Math.random(), barTimeSec: sl[sl.length - 1].time }) as any }
+      for (const nm of names) { const o = runAs(nm, 1000); if (o.error) throw new Error(o.error) }
+      expect(calls).toBe(4) // ONE pooled fit (4 sources) served all four pairs
+    } finally { setCnnHistory(null) }
+  })
+  test('pooled held-out set is large and the planted structure is learned', () => {
+    clearCnnCache()
+    const names = ["AAA", "BBB", "CCC", "DDD"]
+    const data: Record<string, any[]> = Object.fromEntries(names.map((nm, i) => [nm, mk(60 + i, 1500, 0.7)]))
+    setCnnHistory({ candles: (a, sp, lim, until) => { const c = data[a]; if (!c) return null; const t = c.filter((k) => k.time <= until).slice(-lim); return { time: t.map((k) => k.time), open: t.map((k) => k.open), high: t.map((k) => k.high), low: t.map((k) => k.low), close: t.map((k) => k.close), volume: t.map((k) => k.volume) } }, peers: () => names })
+    try {
+      const c = data.AAA, sl = c.slice(1200 - 240, 1200)
+      const r = readCnn('AAA', { time: sl.map((k) => k.time), open: sl.map((k) => k.open), high: sl.map((k) => k.high), low: sl.map((k) => k.low), close: sl.map((k) => k.close), volume: sl.map((k) => k.volume) }, { horizon: 1, window: 32, epochs: 10, refit: 25, mode: 2 })!
+      console.log('pooled', { valN: r.fit.valN, valAcc: r.fit.valAcc, p: r.fit.pValue, ece: r.fit.ece, trainN: r.fit.trainN, models: r.fit.models.length })
+      expect(r.fit.valN).toBeGreaterThan(200); expect(r.fit.valAcc).toBeGreaterThan(0.6); expect(r.fit.pValue).toBeLessThan(0.001); expect(r.fit.models.length).toBe(3)
+    } finally { setCnnHistory(null) }
+  })
+  test('causal: bars after the evaluated bar in the stored history never change the answer', () => {
+    clearCnnCache()
+    const base = mk(70, 1500, 0.5), at = 1000
+    const mkProv = (garbage: boolean) => ({ candles: (a: string, sp: number, lim: number, until: number) => { const c = garbage ? base.map((k, i) => (i > at ? { ...k, close: k.close * 3, open: k.open * 3, high: k.high * 3, low: k.low * 3 } : k)) : base; const t = c.filter((k) => k.time <= until).slice(-lim); return { time: t.map((k) => k.time), open: t.map((k) => k.open), high: t.map((k) => k.high), low: t.map((k) => k.low), close: t.map((k) => k.close), volume: t.map((k) => k.volume) } }, peers: () => [] as string[] })
+    const sl = base.slice(at - 239, at + 1), own = { time: sl.map((k) => k.time), open: sl.map((k) => k.open), high: sl.map((k) => k.high), low: sl.map((k) => k.low), close: sl.map((k) => k.close), volume: sl.map((k) => k.volume) }
+    const cfg = { horizon: 1, window: 32, epochs: 8, refit: 25, mode: 1 }
+    setCnnHistory(mkProv(false)); const a = readCnn('X', own, cfg)!.prob
+    clearCnnCache(); setCnnHistory(mkProv(true)); const b = readCnn('X', own, cfg)!.prob
+    setCnnHistory(null)
+    expect(b).toBe(a)
   })
 })

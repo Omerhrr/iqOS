@@ -11,6 +11,9 @@ input wickRatio = 0.6 min 0.4 max 0.85 "Rejection: min wick / range"
 input engBody = 0.8 min 0.4 max 2 "Engulfing / star: min body (avg ranges)"
 input trendBars = 50 min 20 max 120 "Trend EMA length"
 input minScore = 55 min 45 max 80 "Min score to act"
+input cnnGate = false "Require the CNN to agree (and be proven on unseen bars)"
+input cnnMode = 1 min 0 max 2 "CNN mode: 0 basic, 1 deep history, 2 pooled across pairs"
+input cnnHorizon = 1 min 1 max 5 "CNN horizon (bars) - match your expiry"
 input showWaiting = false "Also show pairs with no signal"
 input expMin = 5 min 1 max 60 "Expiry (minutes)"
 input maxStale = 1 min 0 max 5 "Hide a row whose newest bar is more than this many bars late (stale feed)"
@@ -245,6 +248,20 @@ let conf = 0
 if dir != 0
   conf = clamp(best + max(agree - 1, 0) * 4, 40, 92)
 end
+
+# optional CNN CONFIRMATION: keep the pattern only when the in-language CNN (cnn.* - see cnn_edge.msl) agrees with it AND has proven itself on bars it never trained on
+let cnnDir = 0
+let cnnOk = false
+if cnnGate and dir != 0
+  if cnn.ok(cnnHorizon, 32, 10, 25, cnnMode)
+    cnnDir = cnn.dir(cnnHorizon, 32, 10, 25, cnnMode)
+    cnnOk = cnn.honest(cnnHorizon, 32, 10, 25, cnnMode)
+  end
+  if cnnOk == false or cnnDir != dir
+    dir = 0
+    conf = 0
+  end
+end
 if dir == 0 and showWaiting == false
   panel.hide()
 end
@@ -272,6 +289,7 @@ panel.group(grp, c, "Only counted where useful: at a lookback extreme, with the 
 panel.col("Pattern", state, "badge", c)
 panel.col("Score", conf, "int", c)
 panel.col("Confluence", agree, "int", c)
+panel.col("CNN", cnnDir, "dir")
 panel.col("Trend", trendTxt, "text", "muted")
 panel.col("Rejection", s1 * (d1 != 0), "int", "muted")
 panel.col("Engulfing", s2 * (d2 != 0), "int", "muted")

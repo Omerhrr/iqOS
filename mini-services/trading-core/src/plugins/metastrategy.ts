@@ -77,6 +77,7 @@ import {
 } from '../analytics/metastrategy'
 import { BUILTIN_TV_SPECS } from './builtinTvSpecs'
 import { binanceDataBlock, binanceReaderScope } from './binancefeed'
+import { setCnnHistory } from '../analytics/mslcnn'
 import { parseStrategyScript, evaluateStrategyScript, clearMslState, flattenStmts, listScriptInputs, sanitizeInputOverrides, type MslInputDecl, type MslInputValue, type MslEvalResult, type MslSourceRead, type MslSeriesCtx, type MslBarValue, type MslAst, setOtcFpReader, setRegimeBoardReader, setLlBoardReader, setPanelReader, getPanelReader, type RegimeBoardLookup, type MslPanelOut } from '../analytics/strategylang'
 import type { LeadLagBoardService } from './leadlagboard'
 import { getStrategy } from '../strategies/builtin'
@@ -866,6 +867,24 @@ export class MetaStrategyService {
     this.load()
     this.loadInputs()
     setMetaDefResolver((id) => this.asStrategyDef(id))
+    // `cnn.*` deep / pooled modes: the kernel's stored candles (up to `until`, so a replay of an older bar asks for the past) and a class-wide pool of peer pairs
+    setCnnHistory({
+      candles: (asset, sp, limit, until) => {
+        const tf = (ALL_TIMEFRAMES as readonly string[]).find((t) => TIMEFRAME_SECONDS[t as Timeframe] === sp) as Timeframe | undefined
+        if (!tf) return null
+        try {
+          const c = this.market.getCandlesDeep(asset, tf, 2200, true).filter((k) => k.time <= until).slice(-limit)
+          if (!c.length) return null
+          return { time: c.map((k) => k.time), open: c.map((k) => k.open), high: c.map((k) => k.high), low: c.map((k) => k.low), close: c.map((k) => k.close), volume: c.map((k) => k.volume ?? 0) }
+        } catch { return null }
+      },
+      peers: (asset, _sp, n) => {
+        const all = this.market.listAssets()
+        const me = all.find((a) => a.ticker === asset)
+        const otc = !!me?.otc
+        return all.filter((a) => a.open && !!a.otc === otc && (!me || a.category === me.category)).map((a) => a.ticker).sort().slice(0, n)
+      },
+    })
     const seeded = this.seedBuiltinExamples()
     ctx.log('meta-strategy', `meta-strategy library online (${this.specs.size} saved, +${seeded} builtin examples seeded this start, sources: ${META_CONDITION_SOURCES.join('/')})`)
   }

@@ -3,6 +3,7 @@
 #   Sweep reversal (stop run that closes back inside) / Star (3-bar reversal at an extreme) / Pullback (trend dip to the fast EMA that closes strongly).
 # Location and context are part of every pattern (an extreme of the lookback box, or the trend) and a pattern below `minScore` is dropped,
 # so a candle shape alone never fires. view = "all" acts on the strongest one; pick a single pattern to trade just that setup (and to optimise it).
+# cnnGate = true also demands that the CNN agrees and is proven on unseen bars (a confirmation filter, not a signal of its own).
 # Confidence = pattern score + 4 per extra pattern agreeing on the same side. HONESTY: candle-shape heuristics, no measured real-market edge - backtest first.
 input view = "all" options "all", "rejection", "engulfing", "inside-break", "sweep", "star", "pullback" "Pattern to read (all = strongest actionable one per pair)"
 input lookback = 20 min 8 max 60 "Extreme lookback (bars)"
@@ -12,6 +13,9 @@ input wickRatio = 0.6 min 0.4 max 0.85 "Rejection: min wick / range"
 input engBody = 0.8 min 0.4 max 2 "Engulfing / star: min body (avg ranges)"
 input trendBars = 50 min 20 max 120 "Trend EMA length"
 input minScore = 55 min 45 max 80 "Min score to act"
+input cnnGate = false "Require the CNN to agree (and be proven on unseen bars)"
+input cnnMode = 1 min 0 max 2 "CNN mode: 0 basic, 1 deep history, 2 pooled across pairs"
+input cnnHorizon = 1 min 1 max 5 "CNN horizon (bars) - match your expiry"
 
 let n = clamp(round(lookback), 8, 60)
 let tb = clamp(round(trendBars), 20, 120)
@@ -230,6 +234,20 @@ end
 let conf = 0
 if dir != 0
   conf = clamp(best + max(agree - 1, 0) * 4, 40, 92)
+end
+
+# optional CNN CONFIRMATION: keep the pattern only when the in-language CNN (cnn.* - see cnn_edge.msl) agrees with it AND has proven itself on bars it never trained on
+let cnnDir = 0
+let cnnOk = false
+if cnnGate and dir != 0
+  if cnn.ok(cnnHorizon, 32, 10, 25, cnnMode)
+    cnnDir = cnn.dir(cnnHorizon, 32, 10, 25, cnnMode)
+    cnnOk = cnn.honest(cnnHorizon, 32, 10, 25, cnnMode)
+  end
+  if cnnOk == false or cnnDir != dir
+    dir = 0
+    conf = 0
+  end
 end
 
 call when dir == 1

@@ -53,3 +53,16 @@ describe('stale feed guard', () => {
     expect(at((t + 300 * 5) * 1000).panel?.hide).toBe(true)
   })
 })
+describe('cnn confirmation gate', () => {
+  test('cnnGate on keeps a subset of the ungated signals and never adds one', () => {
+    const a = parseStrategyScript(load('price_action.msl')); if (!a.ok) throw new Error('parse')
+    let off = 0, on = 0, extra = 0
+    for (let i = 320; i < 700; i++) {
+      const x: any = run(a.ast, i); const y: any = run(a.ast, i, { cnnGate: true, cnnMode: 0 })
+      if (x.error) throw new Error(x.error); if (y.error) throw new Error(y.error)
+      if (x.direction !== 'none') off++
+      if (y.direction !== 'none') { on++; if (y.direction !== x.direction) extra++ }
+    }
+    console.log({ off, on, extra }); expect(extra).toBe(0); expect(on).toBeLessThanOrEqual(off)
+  })
+})

@@ -282,7 +282,9 @@ import { readMarket, readAdapt, MARKETMIND_MIN_BARS, type MarketRead, type Adapt
 import { readPowerProb, POWERPROB_MIN_BARS, type PowerProbRead } from './powerprob'
 import { MMXM_MIN_BARS, readMmxm, type MmxmRead } from './mslmmxm'
 import { PV_MIN_BARS, readPv, type PvRead } from './mslpv'
-import { CNN_DEFAULTS, cnnMinBars, readCnn, type CnnConfig, type CnnRead } from './mslcnn'
+import { anchorPrior } from './otcfinger'
+import { isUsDst, isWeekend, isMaintenance, minsToMaintenance, minsToWeekend, isClockSafe, clockSession, isHot, isUsDataWindow } from './marketclock'
+import { CNN_DEFAULTS, HONEST_MIN_N, HONEST_P, cnnMinBars, readCnn, type CnnConfig, type CnnRead } from './mslcnn'
 import {
   FIB_MIN_BARS, FIB_RATIOS, VOL_MIN_BARS, fibSwing, fibRetr, fibExt, fibPos, fibArc, fibTimeZone, readPivots, readVol, type FibSwing,
 } from './mslfib'
@@ -3585,29 +3587,26 @@ function timingMethod(name: string, args: MslValue[], ctx: EvalEnv): MslValue {
  *   clock.usData() BOOLEAN - inside the fixed 8:30 ET US data bar (13:30 UTC winter / 12:30 UTC summer; measured: recurring fixed-minute bursts, up to ~9.7x sigma). The minute is mechanical; whether a release actually lands on a given day follows the calendar.
  * All reads are pure time math: no reader, no fail-closed conditions. */
 function clockMethod(name: string, args: MslValue[], ctx: EvalEnv): MslValue {
-  // anchor to the EVALUATED BAR's time (deterministic in backtests; live this is the forming bar), wall clock only as a fallback
-  const s = ctx.series
-  const nowMs = s?.time?.length ? (s.time[s.time.length - 1] + barSpacingSec(s)) * 1000 : evalNowMs(ctx)
+  // anchored to the EVALUATED BAR's time (deterministic in backtests; live this is the forming bar), wall clock only as a fallback. All maths lives in marketclock.ts.
+  const nowMs = evalNowMs(ctx)
   const d = new Date(nowMs)
   const mod = d.getUTCHours() * 60 + d.getUTCMinutes()
-  const dow = d.getUTCDay()
-  const isEDT = (dt: Date): boolean => { const m = dt.getUTCMonth() + 1; return m >= 4 && m <= 10 } // coarse DST rule (Apr-Oct); the daily close is 21:00 UTC EDT / 22:00 UTC EST
-  const dailyCloseMin = (): number => isEDT(d) ? 21 * 60 : 22 * 60
-  const minsTo = (target: number): number => { let x = target - mod; if (x < 0) x += 1440; return x }
   const nArg = (): number => { const n = args[0]; if (typeof n !== 'number' || !Number.isFinite(n) || n < 0) throw new MslRuntimeError(`clock.${name}(mins) needs a non-negative number of minutes`); return n }
   switch (name) {
     case 'utc': return `${String(d.getUTCHours()).padStart(2, '0')}:${String(d.getUTCMinutes()).padStart(2, '0')}`
     case 'minuteOfDay': return mod
     case 'hour': return d.getUTCHours()
-    case 'dow': return dow
-    case 'weekend': return dow === 6 || (dow === 5 && mod >= dailyCloseMin() - 5) || (dow === 0 && mod < dailyCloseMin() + 5)
-    case 'maintenance': { const off = minsTo(dailyCloseMin()); return off === 0 || off <= 10 || off >= 1440 - 10 }
-    case 'minsToMaintenance': return minsTo(dailyCloseMin())
-    case 'minsToWeekend': { if (dow === 6 || dow === 0) return 0; if (dow === 5) return Math.max(0, dailyCloseMin() - 5 - mod); return minsTo(dailyCloseMin()) + (4 - dow) * 1440 }
-    case 'safe': { const n = nArg(); if (clockMethod('weekend', [], ctx)) return false; const toMaint = minsTo(dailyCloseMin()); if (toMaint <= n + 10 || toMaint >= 1440 - 10) return false; return true }
-    case 'session': { const h = d.getUTCHours(); if (h >= 6 && h < 12) return 'london'; if (h >= 12 && h < 17) return 'newyork'; if (h >= 17 && h < 23) return 'dead'; return 'asia' }
-    case 'usData': { const dataMin = isEDT(d) ? 12 * 60 + 30 : 13 * 60 + 30; return dow >= 1 && dow <= 5 && Math.abs(mod - dataMin) < 5 }
-    default: throw new MslRuntimeError(`unknown clock method "clock.${name}(...)" - use utc/minuteOfDay/hour/dow/weekend/maintenance/minsToMaintenance/minsToWeekend/safe(mins)/session/usData`)
+    case 'dow': return d.getUTCDay()
+    case 'weekend': return isWeekend(nowMs)
+    case 'maintenance': return isMaintenance(nowMs)
+    case 'minsToMaintenance': return minsToMaintenance(nowMs)
+    case 'minsToWeekend': return minsToWeekend(nowMs)
+    case 'safe': return isClockSafe(nowMs, nArg())
+    case 'session': return clockSession(nowMs)
+    case 'hot': return isHot(nowMs)
+    case 'dst': return isUsDst(nowMs)
+    case 'usData': return isUsDataWindow(nowMs)
+    default: throw new MslRuntimeError(`unknown clock method "clock.${name}(...)" - use utc/minuteOfDay/hour/dow/weekend/maintenance/minsToMaintenance/minsToWeekend/safe(mins)/session/hot/dst/usData`)
   }
 }
 function barSpacingSec(s: MslSeriesCtx): number {
@@ -4650,25 +4649,27 @@ function pvMethod(name: string, args: MslValue[], ctx: EvalEnv, tf: string | und
   }
 }
 
-/** `cnn.*` - a small 1-D CONVOLUTIONAL NETWORK trained on this pair's own closed candles (analytics/mslcnn.ts: pure TypeScript, no framework, numpy-style conv/relu/maxpool/dense + Adam).
- * It reads the last `window` bars as 4 shape channels (return z-score, relative range, body/range, close position) and learns P(close[t+horizon] > close[t]).
- * CAUSAL + HONEST: trains only on samples whose label is already known, holds the newest 20% out (`valAcc` = accuracy on bars it never saw), re-fits from a fixed seed
- * every `refit` bars and reuses the weights in between. Candle-derived: works live, in panels, the traders AND the backtester (needs candle times; 60+ labelled samples).
- * EVERY method takes the same optional numbers first: (horizon 1-10 = 1, window 16-64 = 32, epochs 3-40 = 10, refit 5-100 bars = 25), e.g. `cnn.prob(3, 32)` = P(up) 3 bars ahead.
+/** `cnn.*` - a small 1-D CONVOLUTIONAL NETWORK trained on closed candles (analytics/mslcnn.ts: pure TypeScript, no framework, numpy-style conv/relu/maxpool/dense + Adam).
+ * It reads the last `window` bars as shape channels and learns P(close[t+horizon] > close[t]). CAUSAL + HONEST: trains only on settled samples, holds the newest 20% (by time) out,
+ * re-fits from fixed seeds every `refit` bars and reuses the weights in between. Candle-derived: works live, in panels, the traders AND the backtester (needs candle times).
+ * EVERY method takes the same optional numbers first: (horizon 1-10 = 1, window 16-64 = 32, epochs 3-40 = 10, refit 5-100 bars = 25, mode 0-2 = 0).
+ * MODE 0 basic = this pair's last ~240 bars, 4 channels, one net.   MODE 1 deep = this pair's stored history (up to 1200 bars), 8 channels (+ volume, hour, trend), an ensemble of 3 nets.
+ * MODE 2 pooled = deep + up to 7 peer pairs of the same class on the same timeframe, ONE shared model per timeframe (a panel fits once for the whole universe).
  *   ok()   enough history        prob(...) P(up), 0..1       dir(...) +1 if prob >= 0.55, -1 if <= 0.45, else 0       conf(...) 40..90 from |prob - 0.5|
- *   valAcc(...) held-out accuracy at the last fit   valN(...) held-out sample count   trainN(...) training samples   loss(...) final training loss
- *   age(...) bars since the last fit   honest(...) true when valN >= 30 AND valAcc >= 0.55 (the net beat a coin on bars it never trained on)
- * A tiny net on a few hundred bars is a high-variance PATTERN FITTER: on random data valAcc sits near 50% and honest() is rarely true. Gate on honest(), then Walk-Forward it. */
+ *   valAcc(...) held-out accuracy at the last fit   valN(...) held-out count   pValue(...) chance of that accuracy on a coin flip (one-sided)   ece(...) held-out calibration error (0 = "60% up" means 60%)
+ *   trainN(...) training samples   loss(...) final training loss   age(...) bars since the last fit
+ *   honest(...) true when valN >= 30 AND pValue <= 0.05 - the net beat a coin on bars it never trained on, by more than luck usually allows   calibrated(...) true when ece <= 0.10
+ * A small net is a high-variance PATTERN FITTER: the honest gate still passes ~5% of the time on pure noise (and more when you scan many pairs), so confirm in Walk-Forward. Modes 1-2 give
+ * a far larger held-out set (hundreds of bars), which is what makes the gate meaningful. */
 function cnnMethod(name: string, args: MslValue[], ctx: EvalEnv, tf: string | undefined): MslValue {
   const s = requireSeries(ctx, tf)
   const num = (i: number, d: number, lo: number, hi: number): number => { const v = args[i]; return typeof v === 'number' && Number.isFinite(v) ? Math.max(lo, Math.min(hi, Math.round(v))) : d }
-  const cfg: CnnConfig = { horizon: num(0, CNN_DEFAULTS.horizon, 1, 10), window: num(1, CNN_DEFAULTS.window, 16, 64), epochs: num(2, CNN_DEFAULTS.epochs, 3, 40), refit: num(3, CNN_DEFAULTS.refit, 5, 100) }
+  const cfg: CnnConfig = { horizon: num(0, CNN_DEFAULTS.horizon, 1, 10), window: num(1, CNN_DEFAULTS.window, 16, 64), epochs: num(2, CNN_DEFAULTS.epochs, 3, 40), refit: num(3, CNN_DEFAULTS.refit, 5, 100), mode: num(4, 0, 0, 2) }
   const n = s.close.length
   if (name === 'ok') return n >= cnnMinBars(cfg) && !!s.time && s.time.length === n
   if (!s.time || s.time.length !== n) throw new MslRuntimeError(`cnn.${name}() needs candle times, which are not available here`)
-  if (n < cnnMinBars(cfg)) throw new MslRuntimeError(`cnn.${name}() needs at least ${cnnMinBars(cfg)} closed bars for window ${cfg.window}, horizon ${cfg.horizon} - history is too thin`)
-  const sp = n > 1 ? s.time[n - 1] - s.time[n - 2] : 0
-  const r: CnnRead | null = readCnn(`${s.asset ?? ''}|${sp}`, { time: s.time, open: s.open, high: s.high, low: s.low, close: s.close }, cfg)
+  if (n < cnnMinBars(cfg)) throw new MslRuntimeError(`cnn.${name}() needs at least ${cnnMinBars(cfg)} closed bars for window ${cfg.window}, horizon ${cfg.horizon}, mode ${cfg.mode} - history is too thin`)
+  const r: CnnRead | null = readCnn(s.asset ?? '', { time: s.time, open: s.open, high: s.high, low: s.low, close: s.close, volume: s.volume }, cfg)
   if (!r) throw new MslRuntimeError(`cnn.${name}() could not train - fewer than 50 usable samples (flat prices?)`)
   switch (name) {
     case 'prob': return r.prob
@@ -4676,11 +4677,14 @@ function cnnMethod(name: string, args: MslValue[], ctx: EvalEnv, tf: string | un
     case 'conf': return Math.max(40, Math.min(90, Math.round(50 + Math.abs(r.prob - 0.5) * 100)))
     case 'valAcc': return r.fit.valAcc
     case 'valN': return r.fit.valN
+    case 'pValue': return r.fit.pValue
+    case 'ece': return r.fit.ece
     case 'trainN': return r.fit.trainN
     case 'loss': return r.fit.loss
     case 'age': return r.age
-    case 'honest': return r.fit.valN >= 30 && r.fit.valAcc >= 0.55
-    default: throw new MslRuntimeError(`unknown cnn method "cnn.${name}(...)" - use ok/prob/dir/conf/valAcc/valN/trainN/loss/age/honest`)
+    case 'honest': return r.fit.valN >= HONEST_MIN_N && r.fit.pValue <= HONEST_P
+    case 'calibrated': return r.fit.ece <= 0.1
+    default: throw new MslRuntimeError(`unknown cnn method "cnn.${name}(...)" - use ok/prob/dir/conf/valAcc/valN/pValue/ece/trainN/loss/age/honest/calibrated`)
   }
 }
 
@@ -6656,11 +6660,16 @@ const otcHhmm = (minuteOfDay: number): string => `${pad2((minuteOfDay % 1440) / 
 function otcMethod(name: string, args: MslValue[], ctx: EvalEnv): MslValue {
   const USE = 'use ok/verdict/score/kurt/vr(n)/gaps/volPct/jumps/slots/slotTime(n)/slotDays(n)/slotUp(n)/slotPct(n)/anchorMinute/anchorSource/minsToJump/minsToAnchor/minsSinceJump/safe(mins)/state/noTrade'
   if (!(OTC_FP_METHODS.has(name) || name === 'ok' || name === 'vr' || name === 'jumps' || name === 'slots' || name === 'slotTime' || name === 'slotDays' || name === 'slotUp' || name === 'slotPct' || name === 'anchorMinute' || name === 'anchorSource' || name === 'minsToJump' || name === 'minsToAnchor' || name === 'minsSinceJump' || name === 'safe' || name === 'state' || name === 'noTrade')) throw new MslRuntimeError(`unknown otc method "otc.${name}(...)" - ${USE}`)
-  if (!otcReader) throw new MslRuntimeError(`otc.${name}() reads the live OTC anchor-clock service (plugins/otcwatch.ts), which is not available here (live only: the kernel process has it)`)
   const asset = ctx.series?.asset
   if (!asset) throw new MslRuntimeError(`otc.${name}() needs the evaluated pair (the reader is per-asset) - the caller built no series asset for this evaluation`)
-  const row = otcReader(asset)
-  if (!row) throw new MslRuntimeError(`otc.${name}() could not read the OTC watch row for ${asset} (no candle history yet?)`)
+  // live: the OTC watch service row. Elsewhere (backtests, no service): the measured anchor PRIOR still answers every TIME-based method; fingerprint/learned-slot methods need the service.
+  let row = otcReader ? otcReader(asset) : null
+  if (!row) {
+    const pm = anchorPrior(asset)
+    const timeOnly = name === 'anchorMinute' || name === 'anchorSource' || name === 'minsToJump' || name === 'minsToAnchor' || name === 'minsSinceJump' || name === 'safe' || name === 'state' || name === 'noTrade'
+    if (pm === undefined || !timeOnly) throw new MslRuntimeError(otcReader ? `otc.${name}() could not read the OTC watch row for ${asset} (no candle history yet?)` : `otc.${name}() reads the live OTC watch service (fingerprint / learned slots), not available here (backtest); only the time-based methods (anchorMinute/anchorSource/minsToAnchor/minsSinceJump/safe/state/noTrade) work from the measured prior, and only for pairs that have one`)
+    row = { ok: false, reason: 'no live OTC watch service - measured anchor prior only', fingerprint: null, slots: [], jumpCount: 0, priorMinute: pm } as unknown as NonNullable<ReturnType<NonNullable<typeof otcReader>>>
+  }
   const fp = row.fingerprint
   if (OTC_FP_METHODS.has(name) && (!row.ok || !fp)) throw new MslRuntimeError(`otc.${name}() needs a fingerprint for ${asset} - ${row.reason ?? 'not enough closed 5m bars yet'} - guard the call with otc.ok()`)
   const rawSlots = row.slots ?? []

@@ -12,7 +12,7 @@
 #
 # HOW TO USE THE CLOCK:
 #   1. GUARD: `clock.safe(15)` - never open a trade whose expiry reaches the daily maintenance break or the weekly closure.
-#   2. SESSION FILTER: trade signals only in the hot sessions (`clock.session() == "london" or clock.session() == "newyork"`),
+#   2. SESSION FILTER: trade signals only in the hot sessions (`clock.hot()`, 06-17 UTC),
 #      or deliberately scalp the dead session ONLY if your edge is mean-reversion (vol is half).
 #   3. DATA MINUTE: either stand aside `clock.usData()` or treat it as an event bar with reduced size - the minute is mechanical,
 #      the shock is not guaranteed.
@@ -25,7 +25,7 @@ let bear = ind.ma("ema", 9).crossed("down", ind.ma("ema", 21))
 
 # ---- the real-market clock guard (this is the research) ----
 let clockOk  = clock.safe(15) and not clock.usData()      # entry horizon clear of maintenance/weekend, not the 8:30 ET bar
-let sessionOk = clock.session() == "london" or clock.session() == "newyork"   # trade where vol lives
+let sessionOk = clock.hot()   # trade where vol lives
 
 # ---- combine: your edge x the clock ----
 call when bull and clockOk and sessionOk

@@ -7,7 +7,7 @@ const row = { ok: true, jumpCount: 6, fingerprint: { verdict: 'generator-like', 
 
 describe('otc.*', () => {
   test('fails closed with no reader, and without the evaluated pair', () => {
-    setOtcReader(null); expect(run('call when otc.ok()').error).toMatch(/live only/)
+    setOtcReader(null); expect(run('call when otc.ok()').error).toMatch(/not available here/)
     setOtcReader(() => row); expect(run('call when otc.ok()', null).error).toMatch(/needs the evaluated pair/)
   })
   test('readers return the fingerprint and slots', () => {

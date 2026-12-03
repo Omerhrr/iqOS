@@ -138,3 +138,15 @@ export function jumpInWindow(slots: JumpSlot[], startSec: number, endSec: number
   }
   return null
 }
+
+/** measured daily re-anchor minute (UTC minute-of-day) per OTC pair - a stopgap until jumpSchedule has learned the pair. Caveat: measured once in one DST regime; if the generator follows US time the minute shifts 60 min across the DST change, so the learned schedule must win once available. */
+export const ANCHOR_PRIORS: Record<string, number> = {
+  'EURUSD-OTC': 8 * 60 + 10, // 08:10 UTC (id 76, 4/4 events)
+  'GBPUSD-OTC': 1 * 60 + 10, // 01:10 UTC (id 1381, 4/4 events)
+  'USDCHF-OTC': 8 * 60 + 10, // 08:10 UTC (id 2131, 4/4 events)
+  'USDCAD-OTC': 8 * 60 + 10, // 08:10 UTC (id 2112, 4/4 events)
+  'AUDCAD-OTC': 8 * 60 + 10, // 08:10 UTC (id 86, 4/4 events)
+  'EURJPY-OTC': 8 * 60 + 10, // 08:10 UTC (id 2104, 4/4 events)
+  'GBPJPY-OTC': 8 * 60 + 10, // 08:10 UTC (id 2118, 4/4 events)
+}
+export function anchorPrior(asset: string): number | undefined { return ANCHOR_PRIORS[asset.toUpperCase()] }

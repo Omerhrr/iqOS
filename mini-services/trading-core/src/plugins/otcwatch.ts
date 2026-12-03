@@ -4,22 +4,10 @@
 //   * the JUMP GATE in ExecutionService.placeOrder - an OTC entry whose expiry window (+ margin) contains the pair's recurring jump is refused.
 // The gate does NOT predict anything: the jump is a random-sign shock the entry cannot be right about, so exposure to it is pure variance + a feed silence.
 //
-// MEASURED PRIORS (research probe Dec 2026, anonymous candles API, 1000x5m per pair, gap detector - jump-bar OPEN minute UTC, blackout exactly 300s
-// before it on every event; cross-checked against the 24-day exotic-fleet study: 275/275 anchors on the pair's fixed minute, zero drift): a prior is
-// only a STOPGAP until jumpSchedule has seen minDays of history for the pair - `otc.anchorSource()` says which one is governing. Pairs the probe could
-// not pin to a single id (USDJPY-OTC, EURGBP-OTC, NZDUSD-OTC candidates disagreed) deliberately carry no prior - they run learned-only.
-const ANCHOR_PRIORS: Record<string, number> = {
-  'EURUSD-OTC': 8 * 60 + 10, // 08:10 UTC (id 76, 4/4 events)
-  'GBPUSD-OTC': 1 * 60 + 10, // 01:10 UTC (id 1381, 4/4 events)
-  'USDCHF-OTC': 8 * 60 + 10, // 08:10 UTC (id 2131, 4/4 events)
-  'USDCAD-OTC': 8 * 60 + 10, // 08:10 UTC (id 2112, 4/4 events)
-  'AUDCAD-OTC': 8 * 60 + 10, // 08:10 UTC (id 86, 4/4 events)
-  'EURJPY-OTC': 8 * 60 + 10, // 08:10 UTC (id 2104, 4/4 events)
-  'GBPJPY-OTC': 8 * 60 + 10, // 08:10 UTC (id 2118, 4/4 events)
-}
+// MEASURED PRIORS live in analytics/otcfinger.ts (ANCHOR_PRIORS / anchorPrior) so the MSL otc.* clock works without this service too.
 import type { KernelContext, Plugin } from '../kernel'
 import { TIMEFRAME_SECONDS } from '../types'
-import { otcFingerprint, jumpSchedule, jumpInWindow, type OtcFingerprint, type JumpSlot } from '../analytics/otcfinger'
+import { otcFingerprint, jumpSchedule, jumpInWindow, anchorPrior, type OtcFingerprint, type JumpSlot } from '../analytics/otcfinger'
 import type { MarketDataService } from './market-data'
 import { setOtcReader } from '../analytics/strategylang'
 
@@ -71,15 +59,17 @@ export class OtcWatchService {
       row = { asset, ok: false, reason: String((e as Error).message ?? e).slice(0, 120), fingerprint: null, slots: [], jumpCount: 0, spanDays: 0, asOf: Date.now() }
     }
     // anchor-clock fields: learned slots win; the measured research prior covers a pair until jumpSchedule has seen minDays of history for it
-    const prior = ANCHOR_PRIORS[asset.toUpperCase()]
+    const prior = anchorPrior(asset)
     if (prior !== undefined) row.priorMinute = prior
-    const gov = row.slots.length ? row.slots[0] : (prior !== undefined ? { minuteOfDay: prior, days: 0 } : null)
+    // governing slot = the NEAREST upcoming of all learned slots (same rule as the MSL reader); the prior only when nothing is learned
     const mod = Math.floor(Date.now() / 60000) % 1440
-    const to = gov ? (gov.minuteOfDay - mod + 1440) % 1440 : -1
-    const since = gov ? (mod - gov.minuteOfDay + 1440) % 1440 : -1
-    row.anchorMinute = gov ? `${String(Math.floor(gov.minuteOfDay / 60)).padStart(2, '0')}:${String(gov.minuteOfDay % 60).padStart(2, '0')}` : undefined
+    const cand = row.slots.length ? row.slots.map((x) => x.minuteOfDay) : (prior !== undefined ? [prior] : [])
+    const to = cand.length ? Math.min(...cand.map((m) => (m - mod + 1440) % 1440)) : -1
+    const since = cand.length ? Math.min(...cand.map((m) => (mod - m + 1440) % 1440)) : -1
+    const govMin = cand.length ? cand.reduce((b, m) => ((m - mod + 1440) % 1440 < (b - mod + 1440) % 1440 ? m : b), cand[0]) : null
+    row.anchorMinute = govMin !== null ? `${String(Math.floor(govMin / 60)).padStart(2, '0')}:${String(govMin % 60).padStart(2, '0')}` : undefined
     row.anchorSource = row.slots.length ? 'learned' : (prior !== undefined ? 'prior' : 'none')
-    row.state = !gov ? 'unknown' : since < 5 ? 'jump' : to <= 5 ? 'blackout' : to <= 15 ? 'pre' : 'open'
+    row.state = !cand.length ? 'unknown' : since < 5 ? 'jump' : to <= 5 ? 'blackout' : to <= 15 ? 'pre' : 'open'
     row.minsToAnchor = to
     this.cache.set(asset, { at: Date.now(), row })
     return row
@@ -94,8 +84,9 @@ export class OtcWatchService {
     if (!this.config.gateEnabled || !this.isOtc(asset)) return { block: false }
     try {
       const row = this.read(asset)
-      if (!row.slots.length) return { block: false }
-      const hit = jumpInWindow(row.slots, startSec, startSec + Math.max(0, durSec), this.config.marginSec, 300)
+      const gateSlots = row.slots.length ? row.slots : (row.priorMinute !== undefined ? [{ minuteOfDay: row.priorMinute, days: 0, hits: 0, meanPct: 0, meanAbsPct: 0, upShare: 0.5, lastTs: 0 } as JumpSlot] : [])
+      if (!gateSlots.length) return { block: false }
+      const hit = jumpInWindow(gateSlots, startSec, startSec + Math.max(0, durSec), this.config.marginSec, 300)
       if (!hit) return { block: false }
       const hh = new Date(hit.at * 1000).toISOString().slice(11, 16)
       return { block: true, reason: `OTC jump gate: ${asset} re-anchors daily at ${hh} UTC (seen on ${hit.slot.days} days, avg ${hit.slot.meanAbsPct.toFixed(2)}%) and this trade's expiry spans it - a random-sign shock, skipped` }
