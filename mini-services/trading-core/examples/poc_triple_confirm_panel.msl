@@ -11,6 +11,7 @@ input periodSec = 1800 min 300 max 86400 "TPO bracket (seconds)"
 input showNear = true "Show 2-of-3 near-misses"
 input showWaiting = false "Also show pairs with 0-1 gates"
 input expMin = 5 min 1 max 60 "Expiry (minutes)"
+input maxAge = 2 min 0 max 30 "Hide a signal whose run began more than this many bars ago (30 = off)"
 input maxStale = 1 min 0 max 5 "Hide a row whose newest bar is more than this many bars late (stale feed)"
 panel.title("Triple Confirm - candle 3/3 + HA 3/3 + POC/IB break")
 panel.controls("tf", "source", "otc", "filter")
@@ -135,6 +136,13 @@ end
 if dir == 0 and gates < 2 and showWaiting == false
   hideRow = true
 end
+let runAge = -1
+if dir != 0
+  runAge = sig.started(8)
+  if runAge > maxAge
+    hideRow = true
+  end
+end
 if hideRow
   panel.hide()
 end
@@ -157,6 +165,7 @@ panel.col("HA dir", ha.dir, "dir")
 panel.col("TPO", tpoState, "text")
 panel.col("Price vs POC (%)", pocDist, "signed", "muted")
 panel.col("Past IB (x IB range)", ibBreak, "num", c)
+panel.col("Signal age (bars)", runAge, "int", "muted")
 panel.col("Confidence", conf, "int", c)
 panel.detail(join("Candle: ", candText, " (age ", cand.age, " bar(s)); Heikin Ashi: ", haText, " (age ", ha.age, "); TPO: ", tpoState, ". Gate 1 candle 3/3 = ", g1 == 1, ", gate 2 HA 3/3 agreeing = ", g2 == 1, ", gate 3 IB break on the pattern side = ", g3 == 1, "."))
 panel.sort(gates * 100 + conf)

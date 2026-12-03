@@ -282,6 +282,7 @@ import { readMarket, readAdapt, MARKETMIND_MIN_BARS, type MarketRead, type Adapt
 import { readPowerProb, POWERPROB_MIN_BARS, type PowerProbRead } from './powerprob'
 import { MMXM_MIN_BARS, readMmxm, type MmxmRead } from './mslmmxm'
 import { PV_MIN_BARS, readPv, type PvRead } from './mslpv'
+import { CNN_DEFAULTS, cnnMinBars, readCnn, type CnnConfig, type CnnRead } from './mslcnn'
 import {
   FIB_MIN_BARS, FIB_RATIOS, VOL_MIN_BARS, fibSwing, fibRetr, fibExt, fibPos, fibArc, fibTimeZone, readPivots, readVol, type FibSwing,
 } from './mslfib'
@@ -471,6 +472,11 @@ export interface MslSeriesCtx {
  * call is `(subExpr, env, ctx)` instead of three positional params that have
  * to be repeated correctly at every call site. */
 export interface EvalEnv {
+  /** `sig.*`: re-runs THIS script on the series with its newest j bars removed (null inside such a replay, where `sig.*` reads neutral) */
+  selfReplay?: (j: number) => { direction: 'call' | 'put' | 'none'; error?: string }
+  /** true while this evaluation IS a `sig.*` replay */
+  inReplay?: boolean
+  sigScan?: Map<number, { dirs: number[]; errors: number; firstError: string }>
   reads: Record<string, MslSourceRead>
   /** values for the script's `input` statements (a slot's edits); anything missing / invalid uses the script default */
   inputs?: Record<string, MslInputValue>
@@ -4644,6 +4650,82 @@ function pvMethod(name: string, args: MslValue[], ctx: EvalEnv, tf: string | und
   }
 }
 
+/** `cnn.*` - a small 1-D CONVOLUTIONAL NETWORK trained on this pair's own closed candles (analytics/mslcnn.ts: pure TypeScript, no framework, numpy-style conv/relu/maxpool/dense + Adam).
+ * It reads the last `window` bars as 4 shape channels (return z-score, relative range, body/range, close position) and learns P(close[t+horizon] > close[t]).
+ * CAUSAL + HONEST: trains only on samples whose label is already known, holds the newest 20% out (`valAcc` = accuracy on bars it never saw), re-fits from a fixed seed
+ * every `refit` bars and reuses the weights in between. Candle-derived: works live, in panels, the traders AND the backtester (needs candle times; 60+ labelled samples).
+ * EVERY method takes the same optional numbers first: (horizon 1-10 = 1, window 16-64 = 32, epochs 3-40 = 10, refit 5-100 bars = 25), e.g. `cnn.prob(3, 32)` = P(up) 3 bars ahead.
+ *   ok()   enough history        prob(...) P(up), 0..1       dir(...) +1 if prob >= 0.55, -1 if <= 0.45, else 0       conf(...) 40..90 from |prob - 0.5|
+ *   valAcc(...) held-out accuracy at the last fit   valN(...) held-out sample count   trainN(...) training samples   loss(...) final training loss
+ *   age(...) bars since the last fit   honest(...) true when valN >= 30 AND valAcc >= 0.55 (the net beat a coin on bars it never trained on)
+ * A tiny net on a few hundred bars is a high-variance PATTERN FITTER: on random data valAcc sits near 50% and honest() is rarely true. Gate on honest(), then Walk-Forward it. */
+function cnnMethod(name: string, args: MslValue[], ctx: EvalEnv, tf: string | undefined): MslValue {
+  const s = requireSeries(ctx, tf)
+  const num = (i: number, d: number, lo: number, hi: number): number => { const v = args[i]; return typeof v === 'number' && Number.isFinite(v) ? Math.max(lo, Math.min(hi, Math.round(v))) : d }
+  const cfg: CnnConfig = { horizon: num(0, CNN_DEFAULTS.horizon, 1, 10), window: num(1, CNN_DEFAULTS.window, 16, 64), epochs: num(2, CNN_DEFAULTS.epochs, 3, 40), refit: num(3, CNN_DEFAULTS.refit, 5, 100) }
+  const n = s.close.length
+  if (name === 'ok') return n >= cnnMinBars(cfg) && !!s.time && s.time.length === n
+  if (!s.time || s.time.length !== n) throw new MslRuntimeError(`cnn.${name}() needs candle times, which are not available here`)
+  if (n < cnnMinBars(cfg)) throw new MslRuntimeError(`cnn.${name}() needs at least ${cnnMinBars(cfg)} closed bars for window ${cfg.window}, horizon ${cfg.horizon} - history is too thin`)
+  const sp = n > 1 ? s.time[n - 1] - s.time[n - 2] : 0
+  const r: CnnRead | null = readCnn(`${s.asset ?? ''}|${sp}`, { time: s.time, open: s.open, high: s.high, low: s.low, close: s.close }, cfg)
+  if (!r) throw new MslRuntimeError(`cnn.${name}() could not train - fewer than 50 usable samples (flat prices?)`)
+  switch (name) {
+    case 'prob': return r.prob
+    case 'dir': return r.prob >= 0.55 ? 1 : r.prob <= 0.45 ? -1 : 0
+    case 'conf': return Math.max(40, Math.min(90, Math.round(50 + Math.abs(r.prob - 0.5) * 100)))
+    case 'valAcc': return r.fit.valAcc
+    case 'valN': return r.fit.valN
+    case 'trainN': return r.fit.trainN
+    case 'loss': return r.fit.loss
+    case 'age': return r.age
+    case 'honest': return r.fit.valN >= 30 && r.fit.valAcc >= 0.55
+    default: throw new MslRuntimeError(`unknown cnn method "cnn.${name}(...)" - use ok/prob/dir/conf/valAcc/valN/trainN/loss/age/honest`)
+  }
+}
+
+/** `sig.*` - HOW MANY BARS AGO did this script's own signal fire? The script is re-run on the series with its newest j bars removed (the same replay the backtester does), so
+ * a panel or strategy can demand a FRESH signal instead of acting on a pattern that is already several bars old.
+ *   started(k?) how long the CURRENT uninterrupted same-side signal has been on: 0 = it began on this bar, 3 = began 3 bars ago, -1 = no signal now (capped at k) - for patterns that keep firing several bars
+ *   age(k?)  bars since `call when` / `put when` last fired: 0 = on the newest closed bar, 99 = none within the last k bars (k 1-30, default 10)
+ *   callAge(k?) / putAge(k?)  the same for one side         dir(j?) the signal j bars ago: 1 call, -1 put, 0 none (j 0-30, default 0)
+ *   fresh(maxAge?, k?)  true when the signal fired within the last maxAge bars (default 1 = this bar or the one before)       count(k?)  how many of the last k+1 bars fired
+ * Inside the replay itself `sig.*` reads neutral (age 0, fresh true), so a script can gate on it - `call when raw and sig.age() <= 2` - and `sig.age()` then measures how old `raw` is.
+ * Works for CANDLE-DERIVED scripts (ind.*, ohlc, pat.*, smcx.*, cnn.* ...). Verdict sources, other timeframes, partner pairs, ticks and since()/streak() are not replayed - a script that
+ * uses them makes sig.* fail with the replay's own error rather than guess. Cost: k + 1 extra runs of the script, shared by every sig.* call in the same evaluation. */
+function sigMethod(name: string, args: MslValue[], ctx: EvalEnv): MslValue {
+  const num = (i: number, d: number, lo: number, hi: number): number => { const v = args[i]; return typeof v === 'number' && Number.isFinite(v) ? Math.max(lo, Math.min(hi, Math.round(v))) : d }
+  if (ctx.inReplay) {
+    switch (name) { case 'fresh': return true; case 'dir': case 'started': case 'age': case 'callAge': case 'putAge': case 'count': return 0; default: throw new MslRuntimeError(`unknown sig method "sig.${name}(...)" - use age/callAge/putAge/dir/started/fresh/count`) }
+  }
+  if (!['age', 'callAge', 'putAge', 'dir', 'started', 'fresh', 'count'].includes(name)) throw new MslRuntimeError(`unknown sig method "sig.${name}(...)" - use age/callAge/putAge/dir/started/fresh/count`)
+  if (!ctx.selfReplay) throw new MslRuntimeError(`sig.${name}() needs the evaluated series with candle times, which this context does not carry`)
+  const k = name === 'dir' ? num(0, 0, 0, 30) : name === 'fresh' ? Math.max(num(1, 10, 1, 30), num(0, 1, 0, 30)) : num(0, 10, 1, 30)
+  const kk = k
+  let scan = ctx.sigScan?.get(kk)
+  if (!scan) {
+    const dirs: number[] = []; let errors = 0; let firstError = ''
+    const maxJ = Math.min(kk, (ctx.series?.close.length ?? 0) - 60)
+    for (let j = 0; j <= Math.max(0, maxJ); j++) {
+      const r = ctx.selfReplay(j)
+      if (r.error) { errors++; if (!firstError) firstError = r.error; dirs.push(0) } else dirs.push(r.direction === 'call' ? 1 : r.direction === 'put' ? -1 : 0)
+    }
+    scan = { dirs, errors, firstError }
+    ;(ctx.sigScan ??= new Map()).set(kk, scan)
+  }
+  if (scan.errors === scan.dirs.length) throw new MslRuntimeError(`sig.${name}() cannot replay this script (it uses something that is not candle-derived, or the history is too thin): ${scan.firstError}`)
+  const first = (want: number): number => { for (let j = 0; j < scan!.dirs.length && j <= k; j++) { if (want === 0 ? scan!.dirs[j] !== 0 : scan!.dirs[j] === want) return j } return 99 }
+  switch (name) {
+    case 'age': return first(0)
+    case 'callAge': return first(1)
+    case 'putAge': return first(-1)
+    case 'dir': return scan.dirs[Math.min(k, scan.dirs.length - 1)] ?? 0
+    case 'started': { const d0 = scan.dirs[0]; if (!d0) return -1; let r = 0; while (r + 1 < scan.dirs.length && r + 1 <= k && scan.dirs[r + 1] === d0) r++; return r }
+    case 'fresh': return first(0) <= num(0, 1, 0, 30)
+    default: return scan.dirs.slice(0, k + 1).filter((d) => d !== 0).length
+  }
+}
+
 /** `smcx.*` - the three SMC CONTEXT concepts as candle-derived primitives (analytics/mslsmcx.ts): equal highs/lows pools, rejection blocks,
  * inducement. Works in meta_strategy_eval, the traders AND meta_strategy_backtest (unlike the bare `smc:<KIND>` verdict sources, which read
  * none in a backtest). Needs 60+ closed bars with real timestamps.
@@ -6979,6 +7061,16 @@ function evalExpr(e: Expr, env: Record<string, MslValue>, ctx: EvalEnv): MslValu
         const tf = args.length && typeof args[args.length - 1] === 'string' ? (args.pop() as string) : undefined
         return pvMethod(e.name, args, ctx, tf)
       }
+      // `cnn.prob()` / `cnn.dir()` / `cnn.honest()` - the in-language 1-D convolutional network (see cnnMethod above).
+      if (e.obj.t === 'ident' && e.obj.name === 'cnn' && !(e.obj.name in env)) {
+        const args = e.args.map((a) => evalExpr(a, env, ctx))
+        const tf = args.length && typeof args[args.length - 1] === 'string' ? (args.pop() as string) : undefined
+        return cnnMethod(e.name, args, ctx, tf)
+      }
+      // `sig.age()` / `sig.fresh(2)` - how many bars ago this script's own signal fired (see sigMethod above).
+      if (e.obj.t === 'ident' && e.obj.name === 'sig' && !(e.obj.name in env)) {
+        return sigMethod(e.name, e.args.map((a) => evalExpr(a, env, ctx)), ctx)
+      }
       // `smt.bearish("GBPUSD")` - SMT divergence against a partner pair (see smtMethod above). The partner string is a plain argument, never a timeframe.
       if (e.obj.t === 'ident' && e.obj.name === 'otc' && !(e.obj.name in env)) {
         return otcMethod(e.name, e.args.map((a) => evalExpr(a, env, ctx)), ctx)
@@ -8656,6 +8748,7 @@ export function evaluateStrategyScript(
   state?: { keyPrefix: string; barTimeSec?: number; spot?: number },
   managed?: { positions: MslPosView[] },
   inputs?: Record<string, MslInputValue>,
+  replay?: boolean,
 ): MslEvalResult {
   // configs is declared before ctx so ctx.configs can point at the SAME
   // object the 'configure' statement branch below mutates - a namespace
@@ -8675,6 +8768,18 @@ export function evaluateStrategyScript(
     barTimeSec: state?.barTimeSec,
     configs,
     inputs,
+  }
+  if (replay) ctx.inReplay = true
+  else if (series && series.time && series.time.length === series.close.length) {
+    // `sig.*`: re-run this very script j bars back. Only the candle-derived primitives replay faithfully: verdict `reads`, other timeframes, partner pairs, ticks and persisted state are NOT replayed (they would leak the present into the past), so a script that needs them errors in the replay and `sig.*` says so.
+    ctx.selfReplay = (j: number) => {
+      const keep = series.close.length - j
+      const cut = (a: number[]) => a.slice(0, keep)
+      const sub: MslSeriesCtx = { open: cut(series.open), high: cut(series.high), low: cut(series.low), close: cut(series.close), volume: cut(series.volume), time: cut(series.time!), asset: series.asset }
+      const sp = sub.time!.length > 1 ? sub.time![sub.time!.length - 1] - sub.time![sub.time!.length - 2] : 60
+      const r = evaluateStrategyScript(ast, {}, undefined, sub, undefined, { nowMs: (sub.time![sub.time!.length - 1] + sp) * 1000 }, undefined, undefined, inputs, true)
+      return { direction: r.direction, ...(r.error ? { error: r.error } : {}) }
+    }
   }
   const env: Record<string, MslValue> = {}
   const trace: string[] = []

@@ -1,0 +1,18 @@
+# CNN Edge - trade only when the in-language 1-D CNN has proven itself on bars it never trained on.
+# cnn.* (analytics/mslcnn.ts) is a small convolutional net written in plain TypeScript (no framework): it reads the last `window` bars as 4 shape channels
+# and learns P(close[t+horizon] > close[t]) from this pair's own closed candles. It trains ONLY on already-settled samples, holds the newest 20% out,
+# and re-fits every `refit` bars. cnn.honest() = held-out accuracy >= 55% on >= 30 samples, so a net that only memorised noise stays silent.
+# HONESTY: a tiny net on a few hundred bars is a high-variance pattern fitter. On random data honest() is rarely true and the trades it does take win ~50%.
+# Backtest it, then Walk-Forward it, before trusting any pair. The expiry is the horizon (bars) times the chart timeframe.
+input horizon = 1 min 1 max 5 "Bars ahead the net predicts"
+input window = 32 min 16 max 64 "Bars the net reads"
+input epochs = 10 min 4 max 30 "Training epochs per fit"
+input refit = 25 min 5 max 80 "Re-fit every N bars"
+input minEdge = 0.57 min 0.52 max 0.75 "Min probability to act (either side)"
+
+let p = cnn.prob(horizon, window, epochs, refit)
+let ok = cnn.honest(horizon, window, epochs, refit)
+call when ok and p >= minEdge
+put when ok and p <= 1 - minEdge
+confidence = clamp(50 + abs(p - 0.5) * 100, 40, 90)
+expiry = horizon

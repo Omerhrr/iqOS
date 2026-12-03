@@ -46,3 +46,17 @@ for (const [file, id] of [['volatility_arb_panel.msl', 'volatility-arb'], ['poc_
     })
   })
 }
+describe('poc panel signal age', () => {
+  test('maxAge drops a signal whose run began long ago, and the age column never exceeds it', () => {
+    const pr = parseStrategyScript(load('poc_triple_confirm_panel.msl')); if (!pr.ok) throw new Error('parse')
+    let wide = 0, tight = 0, worst = 0
+    for (let i = 300; i < 900; i++) {
+      const a: any = run(pr.ast, i, { maxAge: 30, showWaiting: true, showNear: true }); const b: any = run(pr.ast, i, { maxAge: 0, showWaiting: true, showNear: true })
+      if (a.error) throw new Error(a.error); if (b.error) throw new Error(b.error)
+      if (a.direction !== 'none' && a.panel && !a.panel.hide) wide++
+      if (b.direction !== 'none' && b.panel && !b.panel.hide) { tight++; worst = Math.max(worst, Number(b.panel.cols.find((c: any) => c.label === 'Signal age (bars)')?.value)) }
+    }
+    console.log({ wide, tight, worst })
+    expect(wide).toBeGreaterThan(0); expect(tight).toBeLessThanOrEqual(wide); expect(worst).toBe(0)
+  })
+})

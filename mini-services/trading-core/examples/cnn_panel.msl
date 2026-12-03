@@ -1,0 +1,89 @@
+# CNN board - the in-language 1-D CNN read across the pair universe, one row per pair (see cnn_edge.msl for what the net is).
+# Each pair trains its own net on its own closed candles (re-fit every `refit` bars, cached in between), so the FIRST pass over a big universe is the slow one.
+# Rows only appear when the net is HONEST (held-out accuracy >= 55% on >= 30 unseen bars) and leans past the threshold; tick "Also show pairs with no signal" to see every pair's
+# probability and held-out accuracy. CALL / PUT is the strategy's own verdict, so the panel's "backtest" button replays the same rule.
+# HONESTY: a high-variance pattern fitter, not a forecast. Backtest / Walk-Forward before trusting a row.
+input horizon = 1 min 1 max 5 "Bars ahead the net predicts"
+input window = 32 min 16 max 64 "Bars the net reads"
+input epochs = 10 min 4 max 30 "Training epochs per fit"
+input refit = 25 min 5 max 80 "Re-fit every N bars"
+input minEdge = 0.57 min 0.52 max 0.75 "Min probability to act (either side)"
+input showWaiting = false "Also show pairs with no signal"
+input maxAge = 2 min 0 max 30 "Hide a signal whose run began more than this many bars ago (30 = off)"
+input maxStale = 1 min 0 max 5 "Hide a row whose newest bar is more than this many bars late (stale feed)"
+input expMin = 5 min 1 max 60 "Expiry (minutes)"
+panel.title("CNN - held-out-gated direction read")
+panel.controls("tf", "source", "otc", "filter")
+panel.tfs("1m", "5m", "15m")
+panel.limit(250)
+panel.refresh(5)
+if px.close.len() < 130
+  panel.hide()
+end
+let spSec = timing.barAge() + timing.barLeft()
+if timing.lag() > maxStale * spSec
+  panel.hide()
+end
+if cnn.ok(horizon, window, epochs, refit) == false
+  panel.hide()
+end
+
+let p = cnn.prob(horizon, window, epochs, refit)
+let acc = cnn.valAcc(horizon, window, epochs, refit)
+let vn = cnn.valN(horizon, window, epochs, refit)
+let ok = cnn.honest(horizon, window, epochs, refit)
+let dir = 0
+if ok and p >= minEdge
+  dir = 1
+end
+if ok and p <= 1 - minEdge
+  dir = -1
+end
+let conf = 0
+if dir != 0
+  conf = clamp(50 + abs(p - 0.5) * 100, 40, 90)
+end
+let runAge = -1
+if dir != 0
+  runAge = sig.started(6)
+  if runAge > maxAge
+    panel.hide()
+  end
+end
+if dir == 0 and showWaiting == false
+  panel.hide()
+end
+let c = "muted"
+let state = "NO EDGE"
+if ok == false
+  state = "NOT PROVEN"
+end
+if dir > 0
+  c = "green"
+  state = "CNN -> CALL"
+end
+if dir < 0
+  c = "red"
+  state = "CNN -> PUT"
+end
+panel.group(state, c, "honest = held-out accuracy >= 55% on >= 30 bars the net never trained on")
+panel.col("Read", state, "badge", c)
+panel.col("P(up) %", p * 100, "num", c)
+panel.col("Held-out acc %", acc * 100, "num", "muted")
+panel.col("Held-out bars", vn, "int", "muted")
+panel.col("Train loss", cnn.loss(horizon, window, epochs, refit), "num", "muted")
+panel.col("Fit age (bars)", cnn.age(horizon, window, epochs, refit), "int", "muted")
+panel.col("Signal age (bars)", runAge, "int", "muted")
+panel.col("Confidence", conf, "int", c)
+panel.detail(join("P(close in ", horizon, " bar(s) > close) = ", round(p * 1000) / 10, "%; held-out accuracy ", round(acc * 1000) / 10, "% on ", vn, " unseen bars; trained on ", cnn.trainN(horizon, window, epochs, refit), " settled samples."))
+panel.detail("honest = held-out accuracy >= 55% on >= 30 bars. The net re-fits from a fixed seed every refit bars; between fits the same weights are reused.")
+panel.sort(abs(p - 0.5) * 100 + acc * 10)
+panel.heat(p * 100, state)
+panel.agg("Pairs read", 1, "sum", "int")
+panel.agg("Net proven (honest)", ok, "count", "int", "blue")
+panel.agg("Signals CALL", dir > 0, "count", "int", "green")
+panel.agg("Signals PUT", dir < 0, "count", "int", "red")
+call when dir == 1
+put when dir == -1
+confidence = conf
+expiry = expMin
