@@ -39,7 +39,7 @@ export class OtcWatchService {
   async start(ctx: KernelContext): Promise<void> {
     this.ctx = ctx
     this.market = ctx.use<MarketDataService>('market')
-    setOtcReader((a) => this.read(a))
+    setOtcReader((a) => (a ? (this.read(a) as never) : null))
     ctx.log('otcwatch', 'OTC fingerprint + jump gate online')
   }
   stop(): void {}

@@ -2629,7 +2629,6 @@ export class MetaStrategyService {
       const candles = this.market.getCandlesDeep(asset, tf, this.seriesBars, true)
       if (candles.length < 40) return undefined
       return {
-        asset, // `otc.*`: the anchor-clock readers resolve per-pair state through this - see scriptSeries in this file and setOtcReader in strategylang.ts
         open: candles.map((k) => k.open),
         high: candles.map((k) => k.high),
         low: candles.map((k) => k.low),
