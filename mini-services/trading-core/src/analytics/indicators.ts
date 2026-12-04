@@ -1236,3 +1236,35 @@ export function midpoint(src: number[], period: number): number[] {
   }
   return out
 }
+
+/** EMA over the VALID (non-NaN) slice only - warmup NaNs stay NaN instead of diluting the first outputs (same rule as smoothValid) */
+function emaValid(src: number[], period: number): number[] {
+  const out = new Array<number>(src.length).fill(NaN)
+  const first = src.findIndex((v) => Number.isFinite(v))
+  if (first < 0) return out
+  const vals = ema(src.slice(first), period)
+  for (let i = 0; i < vals.length; i++) out[first + i] = vals[i]
+  return out
+}
+
+/**
+ * Stochastic Momentum Index (William Blau): where the close sits relative to the MIDPOINT of the last `len` bars' high-low range (not relative to the low, like %K),
+ * double-EMA smoothed, scaled to -100..+100:  SMI = 100 * EMA(EMA(close - (HH+LL)/2, s1), s2) / (0.5 * EMA(EMA(HH - LL, s1), s2)).  `signal` = EMA(SMI, sig).
+ * Classic settings 10 / 3 / 3 and signal 3; +-40 are the usual overbought / oversold lines.
+ */
+export function smi(high: number[], low: number[], close: number[], len = 10, s1 = 3, s2 = 3, sig = 3): { smi: number[]; signal: number[] } {
+  const n = close.length
+  const rel = new Array<number>(n).fill(NaN)
+  const rng = new Array<number>(n).fill(NaN)
+  for (let i = len - 1; i < n; i++) {
+    let hh = -Infinity, ll = Infinity
+    for (let j = 0; j < len; j++) { hh = Math.max(hh, high[i - j]); ll = Math.min(ll, low[i - j]) }
+    rel[i] = close[i] - (hh + ll) / 2
+    rng[i] = hh - ll
+  }
+  const r2 = emaValid(emaValid(rel, s1), s2)
+  const g2 = emaValid(emaValid(rng, s1), s2)
+  const out = new Array<number>(n).fill(NaN)
+  for (let i = 0; i < n; i++) if (Number.isFinite(r2[i]) && Number.isFinite(g2[i])) out[i] = g2[i] === 0 ? 0 : (100 * r2[i]) / (0.5 * g2[i])
+  return { smi: out, signal: emaValid(out, sig) }
+}

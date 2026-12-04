@@ -17,7 +17,7 @@ describe('price action', () => {
     if (!a.ok || !b.ok) throw new Error('parse')
     let calls = 0, puts = 0, mism = 0, rows = 0, fade = 0, brk = 0
     for (let i = 300; i < candles.length; i++) {
-      const s = run(a.ast, i); const pn = run(b.ast, i, { showWaiting: true })
+      const s = run(a.ast, i); const pn = run(b.ast, i, { showWaiting: true, maxAge: 0, dropFailed: false })
       if (s.error) throw new Error(s.error); if (pn.error) throw new Error(pn.error)
       if (s.direction === 'call') calls++; if (s.direction === 'put') puts++
       if (s.direction !== pn.direction) mism++

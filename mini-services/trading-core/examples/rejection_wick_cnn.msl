@@ -1,0 +1,77 @@
+# Rejection Wick + CNN gate - the wick rule proposes, the in-language CNN disposes.
+#   1. PROPOSE: a long-wick, small-body rejection bar at a recent extreme (same rule as rejection_wick.msl) -> CALL at a low, PUT at a high.
+#   2. GATE: act only if cnn.honest() (the net beat a coin flip at p <= 0.05 on bars it NEVER trained on) AND its P(up) agrees with the wick's side
+#      by at least `minEdge` (call needs p >= minEdge, put needs p <= 1 - minEdge). Not honest -> no trade: on noisy/OTC pairs the gate stays shut,
+#      which is the point. `needCal` also demands calibrated probabilities (held-out calibration error <= 0.10).
+#   3. SIZE: confidence blends the wick quality with the CNN's conviction. expiry = horizon bars.
+# HONESTY: expect FEWER trades, not magic. Backtest gated vs ungated (set gate = false) on the same pair, then Walk-Forward; keep the gate only if it
+# lifts out-of-sample win rate above break-even (~54% at an 85% payout). The CNN is a high-variance pattern fitter on a few hundred bars.
+input gate = true "Require the CNN to agree (false = plain wick rule, for A/B)"
+input needCal = false "Also require calibrated probabilities"
+input minEdge = 0.56 min 0.52 max 0.75 "Min CNN probability on the wick's side"
+input horizon = 1 min 1 max 5 "Bars ahead the net predicts (= expiry bars)"
+input window = 32 min 16 max 64 "Bars the net reads"
+input mode = 1 min 0 max 2 "0 basic | 1 deep history + ensemble | 2 pooled across pairs"
+input lookback = 20 min 8 max 60 "Extreme lookback (bars)"
+input wickRatio = 0.6 min 0.4 max 0.85 "Min wick / bar range"
+input bodyMax = 0.3 min 0.1 max 0.5 "Max body / bar range"
+input touchTol = 0.2 min 0 max 0.8 "Extreme touch tolerance (avg ranges)"
+input minRange = 0.8 min 0.3 max 2 "Min bar range vs average"
+
+let n = clamp(round(lookback), 8, 60)
+let hi = ohlc(-2).h
+let lo = ohlc(-2).l
+let sumR = 0
+for j = 2 to n + 1
+  let b = ohlc(-j)
+  hi = max(hi, b.h)
+  lo = min(lo, b.l)
+  sumR += b.h - b.l
+end
+let avgR = max(sumR / n, 0.000000001)
+
+let last = ohlc(-1)
+let range = last.h - last.l
+let body = abs(last.c - last.o)
+let lowW = min(last.o, last.c) - last.l
+let upW = last.h - max(last.o, last.c)
+
+let dir = 0
+let conf = 0
+if range >= minRange * avgR and range > 0 and body / range <= bodyMax
+  if lowW / range >= wickRatio and last.l <= lo + touchTol * avgR
+    dir = 1
+    conf = 50 + (lowW / range - wickRatio) * 40
+    if last.l < lo
+      conf += 8
+    end
+  end
+  if upW / range >= wickRatio and last.h >= hi - touchTol * avgR
+    dir = -1
+    conf = 50 + (upW / range - wickRatio) * 40
+    if last.h > hi
+      conf += 8
+    end
+  end
+end
+conf = clamp(conf, 40, 90)
+
+let p = 0.5
+let ok = true
+if gate and dir != 0
+  p = cnn.prob(horizon, window, 10, 25, mode)
+  ok = cnn.honest(horizon, window, 10, 25, mode)
+  if ok and needCal
+    ok = cnn.calibrated(horizon, window, 10, 25, mode)
+  end
+end
+let agree = not gate or (ok and ((dir == 1 and p >= minEdge) or (dir == -1 and p <= 1 - minEdge)))
+let finalConf = conf
+if gate
+  finalConf = clamp(0.5 * conf + 0.5 * (50 + abs(p - 0.5) * 100), 40, 92)
+end
+
+call when dir == 1 and agree
+put when dir == -1 and agree
+confidence = finalConf
+expiry = horizon

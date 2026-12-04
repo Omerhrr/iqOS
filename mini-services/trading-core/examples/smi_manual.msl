@@ -1,0 +1,96 @@
+# SMI CROSS (MANUAL) - the same rule as smi_cross.msl, but the SMI is computed INSIDE the script (no ind.smi needed: works on a kernel that hasn't been rebuilt).
+# Stochastic Momentum Index (William Blau) signal-line cross at the extremes.
+# SMI = where the close sits relative to the MIDPOINT of the last `len` bars' range, double-EMA smoothed, scaled -100..+100 (+-40 = classic overbought / oversold).
+#   CALL: SMI crosses ABOVE its signal line while it was still below -`zone` (momentum turning up out of oversold)
+#   PUT : SMI crosses BELOW its signal line while it was still above +`zone` (momentum turning down out of overbought)
+# `side` can restrict it to buys or sells only. `needTurn` also asks the SMI to have moved at least `minMove` points on the cross bar (a real turn, not a graze).
+# HONESTY: a mean-reversion oscillator rule with no measured edge on this feed - in a strong trend SMI stays pinned at the extreme and the "reversal" never comes.
+# Backtest, then walk-forward. Costs more CPU than ind.smi (it replays `warm` bars each evaluation); EMAs are seeded from the first replayed bar, so values match ind.smi
+# once `warm` is comfortably longer than the smoothing (default 120 bars), and can differ slightly on a very short history.
+input side = "both" options "both", "call", "put" "Which direction to trade"
+input len = 10 min 5 max 40 "SMI lookback (bars)"
+input smooth1 = 3 min 1 max 10 "First smoothing (EMA)"
+input smooth2 = 3 min 1 max 10 "Second smoothing (EMA)"
+input sig = 3 min 1 max 10 "Signal line EMA"
+input zone = 40 min 10 max 80 "Overbought / oversold level (+-)"
+input needTurn = true "Require a minimum SMI move on the cross bar"
+input minMove = 2 min 0 max 20 "Min SMI move (points) on the cross bar"
+input warm = 120 min 60 max 200 "Bars replayed to warm up the EMAs"
+input expMin = 5 min 1 max 60 "Expiry (minutes)"
+input maxStale = 1 min 0 max 5 "Skip when the newest bar is more than this many bars late"
+
+let spSec = timing.barAge() + timing.barLeft()
+let dir = 0
+let conf = 0
+if px.close.len() >= len + 205 and timing.lag() <= maxStale * spSec
+  let w = clamp(round(warm), 60, 200)
+  let k1 = 2 / (smooth1 + 1)
+  let k2 = 2 / (smooth2 + 1)
+  let kg = 2 / (sig + 1)
+  let a1 = 0
+  let a2 = 0
+  let b1 = 0
+  let b2 = 0
+  let sm = 0
+  let sg = 0
+  let s0 = 0
+  let s1 = 0
+  let g0 = 0
+  let g1 = 0
+  let first = true
+  for j = w to 1 step -1
+    let hh = ohlc(-j).h
+    let ll = ohlc(-j).l
+    for q = 1 to len - 1
+      hh = max(hh, ohlc(-(j + q)).h)
+      ll = min(ll, ohlc(-(j + q)).l)
+    end
+    let rel = ohlc(-j).c - (hh + ll) / 2
+    let rg = hh - ll
+    if first
+      a1 = rel
+      a2 = rel
+      b1 = rg
+      b2 = rg
+      first = false
+    end
+    a1 = rel * k1 + a1 * (1 - k1)
+    a2 = a1 * k2 + a2 * (1 - k2)
+    b1 = rg * k1 + b1 * (1 - k1)
+    b2 = b1 * k2 + b2 * (1 - k2)
+    sm = 0
+    if b2 > 0
+      sm = 100 * a2 / (0.5 * b2)
+    end
+    if j == w
+      sg = sm
+    end
+    sg = sm * kg + sg * (1 - kg)
+    if j == 2
+      s1 = sm
+      g1 = sg
+    end
+    if j == 1
+      s0 = sm
+      g0 = sg
+    end
+  end
+  let up = s1 <= g1 and s0 > g0 and s1 < 0 - zone
+  let dn = s1 >= g1 and s0 < g0 and s1 > zone
+  let moved = abs(s0 - s1)
+  let turnOk = needTurn == false or moved >= minMove
+  if up and turnOk and (side == "both" or side == "call")
+    dir = 1
+    conf = 52 + min(abs(s1) - zone, 40) * 0.3 + min(moved, 10) * 0.8
+  end
+  if dn and turnOk and (side == "both" or side == "put")
+    dir = -1
+    conf = 52 + min(abs(s1) - zone, 40) * 0.3 + min(moved, 10) * 0.8
+  end
+end
+conf = clamp(conf, 40, 82)
+
+call when dir == 1
+put when dir == -1
+confidence = conf
+expiry = expMin

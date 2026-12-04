@@ -1,0 +1,46 @@
+# SMI CROSS - Stochastic Momentum Index (ind.smi, William Blau) signal-line cross at the extremes.
+# SMI = where the close sits relative to the MIDPOINT of the last `len` bars' range, double-EMA smoothed, scaled -100..+100 (+-40 = classic overbought / oversold).
+#   CALL: SMI crosses ABOVE its signal line while it was still below -`zone` (momentum turning up out of oversold)
+#   PUT : SMI crosses BELOW its signal line while it was still above +`zone` (momentum turning down out of overbought)
+# `side` can restrict it to buys or sells only. `needTurn` also asks the SMI to have moved at least `minMove` points on the cross bar (a real turn, not a graze).
+# HONESTY: a mean-reversion oscillator rule with no measured edge on this feed - in a strong trend SMI stays pinned at the extreme and the "reversal" never comes.
+# Backtest, then walk-forward. (smi_manual.msl is the same rule computed inside the script, for kernels without ind.smi.)
+input side = "both" options "both", "call", "put" "Which direction to trade"
+input len = 10 min 5 max 40 "SMI lookback (bars)"
+input smooth1 = 3 min 1 max 10 "First smoothing (EMA)"
+input smooth2 = 3 min 1 max 10 "Second smoothing (EMA)"
+input sig = 3 min 1 max 10 "Signal line EMA"
+input zone = 40 min 10 max 80 "Overbought / oversold level (+-)"
+input needTurn = true "Require a minimum SMI move on the cross bar"
+input minMove = 2 min 0 max 20 "Min SMI move (points) on the cross bar"
+input expMin = 5 min 1 max 60 "Expiry (minutes)"
+input maxStale = 1 min 0 max 5 "Skip when the newest bar is more than this many bars late"
+
+let spSec = timing.barAge() + timing.barLeft()
+let dir = 0
+let conf = 0
+if px.close.len() >= len + 60 and timing.lag() <= maxStale * spSec
+  let m = ind.smi(len, smooth1, smooth2, sig)
+  let s0 = m.smi[-1]
+  let s1 = m.smi[-2]
+  let g0 = m.signal[-1]
+  let g1 = m.signal[-2]
+  let up = s1 <= g1 and s0 > g0 and s1 < 0 - zone
+  let dn = s1 >= g1 and s0 < g0 and s1 > zone
+  let moved = abs(s0 - s1)
+  let turnOk = needTurn == false or moved >= minMove
+  if up and turnOk and (side == "both" or side == "call")
+    dir = 1
+    conf = 52 + min(abs(s1) - zone, 40) * 0.3 + min(moved, 10) * 0.8
+  end
+  if dn and turnOk and (side == "both" or side == "put")
+    dir = -1
+    conf = 52 + min(abs(s1) - zone, 40) * 0.3 + min(moved, 10) * 0.8
+  end
+end
+conf = clamp(conf, 40, 82)
+
+call when dir == 1
+put when dir == -1
+confidence = conf
+expiry = expMin

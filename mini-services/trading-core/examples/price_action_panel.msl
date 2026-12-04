@@ -1,4 +1,6 @@
 # Price Action board - six price-action setups read across the pair universe; every pattern has its own TAB.
+# FRESHNESS: every pattern is scanned on the last 4 closed bars (0 = the bar that just closed ... 3 = three bars ago). A row shows how many bars ago its setup formed;
+# anything older than `maxAge` (max 3) is hidden. A setup is also dropped once price has CLOSED beyond the signal bar's far side since (it failed). The freshest setup per pair wins.
 #   Rejection / Engulfing / Inside-bar break / Sweep reversal / Star / Pullback - each only counts at a meaningful location (lookback extreme or trend) and above `minScore`.
 # view = "all": each pair lands in the tab of its strongest actionable pattern; pick one pattern in `view` to list EVERY pair showing that setup.
 # CALL / PUT is the verdict of the pattern on the row, so the panel's "backtest" button replays exactly this rule.
@@ -14,6 +16,8 @@ input minScore = 55 min 45 max 80 "Min score to act"
 input cnnGate = false "Require the CNN to agree (and be proven on unseen bars)"
 input cnnMode = 1 min 0 max 2 "CNN mode: 0 basic, 1 deep history, 2 pooled across pairs"
 input cnnHorizon = 1 min 1 max 5 "CNN horizon (bars) - match your expiry"
+input maxAge = 3 min 0 max 3 "Show setups formed at most this many bars ago (0 = just closed)"
+input dropFailed = true "Drop a setup once a later bar closed beyond the signal bar's far side"
 input showWaiting = false "Also show pairs with no signal"
 input expMin = 5 min 1 max 60 "Expiry (minutes)"
 input maxStale = 1 min 0 max 5 "Hide a row whose newest bar is more than this many bars late (stale feed)"
@@ -32,216 +36,294 @@ if timing.lag() > maxStale * spSec
 end
 let n = clamp(round(lookback), 8, 60)
 let tb = clamp(round(trendBars), 20, 120)
-# box = previous n bars (the signal bar, offset -1, is excluded)
-let hi = ohlc(-2).h
-let lo = ohlc(-2).l
-let sumR = 0
-for j = 2 to n + 1
-  let b = ohlc(-j)
-  hi = max(hi, b.h)
-  lo = min(lo, b.l)
-  sumR += b.h - b.l
-end
-let avgR = max(sumR / n, 0.000000001)
-let k0 = ohlc(-1)
-let k1 = ohlc(-2)
-let k2 = ohlc(-3)
-let r0 = k0.h - k0.l
-let body0 = abs(k0.c - k0.o)
-let body1 = abs(k1.c - k1.o)
-let body2 = abs(k2.c - k2.o)
-let lowW = min(k0.o, k0.c) - k0.l
-let upW = k0.h - max(k0.o, k0.c)
-let cpos = 0.5
-if r0 > 0
-  cpos = (k0.c - k0.l) / r0
-end
-# trend context: price vs a slow EMA and that EMA's 5-bar slope in average ranges
 let emaS = ind.ema(tb)
 let emaF = ind.ema(20)
-let slopeR = (emaS[-1] - emaS[-6]) / avgR
-let trend = 0
-if k0.c > emaS[-1] and slopeR > 0.05
-  trend = 1
-end
-if k0.c < emaS[-1] and slopeR < -0.05
-  trend = -1
-end
-let bigBar = r0 >= minRange * avgR
-
-# 1 REJECTION: long wick + small body probing the lookback extreme
-let d1 = 0
-let s1 = 0
-if bigBar and r0 > 0 and body0 / r0 <= 0.3
-  if lowW / r0 >= wickRatio and k0.l <= lo + touchTol * avgR
-    d1 = 1
-    s1 = 50 + (lowW / r0 - wickRatio) * 40
-    if k0.l < lo
-      s1 += 8
+let ma = clamp(round(maxAge), 0, 3)
+# freshest actionable setup per pattern: direction (fd), score (fs), bars ago (fa); -1 = none
+let fd1 = 0
+let fs1 = 0
+let fa1 = -1
+let fd2 = 0
+let fs2 = 0
+let fa2 = -1
+let fd3 = 0
+let fs3 = 0
+let fa3 = -1
+let fd4 = 0
+let fs4 = 0
+let fa4 = -1
+let fd5 = 0
+let fs5 = 0
+let fa5 = -1
+let fd6 = 0
+let fs6 = 0
+let fa6 = -1
+let lastTrend = 0
+let lastSlope = 0
+let lastAvgR = 0.000000001
+let lastLo = 0
+let lastHi = 0
+# scan oldest -> newest so a fresher setup of the same pattern overwrites an older one
+for q = 0 to 3
+  let a = 3 - q
+  # box = the n bars BEFORE the signal bar (the signal bar is ohlc(-1-a))
+  let hi = ohlc(-2 - a).h
+  let lo = ohlc(-2 - a).l
+  let sumR = 0
+  for j = 2 + a to n + 1 + a
+    let b = ohlc(-j)
+    hi = max(hi, b.h)
+    lo = min(lo, b.l)
+    sumR += b.h - b.l
+  end
+  let avgR = max(sumR / n, 0.000000001)
+  let k0 = ohlc(-1 - a)
+  let k1 = ohlc(-2 - a)
+  let k2 = ohlc(-3 - a)
+  let r0 = k0.h - k0.l
+  let body0 = abs(k0.c - k0.o)
+  let body1 = abs(k1.c - k1.o)
+  let body2 = abs(k2.c - k2.o)
+  let lowW = min(k0.o, k0.c) - k0.l
+  let upW = k0.h - max(k0.o, k0.c)
+  let cpos = 0.5
+  if r0 > 0
+    cpos = (k0.c - k0.l) / r0
+  end
+  let slopeR = (emaS[-1 - a] - emaS[-6 - a]) / avgR
+  let trend = 0
+  if k0.c > emaS[-1 - a] and slopeR > 0.05
+    trend = 1
+  end
+  if k0.c < emaS[-1 - a] and slopeR < -0.05
+    trend = -1
+  end
+  let bigBar = r0 >= minRange * avgR
+  # has a LATER bar already closed beyond the signal bar's far side? (call dies under its low, put dies over its high)
+  let lowBroken = false
+  let highBroken = false
+  if dropFailed and a > 0
+    for m = 0 to a - 1
+      if ohlc(-1 - m).c < k0.l
+        lowBroken = true
+      end
+      if ohlc(-1 - m).c > k0.h
+        highBroken = true
+      end
     end
   end
-  if upW / r0 >= wickRatio and k0.h >= hi - touchTol * avgR
-    d1 = -1
-    s1 = 50 + (upW / r0 - wickRatio) * 40
-    if k0.h > hi
-      s1 += 8
+  let okUp = lowBroken == false
+  let okDn = highBroken == false
+
+  # 1 REJECTION: long wick + small body probing the lookback extreme
+  let d1 = 0
+  let s1 = 0
+  if bigBar and r0 > 0 and body0 / r0 <= 0.3
+    if lowW / r0 >= wickRatio and k0.l <= lo + touchTol * avgR
+      d1 = 1
+      s1 = 50 + (lowW / r0 - wickRatio) * 40
+      if k0.l < lo
+        s1 += 8
+      end
+    end
+    if upW / r0 >= wickRatio and k0.h >= hi - touchTol * avgR
+      d1 = -1
+      s1 = 50 + (upW / r0 - wickRatio) * 40
+      if k0.h > hi
+        s1 += 8
+      end
     end
   end
-end
 
-# 2 ENGULFING at an extreme: a body that swallows the prior opposite body, with real size
-let d2 = 0
-let s2 = 0
-if body0 >= engBody * avgR
-  if k1.c < k1.o and k0.c > k0.o and k0.o <= k1.c and k0.c >= k1.o and min(k0.l, k1.l) <= lo + touchTol * avgR
-    d2 = 1
-    s2 = 50 + (body0 / avgR - engBody) * 12
-    if k0.l < lo
-      s2 += 6
+  # 2 ENGULFING at an extreme
+  let d2 = 0
+  let s2 = 0
+  if body0 >= engBody * avgR
+    if k1.c < k1.o and k0.c > k0.o and k0.o <= k1.c and k0.c >= k1.o and min(k0.l, k1.l) <= lo + touchTol * avgR
+      d2 = 1
+      s2 = 50 + (body0 / avgR - engBody) * 12
+      if k0.l < lo
+        s2 += 6
+      end
+    end
+    if k1.c > k1.o and k0.c < k0.o and k0.o >= k1.c and k0.c <= k1.o and max(k0.h, k1.h) >= hi - touchTol * avgR
+      d2 = -1
+      s2 = 50 + (body0 / avgR - engBody) * 12
+      if k0.h > hi
+        s2 += 6
+      end
     end
   end
-  if k1.c > k1.o and k0.c < k0.o and k0.o >= k1.c and k0.c <= k1.o and max(k0.h, k1.h) >= hi - touchTol * avgR
-    d2 = -1
-    s2 = 50 + (body0 / avgR - engBody) * 12
-    if k0.h > hi
-      s2 += 6
+
+  # 3 INSIDE-BAR BREAK in the trend direction
+  let d3 = 0
+  let s3 = 0
+  let mother = k2.h - k2.l
+  if mother >= avgR and k1.h <= k2.h and k1.l >= k2.l
+    if k0.c > k2.h and trend == 1
+      d3 = 1
+      s3 = 50 + (mother / avgR - 1) * 10 + abs(slopeR) * 3
+    end
+    if k0.c < k2.l and trend == -1
+      d3 = -1
+      s3 = 50 + (mother / avgR - 1) * 10 + abs(slopeR) * 3
     end
   end
-end
 
-# 3 INSIDE-BAR BREAK: a meaningful mother bar, an inside bar, then a close beyond the mother IN the trend direction
-let d3 = 0
-let s3 = 0
-let mother = k2.h - k2.l
-if mother >= avgR and k1.h <= k2.h and k1.l >= k2.l
-  if k0.c > k2.h and trend == 1
-    d3 = 1
-    s3 = 50 + (mother / avgR - 1) * 10 + abs(slopeR) * 3
+  # 4 SWEEP REVERSAL
+  let d4 = 0
+  let s4 = 0
+  if bigBar
+    if k0.l < lo and k0.c > lo and cpos >= 0.5
+      d4 = 1
+      s4 = 50 + (lo - k0.l) / avgR * 15 + (cpos - 0.5) * 20
+    end
+    if k0.h > hi and k0.c < hi and cpos <= 0.5
+      d4 = -1
+      s4 = 50 + (k0.h - hi) / avgR * 15 + (0.5 - cpos) * 20
+    end
   end
-  if k0.c < k2.l and trend == -1
-    d3 = -1
-    s3 = 50 + (mother / avgR - 1) * 10 + abs(slopeR) * 3
+
+  # 5 STAR (3-bar reversal) at an extreme
+  let d5 = 0
+  let s5 = 0
+  if body2 >= engBody * avgR and body1 <= 0.35 * body2 and body0 >= 0.6 * body2
+    if k2.c < k2.o and k0.c > k0.o and k0.c > (k2.o + k2.c) / 2 and min(k1.l, k2.l) <= lo + touchTol * avgR
+      d5 = 1
+      s5 = 52 + (body0 / body2) * 10 + (body2 / avgR - engBody) * 6
+    end
+    if k2.c > k2.o and k0.c < k0.o and k0.c < (k2.o + k2.c) / 2 and max(k1.h, k2.h) >= hi - touchTol * avgR
+      d5 = -1
+      s5 = 52 + (body0 / body2) * 10 + (body2 / avgR - engBody) * 6
+    end
+  end
+
+  # 6 PULLBACK CONTINUATION
+  let d6 = 0
+  let s6 = 0
+  if bigBar and r0 > 0
+    if trend == 1 and k0.l <= emaF[-1 - a] + touchTol * avgR and k0.c > emaF[-1 - a] and k0.c > k0.o and cpos >= 0.6
+      d6 = 1
+      s6 = 50 + (cpos - 0.6) * 30 + min(slopeR, 3) * 3
+    end
+    if trend == -1 and k0.h >= emaF[-1 - a] - touchTol * avgR and k0.c < emaF[-1 - a] and k0.c < k0.o and cpos <= 0.4
+      d6 = -1
+      s6 = 50 + (0.4 - cpos) * 30 + min(-slopeR, 3) * 3
+    end
+  end
+
+  # keep a pattern only if it clears minScore, is within maxAge and has not failed since
+  if a <= ma and s1 >= minScore and ((d1 == 1 and okUp) or (d1 == -1 and okDn))
+    fd1 = d1
+    fs1 = s1
+    fa1 = a
+  end
+  if a <= ma and s2 >= minScore and ((d2 == 1 and okUp) or (d2 == -1 and okDn))
+    fd2 = d2
+    fs2 = s2
+    fa2 = a
+  end
+  if a <= ma and s3 >= minScore and ((d3 == 1 and okUp) or (d3 == -1 and okDn))
+    fd3 = d3
+    fs3 = s3
+    fa3 = a
+  end
+  if a <= ma and s4 >= minScore and ((d4 == 1 and okUp) or (d4 == -1 and okDn))
+    fd4 = d4
+    fs4 = s4
+    fa4 = a
+  end
+  if a <= ma and s5 >= minScore and ((d5 == 1 and okUp) or (d5 == -1 and okDn))
+    fd5 = d5
+    fs5 = s5
+    fa5 = a
+  end
+  if a <= ma and s6 >= minScore and ((d6 == 1 and okUp) or (d6 == -1 and okDn))
+    fd6 = d6
+    fs6 = s6
+    fa6 = a
+  end
+  if a == 0
+    lastTrend = trend
+    lastSlope = slopeR
+    lastAvgR = avgR
+    lastLo = lo
+    lastHi = hi
   end
 end
+let trend = lastTrend
+let slopeR = lastSlope
+let avgR = lastAvgR
+let lo = lastLo
+let hi = lastHi
+let k0 = ohlc(-1)
+let r0 = k0.h - k0.l
 
-# 4 SWEEP REVERSAL: the bar runs the stops beyond the extreme but CLOSES back inside, in the far half of its range
-let d4 = 0
-let s4 = 0
-if bigBar
-  if k0.l < lo and k0.c > lo and cpos >= 0.5
-    d4 = 1
-    s4 = 50 + (lo - k0.l) / avgR * 15 + (cpos - 0.5) * 20
-  end
-  if k0.h > hi and k0.c < hi and cpos <= 0.5
-    d4 = -1
-    s4 = 50 + (k0.h - hi) / avgR * 15 + (0.5 - cpos) * 20
-  end
-end
-
-# 5 STAR (3-bar reversal) at an extreme: big bar, small indecision bar, big opposite bar closing past the first bar's midpoint
-let d5 = 0
-let s5 = 0
-if body2 >= engBody * avgR and body1 <= 0.35 * body2 and body0 >= 0.6 * body2
-  if k2.c < k2.o and k0.c > k0.o and k0.c > (k2.o + k2.c) / 2 and min(k1.l, k2.l) <= lo + touchTol * avgR
-    d5 = 1
-    s5 = 52 + (body0 / body2) * 10 + (body2 / avgR - engBody) * 6
-  end
-  if k2.c > k2.o and k0.c < k0.o and k0.c < (k2.o + k2.c) / 2 and max(k1.h, k2.h) >= hi - touchTol * avgR
-    d5 = -1
-    s5 = 52 + (body0 / body2) * 10 + (body2 / avgR - engBody) * 6
-  end
-end
-
-# 6 PULLBACK CONTINUATION: with the trend, price dips to the fast EMA and closes back strongly in the trend direction
-let d6 = 0
-let s6 = 0
-if bigBar and r0 > 0
-  if trend == 1 and k0.l <= emaF[-1] + touchTol * avgR and k0.c > emaF[-1] and k0.c > k0.o and cpos >= 0.6
-    d6 = 1
-    s6 = 50 + (cpos - 0.6) * 30 + min(slopeR, 3) * 3
-  end
-  if trend == -1 and k0.h >= emaF[-1] - touchTol * avgR and k0.c < emaF[-1] and k0.c < k0.o and cpos <= 0.4
-    d6 = -1
-    s6 = 50 + (0.4 - cpos) * 30 + min(-slopeR, 3) * 3
-  end
-end
-
-# pick the pattern to act on: one chosen in `view`, or the strongest actionable one; a pattern below minScore is not actionable
+# pick the setup: freshest first (fewest bars ago), then highest score; `view` limits which patterns compete
 let a1 = view == "all" or view == "rejection"
 let a2 = view == "all" or view == "engulfing"
 let a3 = view == "all" or view == "inside-break"
 let a4 = view == "all" or view == "sweep"
 let a5 = view == "all" or view == "star"
 let a6 = view == "all" or view == "pullback"
-if s1 < minScore
-  d1 = 0
-end
-if s2 < minScore
-  d2 = 0
-end
-if s3 < minScore
-  d3 = 0
-end
-if s4 < minScore
-  d4 = 0
-end
-if s5 < minScore
-  d5 = 0
-end
-if s6 < minScore
-  d6 = 0
-end
 let dir = 0
 let best = 0
+let bestAge = 99
 let bestName = "none"
-if a1 and d1 != 0 and s1 > best
-  best = s1
-  dir = d1
+if a1 and fd1 != 0 and (fa1 < bestAge or (fa1 == bestAge and fs1 > best))
+  best = fs1
+  dir = fd1
+  bestAge = fa1
   bestName = "Rejection"
 end
-if a2 and d2 != 0 and s2 > best
-  best = s2
-  dir = d2
+if a2 and fd2 != 0 and (fa2 < bestAge or (fa2 == bestAge and fs2 > best))
+  best = fs2
+  dir = fd2
+  bestAge = fa2
   bestName = "Engulfing"
 end
-if a3 and d3 != 0 and s3 > best
-  best = s3
-  dir = d3
+if a3 and fd3 != 0 and (fa3 < bestAge or (fa3 == bestAge and fs3 > best))
+  best = fs3
+  dir = fd3
+  bestAge = fa3
   bestName = "Inside-bar break"
 end
-if a4 and d4 != 0 and s4 > best
-  best = s4
-  dir = d4
+if a4 and fd4 != 0 and (fa4 < bestAge or (fa4 == bestAge and fs4 > best))
+  best = fs4
+  dir = fd4
+  bestAge = fa4
   bestName = "Sweep reversal"
 end
-if a5 and d5 != 0 and s5 > best
-  best = s5
-  dir = d5
+if a5 and fd5 != 0 and (fa5 < bestAge or (fa5 == bestAge and fs5 > best))
+  best = fs5
+  dir = fd5
+  bestAge = fa5
   bestName = "Star"
 end
-if a6 and d6 != 0 and s6 > best
-  best = s6
-  dir = d6
+if a6 and fd6 != 0 and (fa6 < bestAge or (fa6 == bestAge and fs6 > best))
+  best = fs6
+  dir = fd6
+  bestAge = fa6
   bestName = "Pullback"
 end
-# confluence: every other pattern agreeing on the same side adds a little
+# confluence: other patterns agreeing on the same side (any of the scanned bars within maxAge) add a little
 let agree = 0
-if d1 == dir and d1 != 0
+if fd1 == dir and fd1 != 0
   agree += 1
 end
-if d2 == dir and d2 != 0
+if fd2 == dir and fd2 != 0
   agree += 1
 end
-if d3 == dir and d3 != 0
+if fd3 == dir and fd3 != 0
   agree += 1
 end
-if d4 == dir and d4 != 0
+if fd4 == dir and fd4 != 0
   agree += 1
 end
-if d5 == dir and d5 != 0
+if fd5 == dir and fd5 != 0
   agree += 1
 end
-if d6 == dir and d6 != 0
+if fd6 == dir and fd6 != 0
   agree += 1
 end
 let conf = 0
@@ -249,7 +331,7 @@ if dir != 0
   conf = clamp(best + max(agree - 1, 0) * 4, 40, 92)
 end
 
-# optional CNN CONFIRMATION: keep the pattern only when the in-language CNN (cnn.* - see cnn_edge.msl) agrees with it AND has proven itself on bars it never trained on
+# optional CNN CONFIRMATION: keep the setup only when the in-language CNN agrees AND has proven itself on bars it never trained on
 let cnnDir = 0
 let cnnOk = false
 if cnnGate and dir != 0
@@ -268,6 +350,19 @@ end
 let c = "muted"
 let state = "NO ACTIONABLE PATTERN"
 let grp = "No setup"
+let ageTxt = "-"
+let moveSince = 0
+if dir != 0
+  ageTxt = join(bestAge, " bar ago")
+  if bestAge == 0
+    ageTxt = "just closed"
+  end
+  if bestAge > 1
+    ageTxt = join(bestAge, " bars ago")
+  end
+  # how far price has already travelled in the setup's direction since the signal bar closed, in average ranges
+  moveSince = dir * (ohlc(-1).c - ohlc(-1 - bestAge).c) / avgR
+end
 if dir > 0
   c = "green"
   state = join(bestName, " -> CALL")
@@ -285,26 +380,30 @@ end
 if trend < 0
   trendTxt = "down"
 end
-panel.group(grp, c, "Only counted where useful: at a lookback extreme, with the trend, and above the min score")
+panel.group(grp, c, "Only counted where useful and only if formed within the last few bars (0-3) and not failed since")
 panel.col("Pattern", state, "badge", c)
+panel.col("Bars ago", bestAge * (dir != 0), "int", c)
+panel.col("Formed", ageTxt, "text", c)
 panel.col("Score", conf, "int", c)
+panel.col("Moved since", moveSince, "num", "muted")
 panel.col("Confluence", agree, "int", c)
 panel.col("CNN", cnnDir, "dir")
 panel.col("Trend", trendTxt, "text", "muted")
-panel.col("Rejection", s1 * (d1 != 0), "int", "muted")
-panel.col("Engulfing", s2 * (d2 != 0), "int", "muted")
-panel.col("Inside break", s3 * (d3 != 0), "int", "muted")
-panel.col("Sweep", s4 * (d4 != 0), "int", "muted")
-panel.col("Star", s5 * (d5 != 0), "int", "muted")
-panel.col("Pullback", s6 * (d6 != 0), "int", "muted")
+panel.col("Rejection", fs1 * (fd1 != 0), "int", "muted")
+panel.col("Engulfing", fs2 * (fd2 != 0), "int", "muted")
+panel.col("Inside break", fs3 * (fd3 != 0), "int", "muted")
+panel.col("Sweep", fs4 * (fd4 != 0), "int", "muted")
+panel.col("Star", fs5 * (fd5 != 0), "int", "muted")
+panel.col("Pullback", fs6 * (fd6 != 0), "int", "muted")
 panel.col("Bar range (avg)", r0 / avgR, "num", "muted")
 panel.col("Last bar", k0.c - k0.o, "dir")
-panel.detail(join("Box ", round(lo * 100000) / 100000, " - ", round(hi * 100000) / 100000, " over ", n, " bars; trend ", trendTxt, " (slope ", round(slopeR * 100) / 100, " avg ranges / 5 bars); signal bar range ", round(r0 / avgR * 100) / 100, "x average."))
-panel.detail("A pattern only scores at a lookback extreme (rejection, engulfing, sweep, star), with the trend (inside-break, pullback) and above the min score. Each extra agreeing pattern adds 4 confidence.")
-panel.sort(conf)
+panel.detail(join("Setup formed ", ageTxt, ". Box ", round(lo * 100000) / 100000, " - ", round(hi * 100000) / 100000, " over ", n, " bars (at the newest bar); trend ", trendTxt, "; price has moved ", round(moveSince * 100) / 100, " avg ranges in the trade direction since."))
+panel.detail("Scans the last 4 closed bars (0-3 ago). Older setups are hidden; a setup also disappears once a later bar closed beyond its far side. Each extra agreeing pattern adds 4 confidence. Prefer rows with Bars ago 0-1 and a small Moved since.")
+panel.sort((3 - bestAge) * 100 + conf)
 panel.heat(conf, state)
 panel.agg("Pairs read", 1, "sum", "int")
 panel.agg("Actionable", dir != 0, "count", "int", "blue")
+panel.agg("Just closed (0)", dir != 0 and bestAge == 0, "count", "int", "green")
 panel.agg("Signals CALL", dir > 0, "count", "int", "green")
 panel.agg("Signals PUT", dir < 0, "count", "int", "red")
 panel.agg("Confluent (2+)", agree >= 2, "count", "int", "amber")

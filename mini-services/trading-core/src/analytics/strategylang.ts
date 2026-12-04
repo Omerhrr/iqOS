@@ -33,7 +33,7 @@
 //     PRIMITIVES (continuous series, not a boolean threshold check), reusing
 //     analytics/indicators.ts's existing implementations verbatim: rsi, ema,
 //     sma, wma, hma, kama, vwma, atr, roc, momentum, zscore, obv, cmf,
-//     forceindex, psar (single series), and macd, bb, stoch, adx, supertrend
+//     forceindex, psar (single series), and macd, bb, stoch, smi, adx, supertrend
 //     (bundles of named sub-series - .hist, .upper, .k, .plusDI, .line, ...);
 //   - `ohlc(-n)` - one historical bar's raw OHLCV + derived shape (.body,
 //     .range, .upper_wick, .lower_wick), `-1` = the latest closed bar;
@@ -209,6 +209,7 @@ import {
   bollinger as bollingerInd,
   stochastic as stochasticInd,
   stochRsi as stochRsiInd,
+  smi as smiInd,
   adx as adxInd,
   supertrend as supertrendInd,
 } from './indicators'
@@ -6903,6 +6904,11 @@ function indicatorCall(name: string, args: MslValue[], s: MslSeriesCtx): MslValu
       const r = stochRsiInd(close, n(0, 14), n(1, 14), n(2, 3), n(3, 3))
       return bundleValue({ k: seriesValue(r.k), d: seriesValue(r.d) })
     }
+    case 'smi': {
+      // ind.smi(len=10, smooth1=3, smooth2=3, signal=3) -> {smi, signal}: Stochastic Momentum Index, -100..+100 (+-40 = classic overbought / oversold)
+      const r = smiInd(high, low, close, n(0, 10), n(1, 3), n(2, 3), n(3, 3))
+      return bundleValue({ smi: seriesValue(r.smi), signal: seriesValue(r.signal) })
+    }
     case 'stoch': {
       const r = stochasticInd(high, low, close, n(0, 14), n(1, 3), n(2, 3))
       return bundleValue({ k: seriesValue(r.k), d: seriesValue(r.d) })
@@ -6919,7 +6925,7 @@ function indicatorCall(name: string, args: MslValue[], s: MslSeriesCtx): MslValu
       return bundleValue({ line: seriesValue(r.line), dir: seriesValue(r.dir) })
     }
     default:
-      throw new MslRuntimeError(`unknown indicator "ind.${name}(...)" - rsi/ema/sma/wma/hma/dema/t3/hema/vwap/ma(type,len)/pmax/lux/hull/kama/vwma/atr/roc/momentum/zscore/obv/cmf/forceindex/psar/macd/bb/stoch/stochrsi/adx/supertrend`)
+      throw new MslRuntimeError(`unknown indicator "ind.${name}(...)" - rsi/ema/sma/wma/hma/dema/t3/hema/vwap/ma(type,len)/pmax/lux/hull/kama/vwma/atr/roc/momentum/zscore/obv/cmf/forceindex/psar/macd/bb/stoch/stochrsi/smi/adx/supertrend`)
   }
 }
 
