@@ -7,11 +7,12 @@ import { join } from 'node:path'
 import type { KernelContext, Plugin } from '../kernel'
 import type { IndicatorDef } from '../types'
 import { registerCustomIndicator, unregisterCustomIndicator } from '../analytics/registry'
-import { computeMslIndicator, readMslIndicatorMeta, stitchPlots, activeFullCandles, type MslIndCtx } from '../analytics/mslindicator'
-import { setBuiltinIndicatorResolver } from '../analytics/strategylang'
+import { computeMslIndicator, computeMslChartType, readMslIndicatorMeta, stitchPlots, activeFullCandles, type MslIndCtx } from '../analytics/mslindicator'
+import { setBuiltinIndicatorResolver, setChartTypeResolver, setDrawingResolver, type MslShape } from '../analytics/strategylang'
+import { heikinAshiSeries } from '../analytics/chartsignals'
 import { getIndicatorDef, replacedOriginal, listBuiltinDefs } from '../analytics/registry'
 import { builtinMslSource, type BuiltinSource } from '../analytics/builtinmsl'
-import type { MslPlotOut, MslInputValue } from '../analytics/strategylang'
+import type { MslPlotOut, MslInputValue, MslSeriesCtx } from '../analytics/strategylang'
 import { sanitizeInputOverrides, listScriptInputs } from '../analytics/strategylang'
 import { TIMEFRAME_SECONDS, type Candle, type IndicatorOutput, type Timeframe } from '../types'
 import { parseStrategyScript } from '../analytics/strategylang'
@@ -32,12 +33,77 @@ const cache = new Map<string, IndicatorOutput>()
 
 /** makes ind.builtin("id", ...) work inside MSL: the library engine is computed ONCE over the bars of the running compute, each bar then reads its own prefix (same numbers a bar-by-bar run gives for every
  * causal engine; engines that repaint, like zigzag, show their final shape - exactly what the built-in does) */
-export function installBuiltinResolver(): void {
+const slug = (x: string): string => x.trim().toLowerCase().replace(/[^a-z0-9]+/g, '_').replace(/^_+|_+$/g, '')
+export function installBuiltinResolver(svc?: MslCustomService): void {
   const memo = new Map<string, IndicatorOutput>()
-  setBuiltinIndicatorResolver((id, params, s) => {
-    if (id.startsWith('msl_')) return undefined
+  let depth = 0
+  const barsOf = (s: MslSeriesCtx): Candle[] => {
+    const L = s.close.length
+    const full = activeFullCandles()
+    if (full && full.length >= L && s.time && full[L - 1].time === s.time[L - 1]) return full
+    return s.close.map((c, i) => ({ time: s.time ? s.time[i] : i, open: s.open[i], high: s.high[i], low: s.low[i], close: c, volume: s.volume[i] }) as Candle)
+  }
+  const dmemo = new Map<string, MslShape[]>()
+  setDrawingResolver((name, anchors, s) => {
+    const tid = svc?.findToolId(name) ?? (BUILTIN_DRAWING_TOOLS.some((b) => b.id === name) ? name : undefined)
+    if (!tid || !svc) return undefined
+    let pts = anchors
+    if (!pts) {
+      const list = (svc.drawingsFor(s.asset ?? '') as { type?: string; tool?: string; pts?: DrawingAnchor[] }[]).filter((d) => d && Array.isArray(d.pts) && (d.type === 'msl' ? d.tool === tid : d.type === tid))
+      const d = list[list.length - 1]
+      if (!d) return undefined
+      pts = d.pts
+    }
+    const cs = barsOf(s)
+    const key = `${tid}|${JSON.stringify(pts)}|${s.asset ?? ''}|${cs.length}|${cs[cs.length - 1]?.time}`
+    let sh = dmemo.get(key)
+    if (!sh) {
+      const r = svc.evalTool({ tool: tid, anchors: pts as DrawingAnchor[] }, cs, s.asset)
+      if (!r.ok) throw new Error(`ind.drawing("${name}"): ${r.error}`)
+      sh = r.out.shapes
+      dmemo.set(key, sh); if (dmemo.size > 40) dmemo.delete(dmemo.keys().next().value as string)
+    }
+    return sh
+  })
+  const cmemo = new Map<string, { open: number[]; high: number[]; low: number[]; close: number[] }>()
+  setChartTypeResolver((name, params, s) => {
+    const cs = barsOf(s)
+    const L = s.close.length
+    const key = `${slug(name)}|${params.join(',')}|${cs.length}|${cs[cs.length - 1]?.time}|${cs[cs.length - 1]?.close}`
+    const hit = cmemo.get(key)
+    if (hit) return { open: hit.open.slice(0, L), high: hit.high.slice(0, L), low: hit.low.slice(0, L), close: hit.close.slice(0, L) }
+    let bars: { time: number; open: number; high: number; low: number; close: number }[]
+    const sl = slug(name)
+    if (sl === 'heikin_ashi' || sl === 'heikin' || sl === 'ha') bars = heikinAshiSeries(cs)
+    else {
+      const spec = svc?.findChartSpec(name)
+      if (!spec) return undefined
+      const li = listScriptInputs(spec.script)
+      const pv: Record<string, number> = {}
+      if (li.ok) li.inputs.forEach((d, i) => { if (Number.isFinite(params[i])) pv[d.name] = params[i] })
+      bars = computeMslChartType(cs, spec.script, pv, `mslcc:${spec.id}`)
+    }
+    const by = new Map(bars.map((b) => [b.time, b]))
+    const o: number[] = [], h: number[] = [], l: number[] = [], c: number[] = []
+    let last: { open: number; high: number; low: number; close: number } | undefined
+    for (let i = 0; i < cs.length; i++) {
+      last = by.get(cs[i].time) ?? last
+      o.push(last ? last.open : NaN); h.push(last ? last.high : NaN); l.push(last ? last.low : NaN); c.push(last ? last.close : NaN)
+    }
+    cmemo.set(key, { open: o, high: h, low: l, close: c }); if (cmemo.size > 12) cmemo.delete(cmemo.keys().next().value as string)
+    return { open: o.slice(0, L), high: h.slice(0, L), low: l.slice(0, L), close: c.slice(0, L) }
+  })
+  setBuiltinIndicatorResolver((rawId, params, s) => {
+    // the name it was saved with works: "pattern" -> msl_pattern ("my pattern" -> msl_my_pattern)
+    const id = getIndicatorDef(rawId) || replacedOriginal(rawId) ? rawId : svc?.findIndicatorId(rawId) ?? rawId
     const def = replacedOriginal(id) ?? getIndicatorDef(id)
     if (!def) return undefined
+    // saved Studio indicators (msl_...) are callable too; a script calling itself (directly or in a loop) stops here
+    if (depth >= 3) throw new Error(`ind.builtin("${id}"): indicators call each other more than 3 levels deep (a script probably calls itself)`)
+    depth++
+    try { return resolveInner(id, def, params, s) } finally { depth-- }
+  })
+  function resolveInner(id: string, def: IndicatorDef, params: number[], s: MslSeriesCtx) {
     const p: Record<string, number> = {}
     def.params.forEach((pd, i) => { p[pd.key] = Number.isFinite(params[i]) ? params[i] : pd.default })
     const L = s.close.length
@@ -53,7 +119,7 @@ export function installBuiltinResolver(): void {
       out = def.compute(cs, p)
     }
     return { lines: out.lines.map((l) => ({ key: l.key, values: l.values.slice(0, L) })), ...(out.hist ? { hist: out.hist.values.slice(0, L) } : {}) }
-  })
+  }
 }
 /** reads (other timeframes / partner pairs) the NEXT custom-indicator compute may use - set by withCtx() around computeIndicator() */
 let curCtx: MslIndCtx | undefined
@@ -97,7 +163,7 @@ export class MslCustomService {
 
   async start(ctx: KernelContext): Promise<void> {
     this.ctx = ctx
-    installBuiltinResolver()
+    installBuiltinResolver(this)
     try {
       const raw = JSON.parse(readFileSync(this.path, 'utf8')) as { indicators?: CustomIndicatorSpec[]; chartTypes?: CustomChartTypeSpec[]; drawingTools?: CustomDrawingToolSpec[] }
       for (const s of raw.drawingTools ?? []) if (s && typeof s.id === 'string' && typeof s.script === 'string') this.tools.set(s.id, s)
@@ -315,6 +381,25 @@ export class MslCustomService {
     const script = a.script ?? (a.tool ? this.toolScript(a.tool) : undefined)
     if (!script) return { ok: false as const, error: `unknown drawing tool "${a.tool ?? ''}"` }
     return evalDrawingTool(script, a.anchors, a.inputs, candles, asset)
+  }
+
+  /** library id of a saved indicator by the NAME it was saved with (spaces -> underscores, case ignored), or its id with / without the msl_ prefix */
+  findIndicatorId(name: string): string | undefined {
+    const s = slug(name)
+    for (const sp of this.items.values()) if (sp.id === name || sp.id === 'msl_' + s || slug(sp.name) === s) return this.regIds.get(sp.id) ?? sp.id
+    return undefined
+  }
+  findChartSpec(name: string): CustomChartTypeSpec | undefined {
+    const s = slug(name)
+    for (const sp of this.charts.values()) if (sp.id === name || sp.id === 'mslc_' + s || slug(sp.name) === s) return sp
+    return undefined
+  }
+  /** drawing tool id by saved name, saved id, or built-in id */
+  findToolId(name: string): string | undefined {
+    const s = slug(name)
+    if (this.tools.has(name)) return name
+    for (const sp of this.tools.values()) if (sp.id === 'mslt_' + s || slug(sp.name) === s) return sp.id
+    return BUILTIN_DRAWING_TOOLS.some((b) => b.id === name) ? name : BUILTIN_DRAWING_TOOLS.find((b) => slug(b.id) === s)?.id
   }
 
   // ---------- placed drawings (kernel-side) ----------

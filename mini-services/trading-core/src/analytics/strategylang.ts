@@ -6877,6 +6877,53 @@ export function bridgeField(key: string): string { return key.replace(/\+/g, 'pl
 export type BuiltinIndicatorResolver = (id: string, params: number[], s: MslSeriesCtx) => { lines: { key: string; values: number[] }[]; hist?: number[] } | undefined
 let builtinResolver: BuiltinIndicatorResolver | undefined
 export function setBuiltinIndicatorResolver(fn: BuiltinIndicatorResolver | undefined): void { builtinResolver = fn }
+/** `ind.chart("name"[, params])`: the OHLC of a saved custom chart type (Renko-style types skip bars: the last built bar is carried forward) */
+export type ChartTypeResolver = (id: string, params: number[], s: MslSeriesCtx) => { open: number[]; high: number[]; low: number[]; close: number[] } | undefined
+let chartResolver: ChartTypeResolver | undefined
+export function setChartTypeResolver(fn: ChartTypeResolver | undefined): void { chartResolver = fn }
+function chartCall(args: MslValue[], s: MslSeriesCtx): MslValue {
+  if (typeof args[0] !== 'string') throw new MslRuntimeError('ind.chart("name", param1 ...) needs the saved chart type name as a quoted string, e.g. ind.chart("renko")')
+  if (!chartResolver) throw new MslRuntimeError('ind.chart() is not available in this context')
+  const r = chartResolver(args[0], args.slice(1).map((a) => asNum(a)), s)
+  if (!r) throw new MslRuntimeError(`ind.chart("${args[0]}"): unknown chart type (use the name it was saved with)`)
+  return bundleValue({ open: seriesValue(r.open), high: seriesValue(r.high), low: seriesValue(r.low), close: seriesValue(r.close) })
+}
+
+/** `ind.drawing("tool", t1, p1, t2, p2 ...)` runs a drawing tool (built-in or saved) over explicit anchors; `ind.drawn("tool")` uses the latest drawing of that tool you placed on this pair */
+export type DrawingResolver = (id: string, anchors: { t: number; p: number }[] | undefined, s: MslSeriesCtx) => MslShape[] | undefined
+let drawingResolver: DrawingResolver | undefined
+export function setDrawingResolver(fn: DrawingResolver | undefined): void { drawingResolver = fn }
+function drawingCall(name: string, args: MslValue[], s: MslSeriesCtx): MslValue {
+  if (typeof args[0] !== 'string') throw new MslRuntimeError(`ind.${name}("tool"${name === 'drawing' ? ', t1, p1, t2, p2 ...' : ''}) needs the drawing tool name as a quoted string, e.g. ind.drawn("fib")`)
+  if (!drawingResolver) throw new MslRuntimeError(`ind.${name}() is not available in this context`)
+  let anchors: { t: number; p: number }[] | undefined
+  if (name === 'drawing') {
+    const nums = args.slice(1).map((a) => asNum(a))
+    if (nums.length < 2 || nums.length % 2) throw new MslRuntimeError('ind.drawing("tool", t1, p1, t2, p2 ...) needs time/price pairs')
+    anchors = []
+    for (let i = 0; i < nums.length; i += 2) anchors.push({ t: nums[i], p: nums[i + 1] })
+  }
+  const shapes = drawingResolver(args[0], anchors, s)
+  if (!shapes) {
+    if (name === 'drawn') return bundleValue({ found: 0, n: 0, hi: NaN, lo: NaN, nearest: NaN, dist: NaN })
+    throw new MslRuntimeError(`ind.drawing("${args[0]}"): unknown drawing tool (use the name it was saved with, or a built-in id such as "fib")`)
+  }
+  const lv: number[] = []
+  let hi = -Infinity, lo = Infinity
+  for (const sh of shapes as unknown as Record<string, unknown>[]) {
+    for (const k of ['p1', 'p2', 'p']) { const v = sh[k]; if (typeof v === 'number' && Number.isFinite(v)) { hi = Math.max(hi, v); lo = Math.min(lo, v) } }
+    const k = sh.k
+    if (k === 'hline' && typeof sh.p === 'number') lv.push(sh.p)
+    else if (k === 'line' && typeof sh.p1 === 'number' && sh.p1 === sh.p2) lv.push(sh.p1)
+  }
+  const last = s.close[s.close.length - 1]
+  let nearest = NaN
+  for (const v of lv) if (!Number.isFinite(nearest) || Math.abs(v - last) < Math.abs(nearest - last)) nearest = v
+  const f: Record<string, MslValue> = { found: 1, n: shapes.length, hi: Number.isFinite(hi) ? hi : NaN, lo: Number.isFinite(lo) ? lo : NaN, levels: lv.length, nearest, dist: last - nearest }
+  lv.slice(0, 24).forEach((v, i) => { f['l' + (i + 1)] = v })
+  return bundleValue(f)
+}
+
 function builtinCall(args: MslValue[], s: MslSeriesCtx): MslValue {
   if (typeof args[0] !== 'string') throw new MslRuntimeError('ind.builtin("id", param1, param2 ...) needs the library id as a quoted string, e.g. ind.builtin("rsi", 14)')
   if (!builtinResolver) throw new MslRuntimeError('ind.builtin() is not available in this context (the indicator library is not loaded)')
@@ -6896,6 +6943,11 @@ function indicatorCall(name: string, args: MslValue[], s: MslSeriesCtx): MslValu
   switch (name) {
     case 'builtin':
       return builtinCall(args, s)
+    case 'chart':
+      return chartCall(args, s)
+    case 'drawing':
+    case 'drawn':
+      return drawingCall(name, args, s)
     case 'rsi':
       return seriesValue(rsiInd(close, n(0, 14)))
     case 'ema':
@@ -7065,7 +7117,7 @@ function evalExpr(e: Expr, env: Record<string, MslValue>, ctx: EvalEnv): MslValu
         // trading the 1m. Every ind.* param is otherwise numeric, so a
         // trailing string argument is unambiguous.
         // ind.ma("type", len[, v][, "tf"]): the FIRST string is the MA type, so only a string in position 3+ is a timeframe
-        const tf = args.length && typeof args[args.length - 1] === 'string' && (e.name === 'pmax' || e.name === 'lux' || e.name === 'hull' || e.name === 'builtin' ? /^\d+[smhd]$/.test(String(args[args.length - 1])) : e.name !== 'ma' || args.length >= 3) ? (args.pop() as string) : undefined
+        const tf = args.length && typeof args[args.length - 1] === 'string' && (e.name === 'pmax' || e.name === 'lux' || e.name === 'hull' || e.name === 'builtin' || e.name === 'chart' || e.name === 'drawing' || e.name === 'drawn' ? /^\d+[smhd]$/.test(String(args[args.length - 1])) : e.name !== 'ma' || args.length >= 3) ? (args.pop() as string) : undefined
         return indicatorCall(e.name, args, requireSeries(ctx, tf))
       }
       // `tick.delta(5)` etc - same namespace-marker special case as "ind",
