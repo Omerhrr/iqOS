@@ -1,0 +1,137 @@
+// IQAIR//OS - IQ Option traders mood (the buy/sell sentiment bar next to the chart).
+// The sidecar subscribes IQ's `traders-mood-changed` stream and serves it at /mood; this plugin polls it for the pairs the OS cares about, keeps a recorded
+// history per pair (data/mood_history.json) so MSL can read it in live AND in backtests (`ind.mood()` -> .call .put .bias .age .n), and serves /mood.
+import { mkdirSync, readFileSync, writeFileSync } from 'node:fs'
+import { join } from 'node:path'
+import type { KernelContext, Plugin } from '../kernel'
+import { setMoodResolver, type MslSeriesCtx } from '../analytics/strategylang'
+
+const SWEEP_MS = 10_000
+const PULL_CAP = 10
+const HIST_MAX = 20_000
+const MIN_GAP_S = 20
+const WATCH_MS = 10 * 60_000
+const SAVE_MS = 60_000
+
+export interface MoodPoint { t: number; call: number }
+
+/** per-bar series from recorded samples: bar i reads the latest sample at or before its CLOSE (what a decision at that close could have seen); NaN before the first sample */
+export function moodSeries(hist: MoodPoint[], times: number[], barSec: number): { call: number[]; put: number[] } {
+  const call: number[] = [], put: number[] = []
+  let j = -1
+  for (let i = 0; i < times.length; i++) {
+    const end = times[i] + barSec
+    while (j + 1 < hist.length && hist[j + 1].t <= end) j++
+    const v = j >= 0 ? hist[j].call : NaN
+    call.push(v); put.push(Number.isFinite(v) ? 100 - v : NaN)
+  }
+  return { call, put }
+}
+
+export class MoodService {
+  private ctx!: KernelContext
+  private hist = new Map<string, MoodPoint[]>()
+  private watch = new Map<string, number>()
+  private timer: ReturnType<typeof setInterval> | null = null
+  private saveTimer: ReturnType<typeof setInterval> | null = null
+  private dirty = false
+  private path = join(process.cwd(), 'data', 'mood_history.json')
+  private market!: { mode: string; liveUrl: string; activeAsset: string }
+
+  async start(ctx: KernelContext): Promise<void> {
+    this.ctx = ctx
+    this.market = ctx.use('market')
+    try {
+      const raw = JSON.parse(readFileSync(this.path, 'utf8')) as Record<string, MoodPoint[]>
+      for (const [a, h] of Object.entries(raw)) if (Array.isArray(h)) this.hist.set(a, h.filter((x) => x && Number.isFinite(x.t) && Number.isFinite(x.call)).slice(-HIST_MAX))
+    } catch { /* first run */ }
+    setMoodResolver((asset, s) => this.resolve(asset, s))
+    this.timer = setInterval(() => void this.sweep(), SWEEP_MS)
+    this.saveTimer = setInterval(() => this.save(), SAVE_MS)
+    ;(this.timer as { unref?: () => void }).unref?.()
+    ;(this.saveTimer as { unref?: () => void }).unref?.()
+    ctx.log('mood', 'IQ Option traders-mood recorder online')
+  }
+
+  stop(): void {
+    if (this.timer) clearInterval(this.timer)
+    if (this.saveTimer) clearInterval(this.saveTimer)
+    this.save()
+  }
+
+  private save(): void {
+    if (!this.dirty) return
+    try {
+      mkdirSync(join(process.cwd(), 'data'), { recursive: true })
+      writeFileSync(this.path, JSON.stringify(Object.fromEntries(this.hist)))
+      this.dirty = false
+    } catch { /* never break the kernel */ }
+  }
+
+  /** keep this pair sampled for the next 10 minutes (scripts / the chart ask for it) */
+  ensure(asset: string): void { if (asset) this.watch.set(asset.toUpperCase(), Date.now() + WATCH_MS) }
+
+  history(asset: string): MoodPoint[] { return this.hist.get(asset.toUpperCase()) ?? [] }
+
+  latest(asset: string): MoodPoint | undefined { const h = this.history(asset); return h[h.length - 1] }
+
+  private record(asset: string, call: number, t: number): void {
+    const key = asset.toUpperCase()
+    let h = this.hist.get(key)
+    if (!h) { h = []; this.hist.set(key, h) }
+    const last = h[h.length - 1]
+    if (last && last.call === call && t - last.t < MIN_GAP_S) return
+    if (last && t - last.t < 2) return
+    h.push({ t, call })
+    if (h.length > HIST_MAX) h.splice(0, h.length - HIST_MAX)
+    this.dirty = true
+  }
+
+  /** one live pull of the sidecar's /mood for an asset; returns the latest reading */
+  async pull(asset: string): Promise<{ call: number; put: number; ts: number } | null> {
+    if (this.market.mode !== 'live') return null
+    try {
+      const res = await fetch(`${this.market.liveUrl.replace(/\/$/, '')}/mood?asset=${encodeURIComponent(asset)}`, { signal: AbortSignal.timeout(4_000) })
+      const d = (await res.json()) as { ok?: boolean; data?: { call?: number | null; ts?: number | null; history?: [number, number][] }; call?: number | null; ts?: number | null; history?: [number, number][] }
+      const body = d?.data ?? d
+      if (!d?.ok && !body) return null
+      for (const [t, v] of body.history ?? []) if (Number.isFinite(t) && Number.isFinite(v)) this.record(asset, v, t)
+      if (body.call == null || !Number.isFinite(body.call)) return null
+      const ts = body.ts ?? Date.now() / 1000
+      this.record(asset, body.call, ts)
+      return { call: body.call, put: 100 - body.call, ts }
+    } catch { return null }
+  }
+
+  private async sweep(): Promise<void> {
+    if (this.market.mode !== 'live') return
+    const assets = new Set<string>([this.market.activeAsset.toUpperCase()])
+    const now = Date.now()
+    for (const [a, exp] of this.watch) { if (exp < now) this.watch.delete(a); else assets.add(a) }
+    for (const name of ['metaTrader', 'omniTrader', 'mode', 'autopilot']) {
+      try { for (const a of this.ctx.use<{ pinnedAssets?: () => string[] }>(name)?.pinnedAssets?.() ?? []) assets.add(a.toUpperCase()) } catch { /* engine not loaded */ }
+    }
+    for (const a of [...assets].slice(0, PULL_CAP)) await this.pull(a)
+  }
+
+  private resolve(asset: string | undefined, s: MslSeriesCtx): { call: number[]; put: number[]; ageSec: number; samples: number } | undefined {
+    const a = (asset ?? s.asset ?? '').toUpperCase()
+    if (!a || !s.time) return undefined
+    this.ensure(a)
+    if (this.market.mode === 'live' && !this.history(a).length) void this.pull(a)
+    const h = this.history(a)
+    if (!h.length) return undefined
+    const barSec = s.time.length > 1 ? s.time[1] - s.time[0] : 60
+    const { call, put } = moodSeries(h, s.time, barSec)
+    return { call, put, ageSec: Math.max(0, Math.round(Date.now() / 1000 - h[h.length - 1].t)), samples: h.length }
+  }
+}
+
+export const moodPlugin: Plugin = {
+  name: 'mood',
+  start: async (ctx) => {
+    const svc = new MoodService()
+    ctx.provide('mood', svc)
+    await svc.start(ctx)
+  },
+}
