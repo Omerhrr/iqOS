@@ -1,6 +1,6 @@
 import { NextRequest, NextResponse } from 'next/server'
 import { chatComplete, enabledProviders, type ChatMessage } from '@/lib/llm'
-import { AI_LEARNING_AGENT_KNOWLEDGE, AI_TRADER_KNOWLEDGE, META_STRATEGY_MSL_KNOWLEDGE, MSL_RAW_PRIMITIVES_KNOWLEDGE, MSL_MODEL_NAMESPACES_KNOWLEDGE, BRAIN_TRADER_KNOWLEDGE, SCRIPT_PANEL_KNOWLEDGE, INDICATOR_STUDIO_KNOWLEDGE } from '@/lib/copilotKnowledge'
+import { AI_LEARNING_AGENT_KNOWLEDGE, AI_TRADER_KNOWLEDGE, META_STRATEGY_MSL_KNOWLEDGE, MSL_RAW_PRIMITIVES_KNOWLEDGE, MSL_MODEL_NAMESPACES_KNOWLEDGE, BRAIN_TRADER_KNOWLEDGE, SCRIPT_PANEL_KNOWLEDGE, INDICATOR_STUDIO_KNOWLEDGE, DRAWING_STUDIO_KNOWLEDGE } from '@/lib/copilotKnowledge'
 
 // IQAIR//OS - Copilot v2: a streaming agent harness.
 // The LLM drives the trading-core kernel through a 20-tool loop and the run is
@@ -2202,7 +2202,7 @@ const TOOLS: ToolSpec[] = [
   // ---------- OS control (executed client-side) ----------
   {
     name: 'ui_control',
-    description: `Operate the user's OS interface. ALWAYS pass "cmd" - one of: set_asset (+"asset":"BTCUSD"), set_tf (+"tf":"5m"), set_chart_type (+"chartType":"heikin-ashi" - candles|hollow|bars|line|area|baseline|heikin-ashi|renko|pointfigure|rangebars|volumebars|footprint|otcfootprint|tickfootprint|tpo|tickchart|ivhv|linebreak|kagi|kagi-overlay|volumeprofile|deltaprofile|swing|effort|mrc|outcome-memory|pulse|spring|echo|expiry-radar|expiry-surface, or a custom MSL chart type id like mslc_smooth_candles from chart_type_list), add_indicator (+"id":"bollinger", optional "params":{...}, "pane":"overlay"|"sub"), remove_indicator (+"id":"macd"), clear_indicators. Use it to set up the workspace for your analysis.`,
+    description: `Operate the user's OS interface. ALWAYS pass "cmd" - one of: set_asset (+"asset":"BTCUSD"), set_tf (+"tf":"5m"), set_chart_type (+"chartType":"heikin-ashi" - candles|hollow|bars|line|area|baseline|heikin-ashi|renko|pointfigure|rangebars|volumebars|footprint|otcfootprint|tickfootprint|tpo|tickchart|ivhv|linebreak|kagi|kagi-overlay|volumeprofile|deltaprofile|swing|effort|mrc|outcome-memory|pulse|spring|echo|expiry-radar|expiry-surface, or a custom MSL chart type id like mslc_smooth_candles from chart_type_list), use_drawing_tool {tool: id from drawing_tool_list - arms it on the chart}, add_indicator (+"id":"bollinger", optional "params":{...}, "pane":"overlay"|"sub"), remove_indicator (+"id":"macd"), clear_indicators. Use it to set up the workspace for your analysis.`,
     args: '{"cmd": "set_asset", "asset": "BTCUSD"}  |  {"cmd": "add_indicator", "id": "macd", "pane": "sub"}',
     run: async (aRaw, ctx) => {
       const ALL_TFS = ['5s', '15s', '30s', '1m', '2m', '5m', '15m', '30m', '1h', '4h', '1d']
@@ -2265,10 +2265,10 @@ const TOOLS: ToolSpec[] = [
       }
       // ---- build command queue (inferred from args when cmd is missing) ----
       const queue: { cmd: string; args: Record<string, unknown> }[] = []
-      if (cmd && ['set_asset', 'set_tf', 'set_chart_type', 'add_indicator', 'remove_indicator', 'clear_indicators'].includes(cmd)) {
+      if (cmd && ['set_asset', 'set_tf', 'set_chart_type', 'add_indicator', 'remove_indicator', 'clear_indicators', 'use_drawing_tool'].includes(cmd)) {
         queue.push({ cmd, args: src })
       } else if (cmd) {
-        return { ok: false, error: `unknown ui cmd "${cmdRaw}" - use set_asset|set_tf|set_chart_type|add_indicator|remove_indicator|clear_indicators` }
+        return { ok: false, error: `unknown ui cmd "${cmdRaw}" - use set_asset|set_tf|set_chart_type|add_indicator|remove_indicator|clear_indicators|use_drawing_tool` }
       } else {
         if (val('asset') !== undefined) queue.push({ cmd: 'set_asset', args: { asset: val('asset') } })
         if (val('tf') !== undefined) queue.push({ cmd: 'set_tf', args: { tf: val('tf') } })
@@ -2301,6 +2301,13 @@ const TOOLS: ToolSpec[] = [
           if (!ALL_TFS.includes(tfv)) return { ok: false, error: `invalid tf "${tfv}" - use ${ALL_TFS.join('|')}` }
           ctx.emit({ type: 'ui', cmd: 'set_tf', args: { tf: tfv } })
           applied.push(`tf=${tfv}`)
+        } else if (c === 'use_drawing_tool') {
+          // arm a drawing tool on the chart (built-in id like fibext, or a saved mslt_ one): the user then clicks the anchors in
+          const id = String(args.tool ?? args.id ?? '').trim()
+          const known = (await coreGet('/msl_drawing_tools?summary=1')) as { builtin?: { id: string }[]; tools?: { id: string }[] }
+          if (!id || !(known.builtin?.some((b) => b.id === id) || known.tools?.some((t) => t.id === id))) return { ok: false, error: `unknown drawing tool "${id}" - see drawing_tool_list` }
+          ctx.emit({ type: 'ui', cmd: 'use_drawing_tool', args: { id } })
+          applied.push(`drawing tool=${id}`)
         } else if (c === 'set_chart_type') {
           // a custom MSL chart type keeps its id as written (mslc_<slug>): the alias pass below strips underscores
           const customCt = /^mslc_[a-z0-9_]{1,40}$/i.test(String(args.chartType ?? '').trim()) ? String(args.chartType).trim().toLowerCase() : undefined
@@ -2475,6 +2482,79 @@ const TOOLS: ToolSpec[] = [
     run: (a) => corePost('/msl_indicator_delete', { id: String(a.id ?? '') }),
   },
   {
+    name: 'drawing_tool_list',
+    description: 'List the Drawing Tool Library: built-in drawing tools (id, name, category, anchors = clicks needed, native) and the user\'s custom MSL tools (id "mslt_<slug>", name, script, anchors, params). Built-ins come without source - call drawing_tool_source. "replaced" maps a built-in tool id to the saved tool that takes it over.',
+    args: '{}',
+    run: () => coreGet('/msl_drawing_tools?summary=1'),
+  },
+  {
+    name: 'drawing_tool_source',
+    description: 'MSL source of ONE built-in drawing tool by id (e.g. "fib", "pitchfork", "regression", "longpos") to read, explain or fork (edit then drawing_tool_save as a custom copy, or add tool.replaces("<id>") to take the built-in over for new drawings).',
+    args: '{"id": "fib"}',
+    run: (a) => coreGet(`/msl_drawing_tools?id=${encodeURIComponent(String(a.id ?? ''))}`),
+  },
+  {
+    name: 'drawing_tool_test',
+    description: 'Run a drawing-tool script WITHOUT saving: returns {ok, shapes (what it drew), anchors, params} or {ok:false, error}. Anchors default to sample points on the recent bars; pass anchors [{t: epochSec, p: price}, ...] to test exact points. ALWAYS test before drawing_tool_save and fix the error. Summarize the shape kinds/count - do not dump the arrays.',
+    args: '{"script": "tool.title(\\"Mid line\\")\\ntool.anchors(2)\\nshape.line(anchor.t(1), (anchor.p(1)+anchor.p(2))/2, anchor.t(2), (anchor.p(1)+anchor.p(2))/2)", "asset": "EURUSD", "tf": "1m"}',
+    run: async (a) => {
+      const r = (await corePost('/msl_drawing_eval', { script: String(a.script ?? ''), tool: a.tool, anchors: a.anchors, inputs: a.inputs, asset: a.asset, tf: a.tf })) as { ok?: boolean; shapes?: { k: string }[] }
+      if (r.ok && Array.isArray(r.shapes)) { const kinds: Record<string, number> = {}; for (const s of r.shapes) kinds[s.k] = (kinds[s.k] ?? 0) + 1; return { ...r, shapes: r.shapes.slice(0, 6), shapeCount: r.shapes.length, kinds } }
+      return r
+    },
+  },
+  {
+    name: 'drawing_tool_save',
+    description: 'Create or update a custom MSL drawing tool in the kernel library (it appears in the Drawing Tool Library and Drawing Studio). Test with drawing_tool_test FIRST. Omit id to create; pass an existing "mslt_..." id to overwrite. A script with tool.replaces("<built-in id>") takes that built-in tool over for NEW drawings - tell the user and get a yes first. Returns {tool:{id,name,anchors}} - then offer ui_control use_drawing_tool with that id.',
+    args: '{"script": "tool.title(\\"Mid line\\")\\ntool.anchors(2)\\nshape.line(anchor.t(1), (anchor.p(1)+anchor.p(2))/2, anchor.t(2), (anchor.p(1)+anchor.p(2))/2)", "name": "Mid line"}',
+    run: (a, ctx) => { ctx.emit({ type: 'ui', cmd: 'drawing_tools_changed', args: {} }); return corePost('/msl_drawing_tool_save', { id: a.id, name: a.name, script: String(a.script ?? '') }) },
+  },
+  {
+    name: 'drawing_tool_delete',
+    description: 'Delete a custom MSL drawing tool by id ("mslt_..."). Confirm with the user in plain words first - name it. Drawings already placed with it stop rendering.',
+    args: '{"id": "mslt_mid_line"}',
+    run: (a, ctx) => { ctx.emit({ type: 'ui', cmd: 'drawing_tools_changed', args: {} }); return corePost('/msl_drawing_tool_delete', { id: String(a.id ?? '') }) },
+  },
+  {
+    name: 'drawing_list',
+    description: 'The drawings currently placed on a pair (kernel-side, same ones the chart shows): [{id, type ("msl" for MSL tools, else trend/ray/fib/...), tool, pts [{t: epochSec, p: price}], inputs, color}].',
+    args: '{"asset": "EURUSD"}',
+    run: (a) => coreGet(`/drawings?asset=${encodeURIComponent(String(a.asset ?? ''))}`),
+  },
+  {
+    name: 'drawing_place',
+    description: 'Place a drawing on a pair\'s chart using ANY drawing tool id (built-in like "fib", "fibext", "pitchfork", "regression", "longpos" or a saved "mslt_..." one): pts = the clicked anchors [{t: epochSec, p: price}] (count = the tool\'s anchors; use candle times from a market read), optional inputs. The chart reloads its drawings. Use when the user says "draw a fib from X to Y". Not a trade.',
+    args: '{"asset": "EURUSD", "tool": "fibext", "pts": [{"t": 1700000000, "p": 1.08}, {"t": 1700003600, "p": 1.09}, {"t": 1700005400, "p": 1.085}], "inputs": {}}',
+    run: async (a, ctx) => {
+      const asset = String(a.asset ?? ''); const tool = String(a.tool ?? '')
+      const list = (await coreGet('/msl_drawing_tools?summary=1')) as { builtin?: { id: string; anchors: number; native: boolean }[]; tools?: { id: string; anchors?: number }[] }
+      const info = list.builtin?.find((b) => b.id === tool) ?? list.tools?.find((t) => t.id === tool)
+      if (!info) return { ok: false, error: `unknown drawing tool "${tool}" - see drawing_tool_list` }
+      const pts = (Array.isArray(a.pts) ? a.pts : []).map((p: { t?: number; p?: number }) => ({ t: Number(p.t), p: Number(p.p) })).filter((p: { t: number; p: number }) => Number.isFinite(p.t) && Number.isFinite(p.p))
+      const need = info.anchors ?? 2
+      if (pts.length !== need) return { ok: false, error: `${tool} needs ${need} point(s), got ${pts.length}` }
+      const native = ['trend', 'ray', 'arrow', 'channel', 'hline', 'vline', 'rect', 'fib', 'text'].includes(tool)
+      const existing = ((await coreGet(`/drawings?asset=${encodeURIComponent(asset)}`)) as { drawings?: unknown[] }).drawings ?? []
+      const d = { id: Math.random().toString(36).slice(2, 10), type: native ? tool : 'msl', ...(native ? {} : { tool, n: need, inputs: (a.inputs as object) ?? {} }), pts, color: typeof a.color === 'string' ? a.color : '#38bdf8', width: 1.5, dash: false, fill: tool === 'rect' ? 0.12 : tool === 'fib' ? 0.06 : tool === 'channel' ? 0.08 : 0, ext: tool === 'fib', ...(tool === 'text' ? { text: String(a.text ?? 'note') } : {}) }
+      const r = await corePost('/drawings_save', { asset, drawings: [...existing, d] })
+      ctx.emit({ type: 'ui', cmd: 'reload_drawings', args: {} })
+      return { ok: true, id: d.id, saved: r }
+    },
+  },
+  {
+    name: 'drawing_remove',
+    description: 'Remove one placed drawing by id (from drawing_list) or all of them on a pair with all:true. Confirm with the user first when removing all.',
+    args: '{"asset": "EURUSD", "id": "ab12cd34"}',
+    run: async (a, ctx) => {
+      const asset = String(a.asset ?? '')
+      const existing = ((await coreGet(`/drawings?asset=${encodeURIComponent(asset)}`)) as { drawings?: { id: string }[] }).drawings ?? []
+      const keep = a.all === true ? [] : existing.filter((d) => d.id !== String(a.id ?? ''))
+      await corePost('/drawings_save', { asset, drawings: keep })
+      ctx.emit({ type: 'ui', cmd: 'reload_drawings', args: {} })
+      return { ok: true, removed: existing.length - keep.length }
+    },
+  },
+  {
     name: 'chart_type_list',
     description: 'List chart types for the Chart Studio: custom MSL chart types (id "mslc_<slug>", name, script) and the built-in ones that are scriptable with their source (candles, heikin). Other built-ins (renko, point&figure, range/volume bars, footprint, tpo, tick charts, hollow/bars/line/area/baseline) are engine-backed or drawing styles with no source - notes explains each. Use the id with ui_control set_chart_type.',
     args: '{}',
@@ -2637,6 +2717,7 @@ SYNTHETIC-DATA TRAP: asset_sweep rows carry liveDataPct - the % of the tested wi
 - ${MSL_MODEL_NAMESPACES_KNOWLEDGE}
 - ${SCRIPT_PANEL_KNOWLEDGE}
 - ${INDICATOR_STUDIO_KNOWLEDGE}
+- ${DRAWING_STUDIO_KNOWLEDGE}
 - ${BRAIN_TRADER_KNOWLEDGE}
 - When the user asks to be notified/watch an instrument ("alert me when...", "let me know if..."), create an alert rule with alert_rule_create and confirm the trigger in plain words. NEVER use alert rules to trade - they only notify.
 - NEVER promise profits. Always frame outputs as probabilistic analysis, not certainty.

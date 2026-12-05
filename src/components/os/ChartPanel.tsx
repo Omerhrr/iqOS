@@ -3085,6 +3085,13 @@ export default function ChartPanel({
   const [showStory, setShowStory] = useState(false)
   // DR: drawing tools (components/os/DrawingLayer.tsx)
   const [showDraw, setShowDraw] = useState(false)
+  // a drawing tool picked in the Drawing Tool Library / Studio / Copilot: open DR and arm it (nonce re-arms the same tool)
+  const [armTool, setArmTool] = useState<{ id: string; nonce: number } | undefined>(undefined)
+  useEffect(() => {
+    const on = (e: Event) => { const id = (e as CustomEvent).detail?.id; if (typeof id === 'string' && id) { setShowDraw(true); setArmTool({ id, nonce: Date.now() }) } }
+    window.addEventListener('msl-use-drawing-tool', on)
+    return () => window.removeEventListener('msl-use-drawing-tool', on)
+  }, [])
   // SHIFT: empty bars kept to the right of the newest candle (CHART_SHIFT_BARS) so the last candle / lines / indicators are not jammed against the price axis.
 
   const [hostEl, setHostEl] = useState<HTMLDivElement | null>(null)
@@ -3827,7 +3834,7 @@ export default function ChartPanel({
 
       <div ref={hostRef} className="min-h-0 flex-1" />
       <PlanOverlay open={showPlan} chartRef={chartRef} seriesRef={priceSeriesRef} host={hostEl} bars={candles} asset={digitsTicker} tf={tf ?? '5m'} tfSeconds={TIMEFRAME_SECONDS[tf ?? '1m'] ?? 60} onPlan={setPlanData} />
-      <DrawingLayer open={showDraw} chartRef={chartRef} seriesRef={priceSeriesRef} host={hostEl} bars={candles} asset={digitsTicker} tfSeconds={TIMEFRAME_SECONDS[tf ?? '1m'] ?? 60} />
+      <DrawingLayer open={showDraw} chartRef={chartRef} seriesRef={priceSeriesRef} host={hostEl} bars={candles} asset={digitsTicker} tfSeconds={TIMEFRAME_SECONDS[tf ?? '1m'] ?? 60} armTool={armTool} />
       {(chartType === 'footprint' || chartType === 'tpo' || chartType === 'otcfootprint' || chartType === 'tickfootprint' || chartType === 'volumeprofile' || chartType === 'deltaprofile' || chartType === 'pulse' || chartType === 'expiryRadar' || chartType === 'expirySurface') && (
         <div className="absolute inset-x-0 bottom-[30px] top-0 z-[5] bg-[#0b111c]">
           <canvas ref={customCanvasRef} className="block h-full w-full" />

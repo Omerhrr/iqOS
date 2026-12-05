@@ -15,10 +15,15 @@ import type { MslPlotOut, MslInputValue } from '../analytics/strategylang'
 import { sanitizeInputOverrides, listScriptInputs } from '../analytics/strategylang'
 import { TIMEFRAME_SECONDS, type Candle, type IndicatorOutput, type Timeframe } from '../types'
 import { parseStrategyScript } from '../analytics/strategylang'
+import { readDrawingMeta, evalDrawingTool, type MslDrawingMeta, type DrawingAnchor } from '../analytics/msldrawing'
+import { BUILTIN_DRAWING_TOOLS } from '../analytics/builtindrawings'
 
 export interface CustomIndicatorSpec { id: string; name: string; script: string; updatedAt: number }
 /** an MSL chart type: a script that builds each bar with plot.candle(o,h,l,c) (id 'mslc_...') */
 export type CustomChartTypeSpec = CustomIndicatorSpec
+/** an MSL drawing tool: a script that calls tool.anchors(n) + shape.* (id 'mslt_...') */
+export type CustomDrawingToolSpec = CustomIndicatorSpec
+export type DrawingToolInfo = CustomDrawingToolSpec & Partial<MslDrawingMeta> & { error?: string }
 
 const MAX_SCRIPT = 20000
 const MAX_SAVED = 60
@@ -81,6 +86,10 @@ export class MslCustomService {
   private ctx!: KernelContext
   private items = new Map<string, CustomIndicatorSpec>()
   private charts = new Map<string, CustomChartTypeSpec>()
+  private tools = new Map<string, CustomDrawingToolSpec>()
+  /** placed drawings per asset (kernel-side so every browser / device and the Copilot see the same ones) */
+  private drawings = new Map<string, unknown[]>()
+  private drawingsPath = join(process.cwd(), 'data', 'msl_drawings.json')
   private live = new Map<string, LiveSub>()
   private timer: ReturnType<typeof setInterval> | null = null
   private livePath = join(process.cwd(), 'data', 'msl_live.json')
@@ -90,13 +99,18 @@ export class MslCustomService {
     this.ctx = ctx
     installBuiltinResolver()
     try {
-      const raw = JSON.parse(readFileSync(this.path, 'utf8')) as { indicators?: CustomIndicatorSpec[]; chartTypes?: CustomChartTypeSpec[] }
+      const raw = JSON.parse(readFileSync(this.path, 'utf8')) as { indicators?: CustomIndicatorSpec[]; chartTypes?: CustomChartTypeSpec[]; drawingTools?: CustomDrawingToolSpec[] }
+      for (const s of raw.drawingTools ?? []) if (s && typeof s.id === 'string' && typeof s.script === 'string') this.tools.set(s.id, s)
       for (const s of raw.chartTypes ?? []) if (s && typeof s.id === 'string' && typeof s.script === 'string') this.charts.set(s.id, s)
       for (const s of raw.indicators ?? []) {
         if (!s || typeof s.id !== 'string' || typeof s.script !== 'string') continue
         try { this.items.set(s.id, s); this.register(s) } catch { /* a script that no longer parses is kept but not offered */ }
       }
     } catch { /* first run */ }
+    try {
+      const rd = JSON.parse(readFileSync(this.drawingsPath, 'utf8')) as Record<string, unknown[]>
+      for (const [a, d] of Object.entries(rd)) if (Array.isArray(d)) this.drawings.set(a, d)
+    } catch { /* no drawings yet */ }
     try {
       const rawLive = JSON.parse(readFileSync(this.livePath, 'utf8')) as { subs?: { key: string; id: string; asset: string; tf: Timeframe; inputs: Record<string, MslInputValue>; bars: [number, MslPlotOut][] }[] }
       for (const s of rawLive.subs ?? []) this.live.set(s.key, { id: s.id, asset: s.asset, tf: s.tf, inputs: s.inputs ?? {}, lastReq: 0, bars: new Map(s.bars) })
@@ -111,7 +125,7 @@ export class MslCustomService {
   private persist(): void {
     try {
       mkdirSync(join(process.cwd(), 'data'), { recursive: true })
-      writeFileSync(this.path, JSON.stringify({ indicators: [...this.items.values()], chartTypes: [...this.charts.values()] }, null, 2))
+      writeFileSync(this.path, JSON.stringify({ indicators: [...this.items.values()], chartTypes: [...this.charts.values()], drawingTools: [...this.tools.values()] }, null, 2))
     } catch { /* never break the kernel */ }
   }
 
@@ -261,6 +275,56 @@ export class MslCustomService {
     this.items.set(id, spec)
     this.persist()
     return spec
+  }
+
+  // ---------- drawing tools ----------
+  private sampleBars(): Candle[] { return Array.from({ length: 200 }, (_, i) => { const x = 100 + Math.sin(i / 9) * 3; return { time: 1700000000 + i * 60, open: x - 0.2, high: x + 0.6, low: x - 0.6, close: x + 0.1, volume: 1 } as Candle }) }
+  listTools(): DrawingToolInfo[] {
+    const bars = this.sampleBars()
+    return [...this.tools.values()].sort((a, b) => b.updatedAt - a.updatedAt).map((s) => { const m = readDrawingMeta(s.script, bars); return m.ok ? { ...s, ...m.meta } : { ...s, error: m.error } })
+  }
+  getTool(id: string): CustomDrawingToolSpec | undefined { return this.tools.get(id) }
+  builtinTools() { return BUILTIN_DRAWING_TOOLS }
+  /** the saved tool that takes over a built-in tool id (tool.replaces("fib")), if any */
+  toolReplacements(): Record<string, string> { const r: Record<string, string> = {}; for (const i of this.listTools()) if (i.replaces) r[i.replaces] = i.id; return r }
+  /** script of a tool id: a saved 'mslt_' tool, or a built-in tool's own source */
+  toolScript(id: string): string | undefined { return this.tools.get(id)?.script ?? BUILTIN_DRAWING_TOOLS.find((b) => b.id === id)?.source }
+  saveTool(input: { id?: string; name?: string; script?: string }): DrawingToolInfo {
+    const script = String(input.script ?? '')
+    if (!script.trim()) throw new Error('script is empty')
+    if (script.length > MAX_SCRIPT) throw new Error(`script is too long (max ${MAX_SCRIPT} chars)`)
+    const m = readDrawingMeta(script, this.sampleBars())
+    if (!m.ok) throw new Error(m.error)
+    if (m.meta.replaces && !BUILTIN_DRAWING_TOOLS.some((b) => b.id === m.meta.replaces)) throw new Error(`tool.replaces("${m.meta.replaces}"): not a built-in drawing tool id (see Drawing Studio)`)
+    const name = (input.name ?? m.meta.title).trim().slice(0, 40) || 'Custom tool'
+    let id = input.id && /^mslt_[a-z0-9_]{1,40}$/.test(input.id) ? input.id : ''
+    if (!id) {
+      const base = 'mslt_' + (name.toLowerCase().replace(/[^a-z0-9]+/g, '_').replace(/^_+|_+$/g, '').slice(0, 30) || 'tool')
+      id = base
+      for (let k = 2; this.tools.has(id); k++) id = `${base}_${k}`
+    }
+    if (!this.tools.has(id) && this.tools.size >= 80) throw new Error('at most 80 custom drawing tools')
+    const spec: CustomDrawingToolSpec = { id, name, script, updatedAt: Date.now() }
+    this.tools.set(id, spec)
+    this.persist()
+    return { ...spec, ...m.meta }
+  }
+  removeTool(id: string): boolean { const had = this.tools.delete(id); if (had) this.persist(); return had }
+  /** run a tool (saved id, built-in id, or a raw script) for the clicked anchors */
+  evalTool(a: { tool?: string; script?: string; anchors: DrawingAnchor[]; inputs?: Record<string, number | string | boolean> }, candles: Candle[], asset?: string) {
+    const script = a.script ?? (a.tool ? this.toolScript(a.tool) : undefined)
+    if (!script) return { ok: false as const, error: `unknown drawing tool "${a.tool ?? ''}"` }
+    return evalDrawingTool(script, a.anchors, a.inputs, candles, asset)
+  }
+
+  // ---------- placed drawings (kernel-side) ----------
+  drawingsFor(asset: string): unknown[] { return this.drawings.get(asset) ?? [] }
+  setDrawings(asset: string, list: unknown[]): void {
+    if (!asset || asset.length > 40) throw new Error('bad asset')
+    if (!Array.isArray(list) || list.length > 500) throw new Error('at most 500 drawings per asset')
+    if (JSON.stringify(list).length > 600_000) throw new Error('drawings too large')
+    if (list.length) this.drawings.set(asset, list); else this.drawings.delete(asset)
+    try { mkdirSync(join(process.cwd(), 'data'), { recursive: true }); writeFileSync(this.drawingsPath, JSON.stringify(Object.fromEntries(this.drawings))) } catch { /* never break the kernel */ }
   }
 
   listCharts(): CustomChartTypeSpec[] { return [...this.charts.values()].sort((a, b) => b.updatedAt - a.updatedAt) }

@@ -8,13 +8,27 @@
 
 import { useCallback, useEffect, useRef, useState } from 'react'
 import type { IChartApi, Logical } from 'lightweight-charts'
+import { osGet, osPost } from '@/lib/os/client'
 
-type Tool = 'cursor' | 'trend' | 'ray' | 'arrow' | 'channel' | 'hline' | 'vline' | 'rect' | 'fib' | 'text'
+// a tool id: 'cursor', one of the hand-coded NATIVE tools below, or the id of an MSL drawing tool (built-in 'fibext' ..., or a saved 'mslt_...' one) whose script the kernel runs
+type Tool = string
+/** one shape an MSL drawing tool emitted (times in epoch seconds, absolute prices) - see kernel analytics/strategylang.ts MslShape */
+type MslShape =
+  | { k: 'line'; t1: number; p1: number; t2: number; p2: number; color?: string; width?: number; style?: string; ext?: 'none' | 'right' | 'both' }
+  | { k: 'hline'; p: number; color?: string; width?: number; style?: string; text?: string }
+  | { k: 'vline'; t: number; color?: string; width?: number; style?: string }
+  | { k: 'box' | 'ellipse'; t1: number; p1: number; t2: number; p2: number; color?: string; fill?: number; width?: number; ext?: 'none' | 'right' }
+  | { k: 'arrow'; t1: number; p1: number; t2: number; p2: number; color?: string; width?: number }
+  | { k: 'text'; t: number; p: number; text: string; color?: string; size?: number }
+  | { k: 'poly'; pts: { t: number; p: number }[]; color?: string; fill?: number; width?: number; closed?: boolean }
+  | { k: 'circle'; t1: number; p1: number; t2: number; p2: number; scale?: number; color?: string; fill?: number; width?: number }
+  | { k: 'spiral'; t1: number; p1: number; t2: number; p2: number; color?: string; width?: number }
+interface MslToolInfo { id: string; name: string; anchors: number; native?: boolean; freehand?: boolean; params?: { key: string; label: string; default: number; min: number; max: number }[] }
 interface Pt { t: number; p: number }
-interface Drawing { id: string; type: Exclude<Tool, 'cursor'>; pts: Pt[]; color: string; width: number; dash: boolean; fill: number; ext: boolean; text?: string }
+interface Drawing { id: string; /** in-progress freehand stroke */ free?: boolean; type: string; /** type 'msl': the drawing-tool id */ tool?: string; /** type 'msl': anchors needed */ n?: number; inputs?: Record<string, number | string | boolean>; pts: Pt[]; color: string; width: number; dash: boolean; fill: number; ext: boolean; text?: string }
 interface Bar { time: number; open: number; high: number; low: number; close: number }
 
-const NEED: Record<Exclude<Tool, 'cursor'>, number> = { trend: 2, ray: 2, arrow: 2, channel: 3, hline: 1, vline: 1, rect: 2, fib: 2, text: 1 }
+const NEED: Record<string, number> = { trend: 2, ray: 2, arrow: 2, channel: 3, hline: 1, vline: 1, rect: 2, fib: 2, text: 1 }
 const TOOLS: { id: Tool; label: string; title: string }[] = [
   { id: 'cursor', label: 'SEL', title: 'Select / move drawings (Esc)' },
   { id: 'trend', label: 'TL', title: 'Trendline - drag, or click two points' },
@@ -40,7 +54,12 @@ interface Props {
   bars: Bar[]
   asset: string
   tfSeconds: number
+  /** a drawing tool picked in the Drawing Tool Library (or the Copilot): arms it; nonce re-arms the same tool */
+  armTool?: { id: string; nonce: number }
 }
+
+const TF_NAME: Record<number, string> = { 5: '5s', 15: '15s', 30: '30s', 60: '1m', 120: '2m', 300: '5m', 900: '15m', 1800: '30m', 3600: '1h', 14400: '4h', 86400: '1d' }
+const needOf = (d: { type: string; n?: number }) => (d.type === 'msl' ? d.n ?? 2 : NEED[d.type] ?? 2)
 
 const uid = () => Math.random().toString(36).slice(2, 10)
 const fmtP = (p: number) => (!Number.isFinite(p) ? '-' : Math.abs(p) >= 1000 ? p.toFixed(2) : Math.abs(p) >= 10 ? p.toFixed(3) : p.toFixed(5))
@@ -62,7 +81,91 @@ const reachX = (a: { x: number; y: number }, b: { x: number; y: number }, reach:
   return k > 1 ? { x: reach, y: a.y + (b.y - a.y) * k } : { x: b.x, y: b.y }
 }
 
-export default function DrawingLayer({ open, chartRef, seriesRef, host, bars, asset, tfSeconds }: Props) {
+type PxFn = (pt: Pt) => { x: number; y: number } | null
+const dashOf = (st?: string) => (st === 'dashed' ? [6, 4] : st === 'dotted' ? [2, 3] : [])
+/** a line as two pixel points, extended to the plot edges when ext says so */
+const lineEnds = (a: { x: number; y: number }, b: { x: number; y: number }, ext: string | undefined, W: number) => {
+  if (ext !== 'right' && ext !== 'both') return [a, b] as const
+  const dx = b.x - a.x
+  if (Math.abs(dx) < 1e-6) return [a, b] as const
+  const at = (x: number) => ({ x, y: a.y + ((b.y - a.y) * (x - a.x)) / dx })
+  const right = dx > 0 ? at(W + 400) : at(-400), left = dx > 0 ? at(-400) : at(W + 400)
+  return ext === 'both' ? ([left, right] as const) : ([a, right] as const)
+}
+function paintShapes(g: CanvasRenderingContext2D, shapes: MslShape[], px: PxFn, pl: { w: number; h: number }, base: string, sel: boolean) {
+  for (const sh of shapes) {
+    const col = ('color' in sh && sh.color) || base
+    g.strokeStyle = col; g.fillStyle = col; g.lineWidth = (('width' in sh && sh.width) || 1.5) + (sel ? 0.5 : 0); g.setLineDash('style' in sh ? dashOf(sh.style) : [])
+    if (sh.k === 'line') {
+      const a = px({ t: sh.t1, p: sh.p1 }), b = px({ t: sh.t2, p: sh.p2 }); if (!a || !b) continue
+      const [u, v] = lineEnds(a, b, sh.ext, pl.w); g.beginPath(); g.moveTo(u.x, u.y); g.lineTo(v.x, v.y); g.stroke()
+    } else if (sh.k === 'hline') {
+      const a = px({ t: 0, p: sh.p }); if (!a) continue
+      g.beginPath(); g.moveTo(0, a.y); g.lineTo(pl.w, a.y); g.stroke()
+      g.setLineDash([]); g.fillStyle = col; g.font = '10px ui-monospace, monospace'; g.fillText(sh.text ? sh.text : fmtP(sh.p), pl.w - 70, a.y - 3)
+    } else if (sh.k === 'vline') {
+      const a = px({ t: sh.t, p: 0 }) ?? null; if (!a) continue
+      g.beginPath(); g.moveTo(a.x, 0); g.lineTo(a.x, pl.h); g.stroke()
+    } else if (sh.k === 'box' || sh.k === 'ellipse') {
+      const a = px({ t: sh.t1, p: sh.p1 }), b = px({ t: sh.t2, p: sh.p2 }); if (!a || !b) continue
+      const x0 = Math.min(a.x, b.x), y0 = Math.min(a.y, b.y), w = (sh.ext === 'right' ? pl.w + 400 - x0 : Math.abs(b.x - a.x)), h = Math.abs(b.y - a.y)
+      g.beginPath()
+      if (sh.k === 'box') g.rect(x0, y0, w, h); else g.ellipse(x0 + w / 2, y0 + h / 2, Math.max(1, w / 2), Math.max(1, h / 2), 0, 0, Math.PI * 2)
+      if (sh.fill && sh.fill > 0) { g.save(); g.globalAlpha = sh.fill; g.fill(); g.restore() }
+      g.stroke()
+    } else if (sh.k === 'arrow') {
+      const a = px({ t: sh.t1, p: sh.p1 }), b = px({ t: sh.t2, p: sh.p2 }); if (!a || !b) continue
+      g.beginPath(); g.moveTo(a.x, a.y); g.lineTo(b.x, b.y); g.stroke(); g.setLineDash([])
+      const ang = Math.atan2(b.y - a.y, b.x - a.x), sz = 10 + (sh.width ?? 1.5) * 2
+      g.beginPath(); g.moveTo(b.x, b.y); g.lineTo(b.x - sz * Math.cos(ang - 0.4), b.y - sz * Math.sin(ang - 0.4)); g.lineTo(b.x - sz * Math.cos(ang + 0.4), b.y - sz * Math.sin(ang + 0.4)); g.closePath(); g.fill()
+    } else if (sh.k === 'text') {
+      const a = px({ t: sh.t, p: sh.p }); if (!a) continue
+      g.setLineDash([]); g.font = `${sh.size ?? 11}px ui-sans-serif, system-ui, sans-serif`; g.fillText(sh.text, a.x + 3, a.y - 3)
+    } else if (sh.k === 'circle' || sh.k === 'spiral') {
+      const a = px({ t: sh.t1, p: sh.p1 }), b = px({ t: sh.t2, p: sh.p2 }); if (!a || !b) continue
+      const r0 = Math.hypot(b.x - a.x, b.y - a.y)
+      g.beginPath()
+      if (sh.k === 'circle') { g.arc(a.x, a.y, Math.max(1, r0 * (sh.scale ?? 1)), 0, Math.PI * 2); if (sh.fill && sh.fill > 0) { g.save(); g.globalAlpha = sh.fill; g.fill(); g.restore() } }
+      else { // golden spiral: radius grows by phi every quarter turn, passing through point 2
+        const a0 = Math.atan2(b.y - a.y, b.x - a.x), phi = 1.618034, k = Math.log(phi) / (Math.PI / 2)
+        for (let th = -Math.PI * 2; th <= Math.PI * 3; th += 0.05) { const r = r0 * Math.exp(k * th); if (r > 6000) break; const X = a.x + r * Math.cos(a0 + th), Y = a.y + r * Math.sin(a0 + th); if (th <= -Math.PI * 2 + 1e-9) g.moveTo(X, Y); else g.lineTo(X, Y) }
+      }
+      g.stroke()
+    } else if (sh.k === 'poly') {
+      const q = sh.pts.map(px); if (q.some((v) => !v) || q.length < 2) continue
+      g.beginPath(); g.moveTo(q[0]!.x, q[0]!.y); for (let i = 1; i < q.length; i++) g.lineTo(q[i]!.x, q[i]!.y)
+      if (sh.closed) g.closePath()
+      if (sh.fill && sh.fill > 0 && sh.closed) { g.save(); g.globalAlpha = sh.fill; g.fill(); g.restore() }
+      g.stroke()
+    }
+  }
+  g.setLineDash([])
+}
+function shapesHit(shapes: MslShape[], px: PxFn, x: number, y: number, pl: { w: number; h: number }): boolean {
+  for (const sh of shapes) {
+    if (sh.k === 'line') { const a = px({ t: sh.t1, p: sh.p1 }), b = px({ t: sh.t2, p: sh.p2 }); if (a && b) { const [u, v] = lineEnds(a, b, sh.ext, pl.w); if (distSeg(x, y, u.x, u.y, v.x, v.y) <= HIT) return true } }
+    else if (sh.k === 'arrow') { const a = px({ t: sh.t1, p: sh.p1 }), b = px({ t: sh.t2, p: sh.p2 }); if (a && b && distSeg(x, y, a.x, a.y, b.x, b.y) <= HIT) return true }
+    else if (sh.k === 'hline') { const a = px({ t: 0, p: sh.p }); if (a && Math.abs(y - a.y) <= HIT) return true }
+    else if (sh.k === 'vline') { const a = px({ t: sh.t, p: 0 }); if (a && Math.abs(x - a.x) <= HIT) return true }
+    else if (sh.k === 'box' || sh.k === 'ellipse') {
+      const a = px({ t: sh.t1, p: sh.p1 }), b = px({ t: sh.t2, p: sh.p2 }); if (!a || !b) continue
+      const x0 = Math.min(a.x, b.x), x1 = sh.k === 'box' && sh.ext === 'right' ? pl.w + 400 : Math.max(a.x, b.x), y0 = Math.min(a.y, b.y), y1 = Math.max(a.y, b.y)
+      if (x >= x0 - HIT && x <= x1 + HIT && y >= y0 - HIT && y <= y1 + HIT) return true
+    } else if (sh.k === 'circle' || sh.k === 'spiral') {
+      const a = px({ t: sh.t1, p: sh.p1 }), b = px({ t: sh.t2, p: sh.p2 }); if (!a || !b) continue
+      const r0 = Math.hypot(b.x - a.x, b.y - a.y), d = Math.hypot(x - a.x, y - a.y)
+      if (sh.k === 'circle' ? Math.abs(d - r0 * (sh.scale ?? 1)) <= HIT : d <= r0 * 3) return true
+    } else if (sh.k === 'text') { const a = px({ t: sh.t, p: sh.p }); if (a && x >= a.x - 4 && x <= a.x + 7 * sh.text.length && Math.abs(y - a.y) <= 10) return true }
+    else if (sh.k === 'poly') {
+      const q = sh.pts.map(px); if (q.some((v) => !v)) continue
+      for (let i = 1; i < q.length; i++) if (distSeg(x, y, q[i - 1]!.x, q[i - 1]!.y, q[i]!.x, q[i]!.y) <= HIT) return true
+      if (sh.closed && q.length > 2 && distSeg(x, y, q[q.length - 1]!.x, q[q.length - 1]!.y, q[0]!.x, q[0]!.y) <= HIT) return true
+    }
+  }
+  return false
+}
+
+export default function DrawingLayer({ open, chartRef, seriesRef, host, bars, asset, tfSeconds, armTool }: Props) {
   const canvasRef = useRef<HTMLCanvasElement>(null)
   const [tool, setTool] = useState<Tool>('cursor')
   const [drawings, setDrawings] = useState<Drawing[]>([])
@@ -75,6 +178,7 @@ export default function DrawingLayer({ open, chartRef, seriesRef, host, bars, as
   const dRef = useRef<Drawing[]>(drawings); dRef.current = drawings
   const selRef = useRef<string | null>(selId); selRef.current = selId
   const toolRef = useRef<Tool>(tool); toolRef.current = tool
+  const recentRef = useRef<string[]>([])
   const openRef = useRef(open); openRef.current = open
   const hiddenRef = useRef(hidden); hiddenRef.current = hidden
   const magnetRef = useRef(magnet); magnetRef.current = magnet
@@ -84,6 +188,58 @@ export default function DrawingLayer({ open, chartRef, seriesRef, host, bars, as
   const undoRef = useRef<Drawing[][]>([])
   const redoRef = useRef<Drawing[][]>([])
   const lastPatchPush = useRef(0)
+
+  // ---- MSL drawing tools: library info + shapes computed by the kernel ----
+  const [mslInfo, setMslInfo] = useState<Record<string, MslToolInfo>>({})
+  const [replaced, setReplaced] = useState<Record<string, string>>({})
+  const infoRef = useRef(mslInfo); infoRef.current = mslInfo
+  const replacedRef = useRef(replaced); replacedRef.current = replaced
+  const [recent, setRecent] = useState<string[]>([])
+  recentRef.current = recent
+  const reloadTools = useCallback(() => {
+    osGet<{ ok: boolean; tools: (MslToolInfo & { anchors?: number })[]; builtin: (MslToolInfo & { native: boolean })[]; replaced: Record<string, string> }>('/msl_drawing_tools', { summary: 1 }).then((d) => {
+      if (!d.ok) return
+      const m: Record<string, MslToolInfo> = {}
+      for (const b of d.builtin) m[b.id] = { id: b.id, name: b.name, anchors: b.anchors, native: b.native, freehand: (b as { freehand?: boolean }).freehand }
+      for (const t of d.tools) if (t.anchors) m[t.id] = { id: t.id, name: t.name, anchors: t.anchors, freehand: (t as { freehand?: boolean }).freehand, params: t.params as MslToolInfo['params'] }
+      setMslInfo(m); setReplaced(d.replaced ?? {})
+    }).catch(() => { /* kernel offline: native tools still work */ })
+  }, [])
+  useEffect(() => { reloadTools(); window.addEventListener('msl-drawing-tools-changed', reloadTools); return () => window.removeEventListener('msl-drawing-tools-changed', reloadTools) }, [reloadTools])
+  useEffect(() => { try { setRecent(JSON.parse(localStorage.getItem('iqos:drawings:recent') ?? '[]')) } catch { /* none */ } }, [])
+  useEffect(() => { if (armTool?.id) { draftRef.current = null; placedRef.current = 0; setTool(armTool.id) } }, [armTool])
+  const shapeCache = useRef(new Map<string, MslShape[]>())
+  const lastShapes = useRef(new Map<string, MslShape[]>())
+  const inflight = useRef(new Set<string>())
+  const wanted = useRef(new Map<string, { d: Drawing; k: string }>())
+  /** a native drawing whose tool a saved script took over (tool.replaces) is drawn by that script - existing drawings follow edits too */
+  const eff = (d: Drawing): Drawing => {
+    if (d.type === 'msl') return d
+    const rid = replacedRef.current[d.type]
+    if (!rid || infoRef.current[rid]?.anchors !== d.pts.length) return d
+    return { ...d, type: 'msl', tool: rid, inputs: { ...(d.type === 'text' ? { note: d.text ?? 'note' } : {}), ...(d.ext ? { ext: 1 } : {}) } }
+  }
+  const keyOf = (d: Drawing) => `${d.tool}|${JSON.stringify(d.pts)}|${JSON.stringify(d.inputs ?? {})}|${asset}|${tfSeconds}|${barsRef.current.length ? barsRef.current[barsRef.current.length - 1].time : 0}`
+  const requestShapes = useCallback((d: Drawing, k: string) => {
+    if (inflight.current.has(d.id)) { wanted.current.set(d.id, { d, k }); return }
+    inflight.current.add(d.id)
+    osPost<{ ok: boolean; shapes?: MslShape[] }>('/msl_drawing_eval', { tool: d.tool, anchors: d.pts, inputs: d.inputs, asset, tf: TF_NAME[spRef.current] ?? '1m' })
+      .then((r) => { const sh = r.ok && r.shapes ? r.shapes : []; shapeCache.current.set(k, sh); lastShapes.current.set(d.id, sh); if (shapeCache.current.size > 400) shapeCache.current.delete(shapeCache.current.keys().next().value as string) })
+      .catch(() => { shapeCache.current.set(k, lastShapes.current.get(d.id) ?? []) })
+      .finally(() => {
+        inflight.current.delete(d.id)
+        const w = wanted.current.get(d.id); wanted.current.delete(d.id)
+        if (w && w.k !== k && !shapeCache.current.has(w.k)) requestShapes(w.d, w.k)
+        setVersion((v) => v + 1)
+      })
+  }, [asset])
+  const shapesFor = (d: Drawing): MslShape[] => {
+    const k = keyOf(d)
+    const hit = shapeCache.current.get(k)
+    if (hit) return hit
+    requestShapes(d, k)
+    return lastShapes.current.get(d.id) ?? []
+  }
 
   // ---- undo / redo ----
   const pushUndo = useCallback(() => {
@@ -103,15 +259,34 @@ export default function DrawingLayer({ open, chartRef, seriesRef, host, bars, as
   }, [])
 
   // ---- persistence (per asset) ----
+  // Drawings live in the KERNEL (data/msl_drawings.json: same ones on every browser/device, and the Copilot can see them); this browser keeps a mirror so they show instantly and survive a kernel outage.
   const key = `iqos:drawings:v1:${asset}`
+  const loadedKey = useRef('')
+  const clean = (raw: unknown): Drawing[] => (Array.isArray(raw) ? (raw as Drawing[]).filter((d) => d && (d.type in NEED || d.type === 'msl') && Array.isArray(d.pts)).map((d) => ({ ...d, ext: d.ext ?? d.type === 'fib' })) : [])
+  const [reloadTick, setReloadTick] = useState(0)
+  useEffect(() => { const h = () => setReloadTick((n) => n + 1); window.addEventListener('msl-drawings-changed', h); return () => window.removeEventListener('msl-drawings-changed', h) }, [])
   useEffect(() => {
-    try {
-      const raw = localStorage.getItem(key)
-      setDrawings(raw ? (JSON.parse(raw) as Drawing[]).filter((d) => d && d.type in NEED && Array.isArray(d.pts)).map((d) => ({ ...d, ext: d.ext ?? d.type === 'fib' })) : [])
-    } catch { setDrawings([]) }
-    setSelId(null); undoRef.current = []; redoRef.current = []
-  }, [key])
-  useEffect(() => { try { localStorage.setItem(key, JSON.stringify(drawings)) } catch { /* storage unavailable - drawings stay in memory */ } }, [drawings, key])
+    let alive = true
+    loadedKey.current = ''
+    let local: Drawing[] = []
+    try { local = clean(JSON.parse(localStorage.getItem(key) ?? '[]')) } catch { /* none */ }
+    setDrawings(local); setSelId(null); undoRef.current = []; redoRef.current = []
+    osGet<{ ok: boolean; drawings: unknown[] }>('/drawings', { asset }).then((d) => {
+      if (!alive) return
+      const remote = d.ok ? clean(d.drawings) : []
+      // first run after this update: the kernel has nothing yet, this browser has drawings -> they move to the kernel
+      if (remote.length || !local.length) setDrawings(remote)
+      loadedKey.current = key
+      if (!remote.length && local.length) void osPost('/drawings_save', { asset, drawings: local }).catch(() => {})
+    }).catch(() => { if (alive) loadedKey.current = key })
+    return () => { alive = false }
+  }, [key, asset, reloadTick])
+  useEffect(() => {
+    try { localStorage.setItem(key, JSON.stringify(drawings)) } catch { /* storage unavailable - drawings stay in memory */ }
+    if (loadedKey.current !== key) return // still loading: never overwrite the kernel copy with an empty list
+    const t = setTimeout(() => { void osPost('/drawings_save', { asset, drawings }).catch(() => {}) }, 800)
+    return () => clearTimeout(t)
+  }, [drawings, key, asset])
   useEffect(() => { try { setMagnet(localStorage.getItem('iqos:drawings:magnet') === '1') } catch { /* default off */ } }, [])
   useEffect(() => { try { localStorage.setItem('iqos:drawings:magnet', magnet ? '1' : '0') } catch { /* ignore */ } }, [magnet])
 
@@ -186,11 +361,12 @@ export default function DrawingLayer({ open, chartRef, seriesRef, host, bars, as
     }
     const pl = plot()
     for (let k = list.length - 1; k >= 0; k--) {
-      const d = list[k], q = d.pts.map(toPx)
+      const d = eff(list[k]), q = d.pts.map(toPx)
       if (q.some((v) => !v)) continue
       const a = q[0]!, b = q[1]
       let hit = false
-      if (d.type === 'trend' || d.type === 'arrow') { if (b) { const e = d.ext && d.type === 'trend' ? reachX(a, b, pl.w + 200) : b; hit = distSeg(x, y, a.x, a.y, e.x, e.y) <= HIT } }
+      if (d.type === 'msl') hit = shapesHit(shapesFor(d), toPx, x, y, pl)
+      else if (d.type === 'trend' || d.type === 'arrow') { if (b) { const e = d.ext && d.type === 'trend' ? reachX(a, b, pl.w + 200) : b; hit = distSeg(x, y, a.x, a.y, e.x, e.y) <= HIT } }
       else if (d.type === 'ray') hit = !!b && distSeg(x, y, a.x, a.y, b.x, b.y, true) <= HIT
       else if (d.type === 'channel') {
         const c = chanPx(d)
@@ -205,7 +381,7 @@ export default function DrawingLayer({ open, chartRef, seriesRef, host, bars, as
       if (hit) return { id: d.id, handle: -1 }
     }
     return null
-  }, [toPx, plot, chanPx])
+  }, [toPx, plot, chanPx, asset, tfSeconds])
 
   // ---- drawing ----
   const paint = useCallback(() => {
@@ -224,14 +400,17 @@ export default function DrawingLayer({ open, chartRef, seriesRef, host, bars, as
     g.font = '10px ui-monospace, monospace'
     const draft = draftRef.current
     const all = draft ? [...dRef.current, draft] : dRef.current
-    for (const d of all) {
+    for (const d0 of all) {
+      const d = eff(d0)
       const q = d.pts.map(toPx)
       if (q.some((v) => !v)) continue
       const a = q[0]!, b = q[1]
       const sel = d.id === selRef.current
       g.strokeStyle = d.color; g.fillStyle = d.color; g.lineWidth = d.width + (sel ? 0.5 : 0)
       g.setLineDash(d.dash ? [6, 4] : [])
-      if (d.type === 'trend' || d.type === 'ray' || d.type === 'arrow') {
+      if (d.type === 'msl') {
+        paintShapes(g, shapesFor(d), toPx, pl, d.color, sel)
+      } else if (d.type === 'trend' || d.type === 'ray' || d.type === 'arrow') {
         if (!b) continue
         const e = d.type === 'ray' ? reachX(a, b, pl.w + 200) : d.type === 'trend' && d.ext ? reachX(a, b, pl.w + 200) : b
         g.beginPath(); g.moveTo(a.x, a.y); g.lineTo(e.x, e.y); g.stroke()
@@ -279,7 +458,7 @@ export default function DrawingLayer({ open, chartRef, seriesRef, host, bars, as
       }
     }
     g.restore()
-  }, [host, plot, toPx, chanPx])
+  }, [host, plot, toPx, chanPx, asset, tfSeconds])
 
   // repaint whenever the chart moves: a light rAF loop that only redraws when the view signature changes (covers scroll, zoom, price rescale, resize, new bars)
   useEffect(() => {
@@ -317,14 +496,20 @@ export default function DrawingLayer({ open, chartRef, seriesRef, host, bars, as
         const draft = draftRef.current
         if (draft) { // a later click of a click-click draw
           draft.pts[placedRef.current] = pt; placedRef.current++
-          if (placedRef.current >= NEED[draft.type]) finish({ ...draft, pts: draft.pts.map((p) => ({ ...p })) }); else follow(draft, pt)
+          if (placedRef.current >= needOf(draft)) finish({ ...draft, pts: draft.pts.map((p) => ({ ...p })) }); else follow(draft, pt)
           return
         }
-        const n = NEED[tl]
-        const base: Drawing = { id: uid(), type: tl, pts: Array.from({ length: n }, () => pt), color: SWATCHES[0], width: tl === 'text' ? 2 : 1.5, dash: false, fill: tl === 'rect' ? 0.12 : tl === 'fib' ? 0.06 : tl === 'channel' ? 0.08 : 0, ext: tl === 'fib' }
+        // an MSL tool (or a native one a saved script took over with tool.replaces) is drawn by the kernel from its script
+        const mslId = replacedRef.current[tl] ?? (tl in NEED ? undefined : tl)
+        const info = mslId ? infoRef.current[mslId] : undefined
+        if (mslId && !info) return
+        const n = info ? info.anchors : NEED[tl]
+        const base: Drawing = { id: uid(), type: info ? 'msl' : tl, ...(info ? { tool: mslId, n: info.anchors, inputs: {} } : {}), pts: Array.from({ length: n }, () => pt), color: SWATCHES[0], width: tl === 'text' ? 2 : 1.5, dash: false, fill: tl === 'rect' ? 0.12 : tl === 'fib' ? 0.06 : tl === 'channel' ? 0.08 : 0, ext: tl === 'fib' }
+        if (info) { try { const r = [tl, ...recentRef.current.filter((x) => x !== tl)].slice(0, 4); localStorage.setItem('iqos:drawings:recent', JSON.stringify(r)); setRecent(r) } catch { /* ignore */ } }
         if (tl === 'fib') base.color = '#f59e0b'
         if (tl === 'text') { base.text = 'note'; finish(base); return }
         if (n === 1) { finish(base); return }
+        if (info?.freehand) { base.pts = [pt]; base.free = true; base.width = 2 }
         draftRef.current = base; placedRef.current = 1
         dragRef.current = { kind: 'draw', id: base.id, sx: x, sy: y, orig: [], idx: 1, moved: false }
         return
@@ -345,12 +530,18 @@ export default function DrawingLayer({ open, chartRef, seriesRef, host, bars, as
         if (openRef.current) host.style.cursor = toolRef.current !== 'cursor' ? 'crosshair' : hitTest(x, y) ? 'move' : ''
         else host.style.cursor = ''
         const draft = draftRef.current
-        if (draft && toolRef.current !== 'cursor') { const pt = fromPx(x, y, true); if (pt) follow(draft, pt) }
+        if (draft && !draft.free && toolRef.current !== 'cursor') { const pt = fromPx(x, y, true); if (pt) follow(draft, pt) }
         return
       }
       if (!dr.moved && Math.hypot(x - dr.sx, y - dr.sy) > 3) { dr.moved = true; if (dr.kind !== 'draw') pushUndo() }
       if (dr.kind === 'draw') {
-        const pt = fromPx(x, y, true), draft = draftRef.current
+        const draft = draftRef.current
+        if (draft?.free) { // freehand: sample the pointer (every ~3 px, at most 400 points)
+          const last = toPx(draft.pts[draft.pts.length - 1]), pt = fromPx(x, y, false)
+          if (pt && last && draft.pts.length < 400 && Math.hypot(last.x - x, last.y - y) >= 3) { draft.pts.push(pt); setVersion((v) => v + 1) }
+          return
+        }
+        const pt = fromPx(x, y, true)
         if (pt && draft) follow(draft, pt)
         return
       }
@@ -371,9 +562,10 @@ export default function DrawingLayer({ open, chartRef, seriesRef, host, bars, as
       if (!dr) return
       if (dr.kind === 'draw') {
         const draft = draftRef.current
+        if (draft?.free) { dragRef.current = null; intercept = false; if (draft.pts.length >= 2) finish({ ...draft, free: false, pts: draft.pts.map((p) => ({ ...p })) }); else { draftRef.current = null; placedRef.current = 0; setVersion((v) => v + 1) } return }
         if (draft && dr.moved) { // drag-to-draw: the second point is where the drag ended
           placedRef.current = 2
-          if (NEED[draft.type] <= 2) finish({ ...draft, pts: draft.pts.map((p) => ({ ...p })) }); else follow(draft, draft.pts[1])
+          if (needOf(draft) <= 2) finish({ ...draft, pts: draft.pts.map((p) => ({ ...p })) }); else follow(draft, draft.pts[1])
         }
         // a plain click keeps the draft alive; the NEXT click places the next point
       }
@@ -430,6 +622,12 @@ export default function DrawingLayer({ open, chartRef, seriesRef, host, bars, as
               className={`${btn} ${tool === t.id ? 'border-cyan-500/60 bg-cyan-500/15 text-cyan-300' : 'border-transparent text-[#9fb0cc] hover:border-cyan-500/40'}`}>{t.label}</button>
           ))}
           <div className="my-0.5 h-px bg-[#1c2739]" />
+          {recent.filter((id) => mslInfo[id]).map((id) => (
+            <button key={id} title={`${mslInfo[id].name} (MSL tool) - click to place`} onClick={() => { draftRef.current = null; placedRef.current = 0; setTool(id) }}
+              className={`${btn} overflow-hidden ${tool === id ? 'border-violet-500/60 bg-violet-500/15 text-violet-300' : 'border-transparent text-violet-300/80 hover:border-violet-500/40'}`}>{mslInfo[id].name.replace(/[^A-Za-z0-9 ]/g, '').split(' ').map((w) => w[0]).join('').slice(0, 3).toUpperCase() || 'MSL'}</button>
+          ))}
+          <button title="Drawing Tool Library - every built-in and custom MSL drawing tool (fib extension, pitchfork, regression, long/short position ...)" onClick={() => window.dispatchEvent(new Event('msl-open-drawing-library'))} className={`${btn} border-violet-500/40 text-violet-300 hover:bg-violet-500/10`}>LIB</button>
+          <div className="my-0.5 h-px bg-[#1c2739]" />
           <button title="Magnet: snap new points and handles to a candle's open / high / low / close when close to one" onClick={() => setMagnet((v) => !v)} className={`${btn} ${magnet ? 'border-cyan-500/60 bg-cyan-500/15 text-cyan-300' : 'border-transparent text-[#9fb0cc] hover:border-cyan-500/40'}`}>MAG</button>
           <button title="Undo (Ctrl+Z)" onClick={undo} className={`${btn} border-transparent text-[#9fb0cc] hover:border-cyan-500/40`}>UND</button>
           <button title="Redo (Ctrl+Shift+Z / Ctrl+Y)" onClick={redo} className={`${btn} border-transparent text-[#9fb0cc] hover:border-cyan-500/40`}>RED</button>
@@ -439,15 +637,20 @@ export default function DrawingLayer({ open, chartRef, seriesRef, host, bars, as
       )}
       {open && sel && (
         <div className="absolute z-20 w-44 space-y-1.5 rounded border border-[#1c2739] bg-[#0b111c]/95 p-2 font-mono text-[9px] text-[#9fb0cc]" style={{ top: top + 6, left: left + 52 }}>
-          <div className="flex items-center justify-between text-cyan-300"><span>{TOOLS.find((t) => t.id === sel.type)?.title.split(' - ')[0]}</span>
+          <div className="flex items-center justify-between text-cyan-300"><span>{sel.type === 'msl' ? (mslInfo[sel.tool ?? '']?.name ?? sel.tool) : TOOLS.find((t) => t.id === sel.type)?.title.split(' - ')[0]}</span>
             <button onClick={() => { pushUndo(); setDrawings((p) => p.filter((d) => d.id !== sel.id)); setSelId(null) }} className="rounded border border-rose-500/40 px-1 text-rose-300 hover:bg-rose-500/10" title="Delete (Del)">delete</button></div>
-          <div className="flex flex-wrap items-center gap-1">
+          {sel.type === 'msl' && (mslInfo[sel.tool ?? '']?.params ?? []).map((pr) => (
+            <label key={pr.key} className="flex items-center justify-between gap-1" title={pr.label}>{pr.label.slice(0, 14)}
+              <input type="number" min={pr.min} max={pr.max} step="any" value={Number(sel.inputs?.[pr.key] ?? pr.default)} onChange={(e) => patch({ inputs: { ...(sel.inputs ?? {}), [pr.key]: Number(e.target.value) } })} className="w-16 rounded border border-[#1c2739] bg-[#0d1420] px-1 py-0.5 text-[#d6e2f5]" /></label>
+          ))}
+          {sel.type === 'msl' && <div className="text-[8px] leading-3 text-[#4b5a72]">drawn by an MSL script - edit it in the Drawing Studio. Drag the dots to move the anchors.</div>}
+          {sel.type !== 'msl' && <div className="flex flex-wrap items-center gap-1">
             {SWATCHES.map((c) => <button key={c} onClick={() => patch({ color: c })} title={c} className={`h-4 w-4 rounded-sm border ${sel.color === c ? 'border-white' : 'border-[#1c2739]'}`} style={{ background: c }} />)}
             <input type="color" value={/^#[0-9a-f]{6}$/i.test(sel.color) ? sel.color : '#38bdf8'} onChange={(e) => patch({ color: e.target.value })} className="h-4 w-5 cursor-pointer border-0 bg-transparent p-0" title="Any colour" />
-          </div>
-          <label className="flex items-center justify-between">{sel.type === 'text' ? 'size' : 'width'}
-            <input type="range" min={1} max={5} step={0.5} value={sel.width} onChange={(e) => patch({ width: Number(e.target.value) })} className="w-20" /></label>
-          {sel.type !== 'text' && sel.type !== 'arrow' && (
+          </div>}
+          {sel.type !== 'msl' && <label className="flex items-center justify-between">{sel.type === 'text' ? 'size' : 'width'}
+            <input type="range" min={1} max={5} step={0.5} value={sel.width} onChange={(e) => patch({ width: Number(e.target.value) })} className="w-20" /></label>}
+          {sel.type !== 'text' && sel.type !== 'arrow' && sel.type !== 'msl' && (
             <label className="flex items-center justify-between">dashed<input type="checkbox" checked={sel.dash} onChange={(e) => patch({ dash: e.target.checked })} /></label>
           )}
           {(sel.type === 'trend' || sel.type === 'channel' || sel.type === 'fib') && (
@@ -465,7 +668,7 @@ export default function DrawingLayer({ open, chartRef, seriesRef, host, bars, as
       )}
       {open && tool !== 'cursor' && (
         <div className="pointer-events-none absolute z-20 rounded border border-cyan-500/40 bg-[#0b111c]/90 px-1.5 py-0.5 font-mono text-[9px] text-cyan-300" style={{ top: top + 6, left: left + (sel ? 232 : 52) }}>
-          {TOOLS.find((t) => t.id === tool)?.title} · Esc cancels
+          {TOOLS.find((t) => t.id === tool)?.title ?? `${mslInfo[replaced[tool] ?? tool]?.name ?? tool} (MSL tool) - click ${mslInfo[replaced[tool] ?? tool]?.anchors ?? 2} point(s)`} · Esc cancels
         </div>
       )}
     </>

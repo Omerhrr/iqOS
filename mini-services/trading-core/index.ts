@@ -1310,6 +1310,18 @@ const httpServer = createServer(async (req, res) => {
       if (path === '/msl_builtin_charts') {
         return json(200, { ok: true, charts: BUILTIN_CHART_SOURCES, notes: ENGINE_CHART_NOTE })
       }
+      // ---- MSL drawing tools ----
+      if (path === '/msl_drawing_tools') {
+        const svc = kernel.context().use<MslCustomService>('mslcustom')
+        const want = q.get('id')
+        const sum = (b: { source: string }) => { const { source: _s, ...rest } = b as { source: string } & Record<string, unknown>; return rest }
+        let builtin = svc.builtinTools() as { id: string; source: string }[]
+        if (want) builtin = builtin.filter((b) => b.id === want)
+        return json(200, { ok: true, tools: want ? svc.listTools().filter((t) => t.id === want) : svc.listTools(), builtin: q.get('summary') === '1' ? builtin.map(sum) : builtin, replaced: svc.toolReplacements() })
+      }
+      if (path === '/drawings') {
+        return json(200, { ok: true, drawings: kernel.context().use<MslCustomService>('mslcustom').drawingsFor(q.get('asset') ?? market.activeAsset) })
+      }
       if (path === '/msl_chart_types') {
         return json(200, { ok: true, chartTypes: kernel.context().use<MslCustomService>('mslcustom').listCharts() })
       }
@@ -6133,6 +6145,31 @@ const httpServer = createServer(async (req, res) => {
       }
       if (path === '/msl_indicator_delete') {
         return json(200, { ok: kernel.context().use<MslCustomService>('mslcustom').remove(String((body as { id?: unknown }).id ?? '')) })
+      }
+      if (path === '/msl_drawing_tool_save') {
+        try { return json(200, { ok: true, tool: kernel.context().use<MslCustomService>('mslcustom').saveTool(body as never) }) } catch (err) { return json(400, { ok: false, error: String(err instanceof Error ? err.message : err) }) }
+      }
+      if (path === '/msl_drawing_tool_delete') {
+        return json(200, { ok: kernel.context().use<MslCustomService>('mslcustom').removeTool(String((body as { id?: unknown }).id ?? '')) })
+      }
+      if (path === '/msl_drawing_eval') {
+        try {
+          const b = body as { tool?: string; script?: string; anchors?: { t: number; p: number }[]; inputs?: Record<string, number | string | boolean>; asset?: string; tf?: string }
+          const asset = b.asset || market.activeAsset
+          const cands = market.getCandles(asset, tf(b.tf ?? null), 1500)
+          let anchors = Array.isArray(b.anchors) ? b.anchors.slice(0, 400) : []
+          if (!anchors.length) {
+            // Studio test: no clicks - spread anchors over the recent bars (alternating around the close) so the script has something to draw
+            const need = Math.max(1, Math.min(12, Number(/tool\.anchors\s*\(\s*(\d+)/.exec(String(b.script ?? kernel.context().use<MslCustomService>('mslcustom').toolScript(String(b.tool ?? '')) ?? ''))?.[1] ?? 2)))
+            const n = Math.min(cands.length, 120), base = cands.length - n
+            anchors = Array.from({ length: need }, (_, i) => { const c = cands[base + Math.floor((n - 1) * (0.2 + 0.7 * (need === 1 ? 0.5 : i / (need - 1))))]; return { t: c.time, p: i % 2 ? c.low : c.high } })
+          }
+          const r = kernel.context().use<MslCustomService>('mslcustom').evalTool({ tool: b.tool, script: b.script, anchors, inputs: b.inputs }, cands, asset)
+          return r.ok ? json(200, { ok: true, shapes: r.out.shapes, anchors: r.out.anchors, params: r.params, anchorsUsed: anchors }) : json(400, { ok: false, error: r.error })
+        } catch (err) { return json(400, { ok: false, error: String(err instanceof Error ? err.message : err) }) }
+      }
+      if (path === '/drawings_save') {
+        try { const b = body as { asset?: string; drawings?: unknown[] }; kernel.context().use<MslCustomService>('mslcustom').setDrawings(String(b.asset ?? ''), b.drawings ?? []); return json(200, { ok: true }) } catch (err) { return json(400, { ok: false, error: String(err instanceof Error ? err.message : err) }) }
       }
       if (path === '/msl_chart_type_save') {
         try {

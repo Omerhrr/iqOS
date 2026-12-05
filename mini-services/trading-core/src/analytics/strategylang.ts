@@ -571,6 +571,9 @@ export interface EvalEnv {
   draws?: MslDraw[]
   drawKeys?: Set<string>
   plots?: MslPlotOut
+  /** drawing-tool scripts: shape.* output + the anchors the user clicked */
+  shapes?: MslShapeOut
+  anchorsIn?: { t: number; p: number }[]
   panel?: MslPanelOut
   positions?: MslPosView[]
   posUpdates?: Map<number, Record<string, number>>
@@ -713,6 +716,8 @@ export interface MslEvalResult {
   draws?: MslDraw[]
   /** `plot.*` output of this evaluation (indicator script: lines / histogram / levels / markers / zones for ONE bar) */
   plots?: MslPlotOut
+  /** `shape.*`/`tool.*` output of a DRAWING-TOOL script */
+  shapes?: MslShapeOut
   /** `panel.*` output of this evaluation (dock-panel row / tiles / notes / mini charts); absent when the script never calls panel.* */
   panel?: MslPanelOut
   /** managed-trade directives evaluated at entry when a side fired (`pos.stop = ...` etc.) */
@@ -789,6 +794,22 @@ export interface MslPlotOut {
 }
 export function emptyPlotOut(): MslPlotOut { return { lines: [], levels: [], fills: [], markers: [], zones: [] } }
 export function plotUsed(p: MslPlotOut): boolean { return !!(p.title || p.pane || p.mode || p.replaces || p.lines.length || p.hist || p.levels.length || p.band || p.fills.length || p.markers.length || p.zones.length || p.bar) }
+
+/** `shape.*` output of a drawing-tool script. Times are epoch seconds, prices absolute; the chart maps them to pixels. */
+export type MslShape =
+  | { k: 'line'; t1: number; p1: number; t2: number; p2: number; color?: string; width?: number; style?: string; ext?: 'none' | 'right' | 'both' }
+  | { k: 'hline'; p: number; color?: string; width?: number; style?: string; text?: string }
+  | { k: 'vline'; t: number; color?: string; width?: number; style?: string }
+  | { k: 'box' | 'ellipse'; t1: number; p1: number; t2: number; p2: number; color?: string; fill?: number; width?: number; ext?: 'none' | 'right' }
+  | { k: 'arrow'; t1: number; p1: number; t2: number; p2: number; color?: string; width?: number }
+  | { k: 'text'; t: number; p: number; text: string; color?: string; size?: number }
+  | { k: 'poly'; pts: { t: number; p: number }[]; color?: string; fill?: number; width?: number; closed?: boolean }
+  /** circle / spiral are drawn in PIXEL space (a true circle, whatever the zoom): centre = point 1, radius = pixel distance to point 2 times scale */
+  | { k: 'circle'; t1: number; p1: number; t2: number; p2: number; scale?: number; color?: string; fill?: number; width?: number }
+  | { k: 'spiral'; t1: number; p1: number; t2: number; p2: number; color?: string; width?: number }
+export interface MslShapeOut { title?: string; desc?: string; category?: string; replaces?: string; anchors?: number; freehand?: boolean; shapes: MslShape[] }
+export function emptyShapeOut(): MslShapeOut { return { shapes: [] } }
+export function shapeUsed(o: MslShapeOut): boolean { return !!(o.title || o.anchors || o.freehand || o.replaces || o.shapes.length) }
 
 export type MslDrawKind = 'line' | 'hline' | 'zone' | 'label' | 'marker'
 export interface MslDraw { kind: MslDrawKind; p1?: number; t1?: number; b1?: number; p2?: number; t2?: number; b2?: number; top?: number; bottom?: number; text?: string; color?: string; style?: string }
@@ -7232,6 +7253,9 @@ function evalExpr(e: Expr, env: Record<string, MslValue>, ctx: EvalEnv): MslValu
       if (e.obj.t === 'ident' && e.obj.name === 'panel' && !(e.obj.name in env)) {
         return panelMethod(e.name, e.args.map((a) => evalExpr(a, env, ctx)), ctx)
       }
+      if (e.obj.t === 'ident' && (e.obj.name === 'shape' || e.obj.name === 'tool' || e.obj.name === 'anchor') && !(e.obj.name in env)) {
+        return shapeMethod(e.obj.name, e.name, e.args.map((a) => evalExpr(a, env, ctx)), ctx)
+      }
       if (e.obj.t === 'ident' && e.obj.name === 'plot' && !(e.obj.name in env)) {
         return plotMethod(e.name, e.args.map((a) => evalExpr(a, env, ctx)), ctx)
       }
@@ -8111,6 +8135,89 @@ function panelUsed(p: MslPanelOut): boolean { return !!(p.title || p.cols.length
  *   plot.marker(cond, "up"|"down" [, "text" [, color]])   an arrow on THIS bar when cond is true (up = below the bar, down = above)      plot.zone(cond [, color])   shade the chart background on THIS bar when cond is true */
 const PLOT_COLOR = /^(#[0-9a-fA-F]{3,8}|[a-zA-Z]{3,20}|rgba?\([0-9 .,%]+\))$/
 const PLOT_MAX_LINES = 16
+const SHAPE_MAX = 500
+function shapeMethod(ns: string, name: string, args: MslValue[], ctx: EvalEnv): MslValue {
+  const out = ctx.shapes
+  const W = `${ns}.${name}()`
+  if (!out) throw new MslRuntimeError(`${W} is only available in a drawing-tool script`)
+  const num = (i: number, dflt?: number): number => { const v = args[i]; if (v === undefined && dflt !== undefined) return dflt; if (typeof v === 'boolean') return v ? 1 : 0; if (typeof v === 'number') return v; if (isSeriesValue(v)) return indexSeries(v, -1); throw new MslRuntimeError(`${W}: argument ${i + 1} must be a number`) }
+  const str = (i: number): string | undefined => (args[i] === undefined ? undefined : String(args[i]))
+  const col = (i: number): string | undefined => { const c = str(i); return c && PLOT_COLOR.test(c) ? c : undefined }
+  const sty = (i: number): string | undefined => { const c = str(i); return c === 'dashed' || c === 'dotted' || c === 'solid' ? c : undefined }
+  const fin = (...v: number[]): boolean => v.every((x) => Number.isFinite(x))
+  const add = (sh: MslShape): MslValue => { if (out.shapes.length >= SHAPE_MAX) throw new MslRuntimeError(`a drawing tool may draw at most ${SHAPE_MAX} shapes`); out.shapes.push(sh); return 1 }
+  if (ns === 'tool') {
+    switch (name) {
+      case 'title': out.title = (str(0) ?? '').slice(0, 40); return 1
+      case 'desc': out.desc = (str(0) ?? '').slice(0, 200); return 1
+      case 'category': out.category = (str(0) ?? '').slice(0, 20); return 1
+      case 'replaces': out.replaces = (str(0) ?? '').slice(0, 40); return 1
+      case 'anchors': { const n = Math.round(num(0)); if (n < 1 || n > 12) throw new MslRuntimeError('tool.anchors(n): 1..12 click points'); out.anchors = n; return 1 }
+      case 'freehand': out.freehand = true; out.anchors = 2; return 1 // a brush: the user drags, every sampled point becomes an anchor (up to 400)
+      default: throw new MslRuntimeError(`unknown tool method "tool.${name}(...)" - use title/desc/category/anchors/replaces`)
+    }
+  }
+  if (ns === 'anchor') {
+    const A = ctx.anchorsIn ?? []
+    const s = ctx.series
+    const T = s?.time ?? []
+    const at = (i: number): { t: number; p: number } => { const k = Math.round(num(i)) - 1; if (k < 0 || k >= A.length) throw new MslRuntimeError(`${W}: anchor ${k + 1} does not exist (this tool has ${A.length} anchor(s) - declare tool.anchors(n))`); return A[k] }
+    const bsec = T.length > 1 ? T[T.length - 1] - T[T.length - 2] : 60
+    const idxOf = (t: number): number => { let lo = 0, hi = T.length; while (lo < hi) { const m = (lo + hi) >> 1; if (T[m] <= t) lo = m + 1; else hi = m } return Math.max(0, Math.min(T.length - 1, lo - 1)) }
+    const span = (): [number, number] => { const a = idxOf(at(0).t), b = idxOf(at(1).t); return a <= b ? [a, b] : [b, a] }
+    const need = (): MslSeriesCtx => { if (!s || !T.length) throw new MslRuntimeError(`${W} needs chart bars`); return s }
+    switch (name) {
+      case 'n': return A.length
+      case 't': return at(0).t
+      case 'p': return at(0).p
+      case 'barSec': return bsec
+      case 'shift': return at(0).t + num(1) * bsec
+      case 'lastT': return T.length ? T[T.length - 1] : 0
+      case 'idx': need(); return idxOf(at(0).t)
+      case 'bars': { need(); const [a, b] = span(); return b - a }
+      case 'hi': { const c = need(); const [a, b] = span(); let m = -Infinity; for (let i = a; i <= b; i++) m = Math.max(m, c.high[i]); return m }
+      case 'lo': { const c = need(); const [a, b] = span(); let m = Infinity; for (let i = a; i <= b; i++) m = Math.min(m, c.low[i]); return m }
+      case 'hiT': { const c = need(); const [a, b] = span(); let m = -Infinity, k = a; for (let i = a; i <= b; i++) if (c.high[i] > m) { m = c.high[i]; k = i } return T[k] }
+      case 'loT': { const c = need(); const [a, b] = span(); let m = Infinity, k = a; for (let i = a; i <= b; i++) if (c.low[i] < m) { m = c.low[i]; k = i } return T[k] }
+      case 'avg': { const c = need(); const [a, b] = span(); let sm = 0; for (let i = a; i <= b; i++) sm += c.close[i]; return sm / (b - a + 1) }
+      case 'slope': case 'reg': case 'dev': {
+        // least-squares line through the CLOSES between anchors 1 and 2: slope = price per bar, reg = its value at anchor 2's bar, dev = residual standard deviation
+        const c = need(); const [a, b] = span(); const n = b - a + 1
+        if (n < 2) return name === 'reg' ? c.close[b] : 0
+        let sx = 0, sy = 0, sxy = 0, sxx = 0
+        for (let i = a; i <= b; i++) { const x = i - a; const y = c.close[i]; sx += x; sy += y; sxy += x * y; sxx += x * x }
+        const den = n * sxx - sx * sx; const sl = den === 0 ? 0 : (n * sxy - sx * sy) / den; const ic = (sy - sl * sx) / n
+        if (name === 'slope') return sl
+        if (name === 'reg') return ic + sl * (n - 1)
+        let ss = 0; for (let i = a; i <= b; i++) { const r = c.close[i] - (ic + sl * (i - a)); ss += r * r } return Math.sqrt(ss / n)
+      }
+      default: throw new MslRuntimeError(`unknown anchor method "anchor.${name}(...)" - use n/t/p/shift/idx/bars/hi/lo/hiT/loT/avg/slope/reg/dev/barSec/lastT`)
+    }
+  }
+  switch (name) {
+    case 'line': { if (args.length < 4) throw new MslRuntimeError('shape.line(t1, p1, t2, p2 [, color [, width [, "solid"|"dashed"|"dotted" [, "none"|"right"|"both"]]]])'); const [t1, p1, t2, p2] = [num(0), num(1), num(2), num(3)]; if (!fin(t1, p1, t2, p2)) return 0; const e = str(7); return add({ k: 'line', t1, p1, t2, p2, color: col(4), width: args.length > 5 ? num(5) : undefined, style: sty(6), ext: e === 'right' || e === 'both' ? e : 'none' }) }
+    case 'hline': { if (args.length < 1) throw new MslRuntimeError('shape.hline(price [, color [, width [, style [, text]]]])'); const p = num(0); if (!fin(p)) return 0; return add({ k: 'hline', p, color: col(1), width: args.length > 2 ? num(2) : undefined, style: sty(3), text: str(4)?.slice(0, 30) }) }
+    case 'vline': { if (args.length < 1) throw new MslRuntimeError('shape.vline(time [, color [, width [, style]]])'); const t = num(0); if (!fin(t)) return 0; return add({ k: 'vline', t, color: col(1), width: args.length > 2 ? num(2) : undefined, style: sty(3) }) }
+    case 'box': case 'ellipse': { if (args.length < 4) throw new MslRuntimeError(`shape.${name}(t1, p1, t2, p2 [, color [, fillAlpha 0..1 [, width [, "right"]]]])`); const [t1, p1, t2, p2] = [num(0), num(1), num(2), num(3)]; if (!fin(t1, p1, t2, p2)) return 0; return add({ k: name, t1, p1, t2, p2, color: col(4), fill: args.length > 5 ? Math.max(0, Math.min(1, num(5))) : undefined, width: args.length > 6 ? num(6) : undefined, ext: str(7) === 'right' ? 'right' : 'none' }) }
+    case 'arrow': { if (args.length < 4) throw new MslRuntimeError('shape.arrow(t1, p1, t2, p2 [, color [, width]])'); const [t1, p1, t2, p2] = [num(0), num(1), num(2), num(3)]; if (!fin(t1, p1, t2, p2)) return 0; return add({ k: 'arrow', t1, p1, t2, p2, color: col(4), width: args.length > 5 ? num(5) : undefined }) }
+    case 'text': case 'label': { if (args.length < 3) throw new MslRuntimeError('shape.text(time, price, "text with {} slots" [, color [, size [, value1, value2 ...]]])'); const t = num(0), p = num(1); if (!fin(t, p)) return 0; let vi = 5; const fmtN = (v: number): string => (!Number.isFinite(v) ? '-' : Math.abs(v) >= 1000 ? v.toFixed(2) : Math.abs(v) >= 10 ? v.toFixed(3) : Math.abs(v) >= 1 ? v.toFixed(4) : v.toFixed(5)); const txt = String(args[2]).replace(/\{\}/g, () => (vi < args.length ? fmtN(num(vi++)) : '')); return add({ k: 'text', t, p, text: txt.slice(0, 60), color: col(3), size: args.length > 4 ? Math.max(8, Math.min(32, num(4))) : undefined }) }
+    case 'path': { // freehand: a polyline through EVERY anchor (shape.path(color, width [, fillAlpha, closed]))
+      const A = ctx.anchorsIn ?? []; if (A.length < 2) return 0
+      return add({ k: 'poly', pts: A.map((a) => ({ t: a.t, p: a.p })), color: col(0), width: args.length > 1 ? num(1) : undefined, fill: args.length > 2 ? Math.max(0, Math.min(1, num(2))) : undefined, closed: args[3] === true || args[3] === 1 })
+    }
+    case 'circle': { if (args.length < 4) throw new MslRuntimeError('shape.circle(t1, p1, t2, p2 [, scale [, color [, fillAlpha [, width]]]]) - centre = point 1, radius = pixel distance to point 2 x scale'); const [t1, p1, t2, p2] = [num(0), num(1), num(2), num(3)]; if (!fin(t1, p1, t2, p2)) return 0; return add({ k: 'circle', t1, p1, t2, p2, scale: args.length > 4 ? num(4) : undefined, color: col(5), fill: args.length > 6 ? Math.max(0, Math.min(1, num(6))) : undefined, width: args.length > 7 ? num(7) : undefined }) }
+    case 'spiral': { if (args.length < 4) throw new MslRuntimeError('shape.spiral(t1, p1, t2, p2 [, color [, width]]) - golden spiral from point 1 through point 2'); const [t1, p1, t2, p2] = [num(0), num(1), num(2), num(3)]; if (!fin(t1, p1, t2, p2)) return 0; return add({ k: 'spiral', t1, p1, t2, p2, color: col(4), width: args.length > 5 ? num(5) : undefined }) }
+    case 'poly': {
+      if (args.length < 7) throw new MslRuntimeError('shape.poly(color, fillAlpha, closed, t1, p1, t2, p2, ...) needs at least two points')
+      const pts: { t: number; p: number }[] = []
+      for (let i = 3; i + 1 < args.length; i += 2) { const t = num(i), p = num(i + 1); if (!fin(t, p)) return 0; pts.push({ t, p }) }
+      if (pts.length > 60) throw new MslRuntimeError('shape.poly: at most 60 points')
+      return add({ k: 'poly', pts, color: col(0), fill: Math.max(0, Math.min(1, num(1, 0))), closed: args[2] === true || args[2] === 1 })
+    }
+    default: throw new MslRuntimeError(`unknown shape method "shape.${name}(...)" - use line/hline/vline/box/ellipse/circle/spiral/arrow/text/poly/path`)
+  }
+}
+
 function plotMethod(name: string, args: MslValue[], ctx: EvalEnv): MslValue {
   const out = ctx.plots
   if (!out) return 0
@@ -8876,6 +8983,7 @@ export function evaluateStrategyScript(
   managed?: { positions: MslPosView[] },
   inputs?: Record<string, MslInputValue>,
   replay?: boolean,
+  drawing?: { anchors: { t: number; p: number }[] },
 ): MslEvalResult {
   // configs is declared before ctx so ctx.configs can point at the SAME
   // object the 'configure' statement branch below mutates - a namespace
@@ -8921,6 +9029,7 @@ export function evaluateStrategyScript(
   ctx.drawKeys = new Set()
   ctx.panel = emptyPanelOut()
   ctx.plots = emptyPlotOut()
+  if (drawing) { ctx.shapes = emptyShapeOut(); ctx.anchorsIn = drawing.anchors }
   ctx.posUpdates = new Map()
   ctx.exits = []
   if (managed) ctx.positions = managed.positions
@@ -8945,6 +9054,7 @@ export function evaluateStrategyScript(
     ...(ctx.draws!.length ? { draws: ctx.draws } : {}),
     ...(panelUsed(ctx.panel!) ? { panel: ctx.panel } : {}),
     ...(plotUsed(ctx.plots!) ? { plots: ctx.plots } : {}),
+    ...(ctx.shapes && shapeUsed(ctx.shapes) ? { shapes: ctx.shapes } : {}),
     ...(ctx.posUpdates!.size ? { posUpdates: [...ctx.posUpdates!].map(([id, m]) => ({ id, ...m })) } : {}),
     ...(ctx.exits!.length ? { exits: ctx.exits } : {}),
   })

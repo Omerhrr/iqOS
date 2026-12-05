@@ -32,6 +32,7 @@ interface Props {
   onSelectTf: (t: Timeframe) => void
   onChartTypeChange: (t: ChartType) => void
   onOpenPicker: () => void
+  onOpenDrawingPicker?: () => void
   onModeChanged: (m: OsMode) => void
   onRiskChanged: (r: RiskConfig) => void
   onAccountChanged: (a: AccountState) => void
@@ -92,6 +93,13 @@ export default function MenuBar(props: Props) {
   const [now, setNow] = useState(0)
   // MSL custom chart types (saved in the kernel) join the chart-type list; the indicator-library editor fires 'msl-chart-types-changed' after a save/delete
   const [mslCharts, setMslCharts] = useState<{ id: ChartType; label: string }[]>([])
+  const [drawCount, setDrawCount] = useState(0)
+  useEffect(() => {
+    const load = () => { void osGet<{ ok: boolean; tools: unknown[]; builtin: unknown[] }>('/msl_drawing_tools', { summary: 1 }).then((d) => { if (d.ok) setDrawCount(d.tools.length + d.builtin.length) }).catch(() => {}) }
+    load()
+    window.addEventListener('msl-drawing-tools-changed', load)
+    return () => window.removeEventListener('msl-drawing-tools-changed', load)
+  }, [])
   useEffect(() => {
     const load = () => { void osGet<{ ok: boolean; chartTypes: { id: string; name: string }[] }>('/msl_chart_types').then((d) => { if (d.ok) setMslCharts(d.chartTypes.map((c) => ({ id: c.id as ChartType, label: `${c.name} (MSL)` }))) }).catch(() => {}) }
     load()
@@ -188,6 +196,13 @@ export default function MenuBar(props: Props) {
           className="h-8 rounded bg-violet-500/15 px-2.5 text-[10px] font-bold uppercase tracking-wider text-violet-300 ring-1 ring-violet-500/40 transition-colors hover:bg-violet-500/25"
         >
           + Indicator ({props.registrySize})
+        </button>
+        <button
+          onClick={props.onOpenDrawingPicker}
+          title="Browse the drawing tool library (fib, pitchfork, regression, positions ... all written in MSL - build your own in the Drawing Studio)"
+          className="h-8 rounded bg-violet-500/15 px-2.5 text-[10px] font-bold uppercase tracking-wider text-violet-300 ring-1 ring-violet-500/40 transition-colors hover:bg-violet-500/25"
+        >
+          + Drawing ({drawCount})
         </button>
       </div>
 

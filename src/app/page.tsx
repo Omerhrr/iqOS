@@ -10,6 +10,7 @@ import MenuBar from '@/components/os/MenuBar'
 import MarketWatch from '@/components/os/MarketWatch'
 import ChartPanel from '@/components/os/ChartPanel'
 import IndicatorPicker from '@/components/os/IndicatorPicker'
+import DrawingToolPicker from '@/components/os/DrawingToolPicker'
 import SubPane from '@/components/os/SubPane'
 import SignalPanel from '@/components/os/SignalPanel'
 import SignalSidePanel from '@/components/os/SignalSidePanel'
@@ -290,6 +291,8 @@ export default function OSPage() {
   const [connected, setConnected] = useState(false)
   const [chartType, setChartType] = useState<ChartType>('renko')
   const [pickerOpen, setPickerOpen] = useState(false)
+  const [drawPickerOpen, setDrawPickerOpen] = useState(false)
+  useEffect(() => { const o = () => setDrawPickerOpen(true); window.addEventListener('msl-open-drawing-library', o); return () => window.removeEventListener('msl-open-drawing-library', o) }, [])
   const [signalsOpen, setSignalsOpen] = useState(false)
   // left dock has six sidebar modes now: the chart-signals scanner, the
   // same-time-yesterday replay, the lead-lag correlation scanner, the
@@ -1589,6 +1592,9 @@ export default function OSPage() {
         case 'set_tf':
           if (typeof args?.tf === 'string') setTf(args.tf as Timeframe)
           break
+        case 'use_drawing_tool': { if (typeof args?.id === 'string') window.dispatchEvent(new CustomEvent('msl-use-drawing-tool', { detail: { id: args.id } })); break }
+        case 'reload_drawings': { window.dispatchEvent(new Event('msl-drawings-changed')); break }
+        case 'drawing_tools_changed': { window.dispatchEvent(new Event('msl-drawing-tools-changed')); break }
         case 'set_chart_type': {
           // normalize + whitelist: the copilot can send aliases ('heikin-ashi',
           // 'p&f', 'point-and-figure'...) and an unknown id would otherwise
@@ -1813,6 +1819,7 @@ export default function OSPage() {
         onSelectTf={setTf}
         onChartTypeChange={setChartType}
         onOpenPicker={() => setPickerOpen(true)}
+        onOpenDrawingPicker={() => setDrawPickerOpen(true)}
         onModeChanged={(m) => {
           setModeStatus((s) => (s ? { ...s, mode: m } : s))
           void loadMode()
@@ -2720,6 +2727,7 @@ export default function OSPage() {
       )}
 
       {/* indicator registry picker */}
+      <DrawingToolPicker open={drawPickerOpen} onOpenChange={setDrawPickerOpen} />
       <IndicatorPicker
         open={pickerOpen}
         onOpenChange={setPickerOpen}
