@@ -6,7 +6,7 @@ import { GripVertical } from 'lucide-react'
 import { ColorType, HistogramSeries, LineSeries, LineStyle, createChart, createSeriesMarkers, type IChartApi, type ISeriesApi, type UTCTimestamp } from 'lightweight-charts'
 import type { IndicatorSeries, Timeframe } from '@/lib/os/client'
 import { osGet } from '@/lib/os/client'
-import { registerSyncChart, alignToMain } from '@/lib/os/chartSync'
+import { registerSyncChart, alignToMain, SHIFT_BARS } from '@/lib/os/chartSync'
 
 interface Props {
   id: string
@@ -66,10 +66,11 @@ export default function SubPane({ id, asset, tf, params, onRemove, fill, dragInd
       },
       grid: { vertLines: { color: GRID }, horzLines: { color: GRID } },
       rightPriceScale: { borderColor: '#1c2739', minimumWidth: 64 },
-      timeScale: { borderColor: '#1c2739', timeVisible: true, secondsVisible: false, visible: false },
+      timeScale: { borderColor: '#1c2739', timeVisible: true, secondsVisible: false, visible: false, rightOffset: SHIFT_BARS },
+      crosshair: { mode: 0, vertLine: { color: '#3b82a0', labelBackgroundColor: '#0f2733' }, horzLine: { color: '#3b82a0', labelBackgroundColor: '#0f2733' } },
     })
     chartRef.current = chart
-    const unsync = registerSyncChart(chart)
+    const unsync = registerSyncChart(chart, false, () => seriesRef.current[0])
     return () => {
       unsync()
       chart.remove()

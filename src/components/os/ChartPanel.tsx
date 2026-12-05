@@ -1488,7 +1488,7 @@ export default function ChartPanel({
       timeScale: { borderColor: '#1c2739', timeVisible: true, secondsVisible: true, rightOffset: CHART_SHIFT_BARS },
     })
     chartRef.current = chart
-    const unsyncMain = registerSyncChart(chart, true)
+    const unsyncMain = registerSyncChart(chart, true, () => (priceSeriesRef.current ?? undefined) as ISeriesApi<'Line'> | undefined)
 
     const vol = chart.addSeries(HistogramSeries, {
       priceScaleId: 'vol',
