@@ -474,6 +474,9 @@ function SettingsDialog(props: Props & { onReset: () => void }) {
   const [clearMsg, setClearMsg] = useState('')
   const [defaultCt, setDefaultCt] = useState('renko')
   const [defaultSaved, setDefaultSaved] = useState(false)
+  const [rememberOv, setRememberOv] = useState(true)
+  useEffect(() => { try { setRememberOv(localStorage.getItem('iqos.rememberOverlays') !== '0') } catch { /* default on */ } }, [])
+  const saveRememberOv = (v: boolean) => { setRememberOv(v); try { localStorage.setItem('iqos.rememberOverlays', v ? '1' : '0') } catch { /* private mode */ } }
   const [mslCharts, setMslCharts] = useState<{ id: ChartType; label: string }[]>([])
   useEffect(() => {
     try { const v = localStorage.getItem('iqos.defaultChartType'); if (v) setDefaultCt(v) } catch { /* private mode */ }
@@ -616,6 +619,10 @@ function SettingsDialog(props: Props & { onReset: () => void }) {
                 <Button size="sm" variant="outline" onClick={() => saveDefaultCt('renko')} className="h-8 border-[#2a3750] text-[10px] uppercase">Reset (renko)</Button>
               </div>
               {defaultCt !== 'renko' || defaultSaved ? <p className="mt-1.5 text-[10px] text-emerald-400">{defaultSaved ? 'Saved - the OS will open on this chart type.' : ''}</p> : null}
+            </section>
+            <section>
+              <h4 className="mb-2 text-[10px] font-bold uppercase tracking-[0.18em] text-cyan-400">Indicators</h4>
+              <label className="flex items-center gap-2 text-[11px] text-[#dbe4f0]"><input type="checkbox" checked={rememberOv} onChange={(e) => saveRememberOv(e.target.checked)} />Remember chart overlays after a reload (sub-pane indicators are always remembered)</label>
             </section>
           </TabsContent>
 

@@ -377,8 +377,9 @@ export default function OSPage() {
         const d = JSON.parse(raw) as { overlays?: ActiveIndicator[]; subs?: ActiveIndicator[] }
         const valid = (a: unknown): a is ActiveIndicator[] =>
           Array.isArray(a) && a.every((o) => o && typeof o === 'object' && typeof (o as ActiveIndicator).id === 'string')
-        // chart overlays (VSK/TSK dots, MAs, ...) are deliberately NOT restored: a forgotten overlay kept re-appearing on every chart after each reload. Add them again from the picker when wanted.
+        // chart overlays (MAs, custom MSL overlays, ...) are restored too unless Settings > Chart > "Remember overlays" is switched off (a forgotten overlay re-appearing after reload was the reason they used to be dropped)
         if (valid(d.subs)) setActiveSubs(d.subs)
+        if (window.localStorage.getItem('iqos.rememberOverlays') !== '0' && valid(d.overlays)) setActiveOverlays(d.overlays)
       }
     } catch {
       /* corrupt storage - start clean */
@@ -388,7 +389,7 @@ export default function OSPage() {
   useEffect(() => {
     if (!indicatorsHydrated) return
     try {
-      window.localStorage.setItem(INDICATOR_STORAGE_KEY, JSON.stringify({ overlays: [], subs: activeSubs }))
+      window.localStorage.setItem(INDICATOR_STORAGE_KEY, JSON.stringify({ overlays: window.localStorage.getItem('iqos.rememberOverlays') === '0' ? [] : activeOverlays, subs: activeSubs }))
     } catch {
       /* storage unavailable (private mode) - selection just won't persist */
     }
