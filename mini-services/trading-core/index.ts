@@ -79,6 +79,7 @@ import { explainerPlugin, ExplainerService } from './src/plugins/explainer'
 import { regimeScanPlugin, RegimeScanService } from './src/plugins/regimescan'
 import { scriptPanelPlugin, ScriptPanelService } from './src/plugins/scriptpanel'
 import { mslCustomPlugin, MslCustomService, builtinIndicatorSources } from './src/plugins/mslcustom'
+import { moodPlugin, MoodService } from './src/plugins/mood'
 import { BUILTIN_CHART_SOURCES, ENGINE_CHART_NOTE } from './src/analytics/builtincharts'
 import { computeMslIndicator, computeMslChartType, readMslIndicatorMeta } from './src/analytics/mslindicator'
 import { pvScanPlugin, PvScanService } from './src/plugins/pvscan'
@@ -371,6 +372,7 @@ kernel.register(explainerPlugin)
 kernel.register(regimeScanPlugin)
 kernel.register(scriptPanelPlugin)
 kernel.register(mslCustomPlugin)
+kernel.register(moodPlugin) // IQ Option traders mood recorder + ind.mood() in MSL
 kernel.register(pvScanPlugin)
 kernel.register(rangeMapPlugin)
 kernel.register(smtScanPlugin)
@@ -1650,6 +1652,18 @@ const httpServer = createServer(async (req, res) => {
       // the sidecar's 100ms capture buffer when LIVE and filled enough,
       // otherwise 5s candle closes as pseudo-ticks - getTickSeries' honest
       // dataSource contract, surfaced verbatim.
+      if (path === '/mood') {
+        // IQ Option traders sentiment (share on CALL / PUT) for a pair: latest + recorded history; &hist=0 leaves the history out
+        const asset = (q.get('asset') ?? market.activeAsset).toUpperCase()
+        const mood = kernel.context().use<MoodService>('mood')
+        mood.ensure(asset)
+        const got = await mood.pull(asset)
+        const h = mood.history(asset)
+        const last = h[h.length - 1]
+        if (!got && !last) return json(200, { ok: false, asset, error: market.mode === 'live' ? 'no sentiment yet for this pair - the sidecar subscribes on first request, retry in ~10 seconds' : 'trader sentiment needs the live IQ Option session (SIM has none)' })
+        const call = got?.call ?? last!.call
+        return json(200, { ok: true, asset, call, put: 100 - call, ts: got?.ts ?? last!.t, samples: h.length, ...(q.get('hist') === '0' ? {} : { history: h.slice(-600).map((x) => [x.t, x.call]) }) })
+      }
       if (path === '/ticks') {
         const asset = q.get('asset') ?? market.activeAsset
         const perRaw = Number(q.get('per'))

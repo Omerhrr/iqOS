@@ -6877,6 +6877,19 @@ export function bridgeField(key: string): string { return key.replace(/\+/g, 'pl
 export type BuiltinIndicatorResolver = (id: string, params: number[], s: MslSeriesCtx) => { lines: { key: string; values: number[] }[]; hist?: number[] } | undefined
 let builtinResolver: BuiltinIndicatorResolver | undefined
 export function setBuiltinIndicatorResolver(fn: BuiltinIndicatorResolver | undefined): void { builtinResolver = fn }
+/** `ind.mood(["ASSET"])`: IQ Option traders sentiment (share of traders on CALL / PUT), recorded by the kernel; per-bar series so backtests read what the crowd was doing then */
+export type MoodResolver = (asset: string | undefined, s: MslSeriesCtx) => { call: number[]; put: number[]; ageSec: number; samples: number } | undefined
+let moodResolver: MoodResolver | undefined
+export function setMoodResolver(fn: MoodResolver | undefined): void { moodResolver = fn }
+function moodCall(args: MslValue[], s: MslSeriesCtx): MslValue {
+  if (args.length && typeof args[0] !== 'string') throw new MslRuntimeError('ind.mood("ASSET") takes an optional quoted asset name; leave it out for the pair the script runs on')
+  if (!moodResolver) throw new MslRuntimeError('ind.mood() is not available in this context (the sentiment feed is not loaded)')
+  const r = moodResolver(args[0] as string | undefined, s)
+  if (!r) throw new MslRuntimeError('ind.mood(): no sentiment recorded for this pair yet (IQ Option publishes it for its own pairs; the sidecar must be live, give it ~10 seconds)')
+  const bias = r.call.map((c, i) => c - r.put[i])
+  return bundleValue({ call: seriesValue(r.call), put: seriesValue(r.put), bias: seriesValue(bias), age: r.ageSec, n: r.samples })
+}
+
 /** `ind.chart("name"[, params])`: the OHLC of a saved custom chart type (Renko-style types skip bars: the last built bar is carried forward) */
 export type ChartTypeResolver = (id: string, params: number[], s: MslSeriesCtx) => { open: number[]; high: number[]; low: number[]; close: number[] } | undefined
 let chartResolver: ChartTypeResolver | undefined
@@ -6945,6 +6958,8 @@ function indicatorCall(name: string, args: MslValue[], s: MslSeriesCtx): MslValu
       return builtinCall(args, s)
     case 'chart':
       return chartCall(args, s)
+    case 'mood':
+      return moodCall(args, s)
     case 'drawing':
     case 'drawn':
       return drawingCall(name, args, s)
@@ -7117,7 +7132,7 @@ function evalExpr(e: Expr, env: Record<string, MslValue>, ctx: EvalEnv): MslValu
         // trading the 1m. Every ind.* param is otherwise numeric, so a
         // trailing string argument is unambiguous.
         // ind.ma("type", len[, v][, "tf"]): the FIRST string is the MA type, so only a string in position 3+ is a timeframe
-        const tf = args.length && typeof args[args.length - 1] === 'string' && (e.name === 'pmax' || e.name === 'lux' || e.name === 'hull' || e.name === 'builtin' || e.name === 'chart' || e.name === 'drawing' || e.name === 'drawn' ? /^\d+[smhd]$/.test(String(args[args.length - 1])) : e.name !== 'ma' || args.length >= 3) ? (args.pop() as string) : undefined
+        const tf = args.length && typeof args[args.length - 1] === 'string' && (e.name === 'pmax' || e.name === 'lux' || e.name === 'hull' || e.name === 'builtin' || e.name === 'chart' || e.name === 'mood' || e.name === 'drawing' || e.name === 'drawn' ? /^\d+[smhd]$/.test(String(args[args.length - 1])) : e.name !== 'ma' || args.length >= 3) ? (args.pop() as string) : undefined
         return indicatorCall(e.name, args, requireSeries(ctx, tf))
       }
       // `tick.delta(5)` etc - same namespace-marker special case as "ind",

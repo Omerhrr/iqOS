@@ -472,6 +472,87 @@ def _tick_capture_loop():
 threading.Thread(target=_tick_capture_loop, daemon=True).start()
 
 
+# ---------------- traders mood (IQ Option's buy/sell "sentiment" bar) ----------------
+# IQ's websocket pushes `traders-mood-changed` per asset (instrument turbo-option): the share of traders currently on CALL. The iqair lib stores the
+# latest value in api.traders_mood[active_id]; this loop subscribes each streamed asset once, samples that value and keeps a short history so the kernel
+# can serve it (/mood) and record it. MOOD_VALUE_IS=put flips the reading if IQ's value turns out to be the PUT share on your account.
+MOOD_POLL_SEC = 5.0
+MOOD_HIST_MAX = 2000
+MOOD_VALUE_IS = os.environ.get("MOOD_VALUE_IS", "call").lower()
+_mood_hist = {}     # normalized ticker -> [(ts_sec, call_share 0..1)]
+_mood_subbed = set()  # (id(client), active_id)
+_mood_lock = threading.Lock()
+
+
+def _mood_active_id(ticker):
+    if OP_code is None:
+        return None
+    canon = _canonical_ticker(ticker) or ticker
+    return OP_code.ACTIVES.get(canon)
+
+
+def _mood_sample(ticker):
+    """Subscribe (once per client) and read the latest mood for a ticker; returns the call share 0..1 or None."""
+    cl = _client
+    if cl is None:
+        return None
+    aid = _mood_active_id(ticker)
+    if aid is None:
+        return None
+    k = (id(cl), aid)
+    if k not in _mood_subbed:
+        _mood_subbed.add(k)
+        try:
+            cl.api.subscribe_Traders_mood(aid)
+        except Exception:  # noqa: BLE001
+            _mood_subbed.discard(k)
+            return None
+    try:
+        raw = cl.api.traders_mood.get(aid)
+    except Exception:  # noqa: BLE001
+        raw = None
+    if raw is None:
+        return None
+    try:
+        v = float(raw)
+    except Exception:  # noqa: BLE001
+        return None
+    if v > 1.0:
+        v = v / 100.0
+    v = min(1.0, max(0.0, v))
+    return 1.0 - v if MOOD_VALUE_IS == "put" else v
+
+
+def _mood_record(ticker):
+    v = _mood_sample(ticker)
+    if v is None:
+        return None
+    now = time.time()
+    key = _norm_key(ticker)
+    with _mood_lock:
+        h = _mood_hist.setdefault(key, [])
+        if not h or h[-1][1] != v or now - h[-1][0] >= 30:
+            h.append((now, v))
+            if len(h) > MOOD_HIST_MAX:
+                del h[: len(h) - MOOD_HIST_MAX]
+    return v
+
+
+def _mood_loop():
+    while True:
+        time.sleep(MOOD_POLL_SEC)
+        if _client is None or not _streamed:
+            continue
+        for key in list(_streamed):
+            try:
+                _mood_record(key)
+            except Exception:  # noqa: BLE001
+                pass
+
+
+threading.Thread(target=_mood_loop, daemon=True).start()
+
+
 def _tick_series_for(asset):
     """Returns (points, dataSource) for /tick_stats. points is a list of
     {time (unix seconds, float), price}. Looks up the buffer under the same
@@ -1587,6 +1668,27 @@ class Handler(BaseHTTPRequestHandler):
             _touch_watch(canon)  # ensure the stream (and capture loop) is running
             points = _tick_series_for(asset)
             return self._send(_ok({"asset": asset, "points": points, "pollSec": TICK_POLL_SEC}))
+
+        if path == "/mood":
+            # IQ Option "traders mood": share of traders on CALL vs PUT for the asset, latest + short history
+            asset = params.get("asset", "EURUSD")
+            canon = _canonical_ticker(asset) or asset
+            if OP_code is not None and canon not in OP_code.ACTIVES:
+                return self._send(_err(f"unknown asset {asset}"), 400)
+            _touch_watch(canon)  # arms the stream so the mood loop keeps sampling this asset
+            v = _mood_record(canon)
+            with _mood_lock:
+                hist = list(_mood_hist.get(_norm_key(canon), []))[-600:]
+            if v is None and hist:
+                v = hist[-1][1]
+            return self._send(_ok({
+                "asset": asset,
+                "call": None if v is None else round(v * 100, 2),
+                "put": None if v is None else round((1 - v) * 100, 2),
+                "ts": hist[-1][0] if hist else None,
+                "history": [[round(ts, 1), round(x * 100, 2)] for ts, x in hist],
+                "valueIs": MOOD_VALUE_IS,
+            }))
 
         if path == "/balance":
             # short lock wait: balance is polled on a 15s cadence, missing
