@@ -1535,17 +1535,26 @@ export function listRegistry(): Omit<IndicatorDef, 'compute'>[] {
 }
 
 /** MSL custom indicators (plugins/mslcustom.ts) join the same registry at runtime, so the library, /indicator and everything keyed by id see them like a built-in. */
+const ORIGINALS = new Map<string, IndicatorDef>()
 export function registerCustomIndicator(def: IndicatorDef): void {
   const at = REGISTRY.findIndex((d) => d.id === def.id)
+  // a custom script that REPLACES a built-in (same id): keep the original so removing the script puts it back
+  if (at >= 0 && !ORIGINALS.has(def.id) && !def.id.startsWith('msl_')) ORIGINALS.set(def.id, REGISTRY[at])
   if (at >= 0) REGISTRY[at] = def
   else REGISTRY.push(def)
   REGISTRY_MAP.set(def.id, def)
 }
 export function unregisterCustomIndicator(id: string): void {
   const at = REGISTRY.findIndex((d) => d.id === id)
+  const orig = ORIGINALS.get(id)
+  if (orig) { ORIGINALS.delete(id); if (at >= 0) REGISTRY[at] = orig; else REGISTRY.push(orig); REGISTRY_MAP.set(id, orig); return }
   if (at >= 0) REGISTRY.splice(at, 1)
   REGISTRY_MAP.delete(id)
 }
+/** the TypeScript original of a built-in a custom script currently replaces (undefined when it is not replaced) */
+export function replacedOriginal(id: string): IndicatorDef | undefined { return ORIGINALS.get(id) }
+/** every built-in as the TypeScript engine defines it (a custom script that replaces one does not hide the original here) */
+export function listBuiltinDefs(): IndicatorDef[] { return REGISTRY.map((d) => ORIGINALS.get(d.id) ?? d).filter((d) => !d.id.startsWith('msl_')) }
 
 export function getIndicatorDef(id: string): IndicatorDef | undefined {
   return REGISTRY_MAP.get(id)

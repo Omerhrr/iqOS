@@ -349,6 +349,21 @@ export default function OSPage() {
   const [activeOverlays, setActiveOverlays] = useState<ActiveIndicator[]>([])
   const [activeSubs, setActiveSubs] = useState<ActiveIndicator[]>([])
   const [overlaySeries, setOverlaySeries] = useState<IndicatorSeries[]>([])
+  // Indicator Studio / Chart Studio (components/os/MslStudio.tsx) talk to the chart through window events: add a library indicator, pick a chart type, refresh the library after a save
+  useEffect(() => {
+    const reloadReg = () => void osGet<{ ok: boolean; indicators: RegistryEntry[] }>('/indicators').then((d) => { if (d.ok) setRegistry(d.indicators) })
+    const add = (e: Event) => {
+      const d = (e as CustomEvent).detail as { id: string; pane: 'overlay' | 'sub' }
+      if (!d?.id) return
+      if (d.pane === 'overlay') setActiveOverlays((prev) => [...prev.filter((o) => o.id !== d.id), { id: d.id }])
+      else setActiveSubs((prev) => (prev.some((o) => o.id === d.id) ? prev : [...prev, { id: d.id }]))
+    }
+    const ct = (e: Event) => { const d = (e as CustomEvent).detail as { id: string }; if (d?.id) setChartType(d.id as ChartType) }
+    window.addEventListener('msl-indicators-changed', reloadReg)
+    window.addEventListener('msl-add-indicator', add)
+    window.addEventListener('msl-set-chart-type', ct)
+    return () => { window.removeEventListener('msl-indicators-changed', reloadReg); window.removeEventListener('msl-add-indicator', add); window.removeEventListener('msl-set-chart-type', ct) }
+  }, [])
   // localStorage hydration gate: first render matches the server (empty),
   // the saved selection is restored post-mount, then every change is saved
   const [indicatorsHydrated, setIndicatorsHydrated] = useState(false)

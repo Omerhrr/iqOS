@@ -1151,6 +1151,7 @@ export default function ChartPanel({
   const priceFmt = useMemo(() => chartPriceFormat(digitsTicker, price), [digitsTicker, price])
   const overlayRefs = useRef<Map<string, ISeriesApi<'Line'>>>(new Map())
   const zoneRefs = useRef<Map<string, ISeriesApi<'Histogram'>>>(new Map())
+  const indDrawRef = useRef<{ lines: ISeriesApi<'Line'>[]; price: { series: AnyPriceSeries; line: IPriceLine }[] }>({ lines: [], price: [] })
   // registry indicator markers (fractal arrows) + trade markers merge into ONE
   // setMarkers payload on the price series - two refs, one plugin
   const indMarkersRef = useRef<SeriesMarker<Time>[]>([])
@@ -1621,6 +1622,7 @@ export default function ChartPanel({
       kagiOverlayDownRef.current = null
       overlayRefs.current.clear()
       zoneRefs.current.clear()
+      indDrawRef.current = { lines: [], price: [] }
       entryLineRefs.current.clear()
       markersRef.current = null
       indMarkersRef.current = []
@@ -2491,6 +2493,48 @@ export default function ChartPanel({
       if (!seen.has(key)) {
         try { chart.removeSeries(zs) } catch { /* chart already torn down */ }
         zoneRefs.current.delete(key)
+      }
+    }
+    // custom MSL indicator draw.* objects (hline / line / zone / label / marker) on the main chart; rebuilt on every refresh
+    for (const l of indDrawRef.current.lines) { try { chart.removeSeries(l) } catch { /* gone */ } }
+    for (const p of indDrawRef.current.price) { try { p.series.removePriceLine(p.line) } catch { /* gone */ } }
+    indDrawRef.current = { lines: [], price: [] }
+    const priceS = priceSeriesRef.current
+    for (const s of overlays) {
+      if (!s.draws?.length) continue
+      const bar = s.barSec ?? 60
+      const last = s.time.length ? s.time[s.time.length - 1] : 0
+      const addLine = (pts: { time: number; value: number }[], color: string, width: 1 | 2 | 3) => {
+        const ls = chart.addSeries(LineSeries, { color, lineWidth: width, priceLineVisible: false, lastValueVisible: false, crosshairMarkerVisible: false })
+        const uniq = new Map<number, number>()
+        for (const p of pts) uniq.set(p.time, p.value)
+        ls.setData([...uniq.entries()].sort((a, b) => a[0] - b[0]).map(([time, value]) => ({ time: time as UTCTimestamp, value })))
+        indDrawRef.current.lines.push(ls)
+        return ls
+      }
+      const tag = (time: number, value: number, text: string, color: string, position: 'aboveBar' | 'belowBar' | 'inBar', shape: 'circle' | 'arrowUp' | 'arrowDown') => {
+        const ls = addLine([{ time, value }], 'rgba(0,0,0,0)', 1)
+        createSeriesMarkers(ls, [{ time: time as UTCTimestamp, position, shape, color, text }])
+      }
+      for (const o of s.draws) {
+        const col = o.color ?? '#f59e0b'
+        if (o.kind === 'hline' && o.p1 !== undefined && priceS) {
+          const line = priceS.createPriceLine({ price: o.p1, color: col, lineWidth: 1, lineStyle: LineStyle.Dashed, axisLabelVisible: !!o.text, title: o.text ?? '' })
+          indDrawRef.current.price.push({ series: priceS, line })
+        } else if (o.kind === 'line' && o.p1 !== undefined && o.p2 !== undefined && o.t1 && o.t2 && o.t1 !== o.t2) {
+          const pts = [{ time: o.t1, value: o.p1 }, { time: o.t2, value: o.p2 }]
+          if (o.style === 'right' && last) { const slope = (o.p2 - o.p1) / (o.t2 - o.t1); const tEnd = last + 30 * bar; pts.push({ time: tEnd, value: o.p2 + slope * (tEnd - o.t2) }) }
+          addLine(pts, col, 2)
+          if (o.text) tag(Math.max(o.t1, o.t2), o.p2, o.text, col, 'aboveBar', 'circle')
+        } else if (o.kind === 'zone' && o.top !== undefined && o.bottom !== undefined && o.t1) {
+          const t2 = o.t2 && o.t2 !== o.t1 ? o.t2 : last + bar
+          for (const pr of [o.top, o.bottom]) addLine([{ time: o.t1, value: pr }, { time: Math.max(t2, o.t1 + bar), value: pr }], col, 1)
+          if (o.text) tag(o.t1, o.top, o.text, col, 'aboveBar', 'circle')
+        } else if (o.kind === 'label' && o.p1 !== undefined && o.t1) {
+          tag(o.t1, o.p1, o.text ?? '', col, 'inBar', 'circle')
+        } else if (o.kind === 'marker' && o.p1 !== undefined && o.t1) {
+          tag(o.t1, o.p1, o.text ?? '', col, o.style === 'down' ? 'aboveBar' : 'belowBar', o.style === 'down' ? 'arrowDown' : 'arrowUp')
+        }
       }
     }
     // remove stale

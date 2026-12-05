@@ -7,7 +7,13 @@ import { join } from 'node:path'
 import type { KernelContext, Plugin } from '../kernel'
 import type { IndicatorDef } from '../types'
 import { registerCustomIndicator, unregisterCustomIndicator } from '../analytics/registry'
-import { computeMslIndicator, readMslIndicatorMeta } from '../analytics/mslindicator'
+import { computeMslIndicator, readMslIndicatorMeta, stitchPlots, activeFullCandles, type MslIndCtx } from '../analytics/mslindicator'
+import { setBuiltinIndicatorResolver } from '../analytics/strategylang'
+import { getIndicatorDef, replacedOriginal, listBuiltinDefs } from '../analytics/registry'
+import { builtinMslSource, type BuiltinSource } from '../analytics/builtinmsl'
+import type { MslPlotOut, MslInputValue } from '../analytics/strategylang'
+import { sanitizeInputOverrides, listScriptInputs } from '../analytics/strategylang'
+import { TIMEFRAME_SECONDS, type Candle, type IndicatorOutput, type Timeframe } from '../types'
 import { parseStrategyScript } from '../analytics/strategylang'
 
 export interface CustomIndicatorSpec { id: string; name: string; script: string; updatedAt: number }
@@ -17,14 +23,72 @@ export type CustomChartTypeSpec = CustomIndicatorSpec
 const MAX_SCRIPT = 20000
 const MAX_SAVED = 60
 
+const cache = new Map<string, IndicatorOutput>()
+
+/** makes ind.builtin("id", ...) work inside MSL: the library engine is computed ONCE over the bars of the running compute, each bar then reads its own prefix (same numbers a bar-by-bar run gives for every
+ * causal engine; engines that repaint, like zigzag, show their final shape - exactly what the built-in does) */
+export function installBuiltinResolver(): void {
+  const memo = new Map<string, IndicatorOutput>()
+  setBuiltinIndicatorResolver((id, params, s) => {
+    if (id.startsWith('msl_')) return undefined
+    const def = replacedOriginal(id) ?? getIndicatorDef(id)
+    if (!def) return undefined
+    const p: Record<string, number> = {}
+    def.params.forEach((pd, i) => { p[pd.key] = Number.isFinite(params[i]) ? params[i] : pd.default })
+    const L = s.close.length
+    const full = activeFullCandles()
+    let out: IndicatorOutput
+    if (full && full.length >= L && s.time && full[L - 1].time === s.time[L - 1]) {
+      const key = `${id}|${JSON.stringify(p)}|${full.length}|${full[full.length - 1].time}|${full[full.length - 1].close}`
+      let o = memo.get(key)
+      if (!o) { o = def.compute(full, p); memo.set(key, o); if (memo.size > 24) memo.delete(memo.keys().next().value as string) }
+      out = o
+    } else {
+      const cs: Candle[] = s.close.map((c, i) => ({ time: s.time ? s.time[i] : i, open: s.open[i], high: s.high[i], low: s.low[i], close: c, volume: s.volume[i] }) as Candle)
+      out = def.compute(cs, p)
+    }
+    return { lines: out.lines.map((l) => ({ key: l.key, values: l.values.slice(0, L) })), ...(out.hist ? { hist: out.hist.values.slice(0, L) } : {}) }
+  })
+}
+/** reads (other timeframes / partner pairs) the NEXT custom-indicator compute may use - set by withCtx() around computeIndicator() */
+let curCtx: MslIndCtx | undefined
+
+/** one live-sampled bar of a 'live' indicator: the plot output of the latest sample inside that bar */
+interface LiveSub { id: string; asset: string; tf: Timeframe; inputs: Record<string, MslInputValue>; lastReq: number; bars: Map<number, MslPlotOut> }
+const LIVE_EVERY_MS = 5000
+const LIVE_ACTIVE_MS = 15 * 60 * 1000
+const LIVE_MAX_BARS = 2000
+const LIVE_MAX_SUBS = 12
+
+let builtinCache: BuiltinSource[] | undefined
+/** MSL source of every built-in indicator (generated once from the engines' own output, so names / colours / levels / scale match the library) */
+export function builtinIndicatorSources(): BuiltinSource[] {
+  if (builtinCache) return builtinCache
+  const bars = Array.from({ length: 300 }, (_, i) => { const x = 100 + Math.sin(i / 9) * 5 + Math.sin(i / 3) * 1.5; return { time: 1700000000 + i * 60, open: x - 0.3, high: x + 0.9, low: x - 0.8, close: x + (i % 3 ? 0.2 : -0.2), volume: 100 + (i * 7) % 50 } as Candle })
+  const out: BuiltinSource[] = []
+  for (const d of listBuiltinDefs()) {
+    try {
+      const p: Record<string, number> = {}
+      for (const q of d.params) p[q.key] = q.default
+      out.push(builtinMslSource(d, d.compute(bars, p)))
+    } catch { /* an engine that needs more history than the sample: skipped */ }
+  }
+  builtinCache = out
+  return out
+}
+
 export class MslCustomService {
   private ctx!: KernelContext
   private items = new Map<string, CustomIndicatorSpec>()
   private charts = new Map<string, CustomChartTypeSpec>()
+  private live = new Map<string, LiveSub>()
+  private timer: ReturnType<typeof setInterval> | null = null
+  private livePath = join(process.cwd(), 'data', 'msl_live.json')
   private path = join(process.cwd(), 'data', 'msl_custom.json')
 
   async start(ctx: KernelContext): Promise<void> {
     this.ctx = ctx
+    installBuiltinResolver()
     try {
       const raw = JSON.parse(readFileSync(this.path, 'utf8')) as { indicators?: CustomIndicatorSpec[]; chartTypes?: CustomChartTypeSpec[] }
       for (const s of raw.chartTypes ?? []) if (s && typeof s.id === 'string' && typeof s.script === 'string') this.charts.set(s.id, s)
@@ -33,10 +97,16 @@ export class MslCustomService {
         try { this.items.set(s.id, s); this.register(s) } catch { /* a script that no longer parses is kept but not offered */ }
       }
     } catch { /* first run */ }
+    try {
+      const rawLive = JSON.parse(readFileSync(this.livePath, 'utf8')) as { subs?: { key: string; id: string; asset: string; tf: Timeframe; inputs: Record<string, MslInputValue>; bars: [number, MslPlotOut][] }[] }
+      for (const s of rawLive.subs ?? []) this.live.set(s.key, { id: s.id, asset: s.asset, tf: s.tf, inputs: s.inputs ?? {}, lastReq: 0, bars: new Map(s.bars) })
+    } catch { /* no recorded history yet */ }
+    this.timer = setInterval(() => this.sampleAll(), LIVE_EVERY_MS)
+    ;(this.timer as { unref?: () => void }).unref?.()
     ctx.log('mslcustom', `MSL custom indicators online (${this.items.size} saved)`)
   }
 
-  stop(): void {}
+  stop(): void { if (this.timer) clearInterval(this.timer); this.saveLive() }
 
   private persist(): void {
     try {
@@ -45,20 +115,129 @@ export class MslCustomService {
     } catch { /* never break the kernel */ }
   }
 
+  /** library id each saved script is registered under: its own id, or the built-in it replaces (plot.replaces("rsi")) */
+  private regIds = new Map<string, string>()
+
+  /** the saved script behind a library id (its own msl_ id, or the built-in id it replaces) */
+  specIdFor(id: string): string | undefined {
+    if (this.items.has(id)) return id
+    for (const [spec, reg] of this.regIds) if (reg === id) return spec
+    return undefined
+  }
+
   private register(s: CustomIndicatorSpec): void {
     const m = readMslIndicatorMeta(s.script)
     if (!m.ok) throw new Error(m.error)
     const script = s.script
+    const want = m.meta.replaces
+    if (want && (want.startsWith('msl_') || !getIndicatorDef(want))) throw new Error(`plot.replaces("${want}"): not a built-in indicator id (see Indicator Studio)`)
+    const target = want ?? s.id
+    const old = this.regIds.get(s.id)
+    if (old && old !== target) unregisterCustomIndicator(old)
     const def: IndicatorDef = {
-      id: s.id,
+      id: target,
       name: s.name || m.meta.title,
       category: m.meta.category,
       pane: m.meta.pane,
       params: m.meta.params,
       description: `${m.meta.description} (MSL custom)`,
-      compute: (candles, params) => computeMslIndicator(candles, script, params, `mslind:${s.id}`),
+      compute: (candles, params) => {
+        if (m.meta.mode === 'live') throw new Error('live indicator: served by the live sampler, not computed from candles')
+        // same bars + params = same answer: the chart polls /indicator, the script only needs re-running when a bar or a parameter changes
+        const last = candles[candles.length - 1]
+        const key = `${s.id}|${s.updatedAt}|${curCtx?.asset ?? ''}|${candles.length}|${last?.time}|${last?.close}|${JSON.stringify(params)}`
+        const hit = cache.get(key)
+        if (hit) return hit
+        const out = computeMslIndicator(candles, script, params, `mslind:${s.id}`, curCtx)
+        cache.set(key, out)
+        if (cache.size > 40) cache.delete(cache.keys().next().value as string)
+        return out
+      },
     }
     registerCustomIndicator(def)
+    this.regIds.set(s.id, target)
+  }
+
+  /** run `fn` (a computeIndicator call) with extra reads available to custom scripts */
+  withCtx<T>(c: MslIndCtx, fn: () => T): T {
+    curCtx = c
+    try { return fn() } finally { curCtx = undefined }
+  }
+
+  isLive(id: string): boolean {
+    const s = this.items.get(this.specIdFor(id) ?? id)
+    if (!s) return false
+    const m = readMslIndicatorMeta(s.script)
+    return m.ok && m.meta.mode === 'live'
+  }
+
+  private evalLive(script: string, asset: string, tf: Timeframe, inputs: Record<string, MslInputValue>, prefix: string): { plots?: MslPlotOut; error?: string } {
+    try {
+      const meta = this.ctx.use<{ testScript: (s: string, a: string, t: Timeframe, i?: Record<string, MslInputValue>, p?: string) => { ok: boolean; plots?: MslPlotOut; error?: string } }>('metaStrategy')
+      const r = meta.testScript(script, asset, tf, inputs, prefix)
+      return r.ok ? { plots: r.plots } : { error: r.error }
+    } catch (err) { return { error: err instanceof Error ? err.message : String(err) } }
+  }
+
+  private sampleOne(key: string, sub: LiveSub): void {
+    const spec = this.items.get(sub.id)
+    if (!spec) return
+    const r = this.evalLive(spec.script, sub.asset, sub.tf, sub.inputs, `msllive:${key}`)
+    if (!r.plots) return
+    const span = TIMEFRAME_SECONDS[sub.tf] || 60
+    const barT = Math.floor(Date.now() / 1000 / span) * span
+    sub.bars.set(barT, r.plots)
+    while (sub.bars.size > LIVE_MAX_BARS) sub.bars.delete(sub.bars.keys().next().value as number)
+  }
+
+  private sampleAll(): void {
+    const now = Date.now()
+    let any = false
+    for (const [key, sub] of this.live) {
+      if (now - sub.lastReq > LIVE_ACTIVE_MS) continue
+      this.sampleOne(key, sub); any = true
+    }
+    if (any && Math.floor(now / LIVE_EVERY_MS) % 12 === 0) this.saveLive()
+  }
+
+  private saveLive(): void {
+    try {
+      mkdirSync(join(process.cwd(), 'data'), { recursive: true })
+      const subs = [...this.live.entries()].map(([key, s]) => ({ key, id: s.id, asset: s.asset, tf: s.tf, inputs: s.inputs, bars: [...s.bars.entries()].slice(-LIVE_MAX_BARS) }))
+      writeFileSync(this.livePath, JSON.stringify({ subs }))
+    } catch { /* never break the kernel */ }
+  }
+
+  /** A 'live' (non-OHLC) indicator: the script is sampled on the live feed every few seconds while a chart shows it, one recorded value per bar. History starts when it was first shown (earlier bars stay empty). */
+  liveSeries(libId: string, asset: string, tf: Timeframe, params: Record<string, number>, candles: Candle[]): IndicatorOutput {
+    const id = this.specIdFor(libId) ?? libId
+    const spec = this.items.get(id)
+    if (!spec) throw new Error('unknown custom indicator')
+    const li = listScriptInputs(spec.script)
+    const { values } = sanitizeInputOverrides(li.ok ? li.inputs : [], params)
+    const key = `${id}|${asset}|${tf}|${JSON.stringify(values)}`
+    let sub = this.live.get(key)
+    if (!sub) {
+      if (this.live.size >= LIVE_MAX_SUBS) { const oldest = [...this.live.entries()].sort((a, b) => a[1].lastReq - b[1].lastReq)[0]; if (oldest) this.live.delete(oldest[0]) }
+      sub = { id, asset, tf, inputs: values, lastReq: 0, bars: new Map() }
+      this.live.set(key, sub)
+    }
+    const first = sub.lastReq === 0 || Date.now() - sub.lastReq > LIVE_ACTIVE_MS
+    sub.lastReq = Date.now()
+    if (first || !sub.bars.size) this.sampleOne(key, sub)
+    const times = candles.map((c) => c.time)
+    const bars = sub.bars
+    if (!bars.size) { const r = this.evalLive(spec.script, asset, tf, values, `msllive:${key}`); throw new Error(r.error ?? 'no sample yet - the script has produced no plot.* output') }
+    const out = stitchPlots(times, (i) => bars.get(times[i]))
+    out.note = `live-sampled: ${bars.size} recorded bar(s); history fills in while this indicator is on a chart`
+    return out
+  }
+
+  /** which saved script (if any) currently replaces each built-in id */
+  replacements(): Record<string, string> {
+    const r: Record<string, string> = {}
+    for (const [spec, reg] of this.regIds) if (reg !== spec) r[reg] = spec
+    return r
   }
 
   list(): CustomIndicatorSpec[] { return [...this.items.values()].sort((a, b) => b.updatedAt - a.updatedAt) }
@@ -116,7 +295,7 @@ export class MslCustomService {
 
   remove(id: string): boolean {
     const had = this.items.delete(id)
-    if (had) { unregisterCustomIndicator(id); this.persist() }
+    if (had) { unregisterCustomIndicator(this.regIds.get(id) ?? id); this.regIds.delete(id); for (const k of [...this.live.keys()]) if (k.startsWith(`${id}|`)) this.live.delete(k); this.persist() }
     return had
   }
 }

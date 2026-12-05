@@ -78,7 +78,7 @@ import {
 import { BUILTIN_TV_SPECS } from './builtinTvSpecs'
 import { binanceDataBlock, binanceReaderScope } from './binancefeed'
 import { setCnnHistory } from '../analytics/mslcnn'
-import { parseStrategyScript, evaluateStrategyScript, clearMslState, flattenStmts, listScriptInputs, sanitizeInputOverrides, type MslInputDecl, type MslInputValue, type MslEvalResult, type MslSourceRead, type MslSeriesCtx, type MslBarValue, type MslAst, setOtcFpReader, setRegimeBoardReader, setLlBoardReader, setPanelReader, getPanelReader, type RegimeBoardLookup, type MslPanelOut } from '../analytics/strategylang'
+import { parseStrategyScript, evaluateStrategyScript, clearMslState, flattenStmts, listScriptInputs, sanitizeInputOverrides, type MslInputDecl, type MslInputValue, type MslEvalResult, type MslSourceRead, type MslSeriesCtx, type MslBarValue, type MslAst, setOtcFpReader, setRegimeBoardReader, setLlBoardReader, setPanelReader, getPanelReader, type RegimeBoardLookup, type MslPanelOut, type MslPlotOut } from '../analytics/strategylang'
 import type { LeadLagBoardService } from './leadlagboard'
 import { getStrategy } from '../strategies/builtin'
 import { passesTimeFilter, timeFilterActive, timeStats, type TimeFilter } from '../strategies/timeslice'
@@ -2886,7 +2886,7 @@ export class MetaStrategyService {
     return this.market.withDataSource(mode, () => binanceReaderScope(asset, () => this.otcfpScope(asset, script, () => this.testScriptInner(script, asset, tf, inputs, statePrefix), tf)))
   }
 
-  private testScriptInner(script: string, asset: string, tf: Timeframe, inputs?: Record<string, MslInputValue>, statePrefix?: string): { ok: boolean; direction?: 'call' | 'put' | 'none'; confidence?: number; expiryMin?: number; trace?: string[]; price?: number; panel?: MslPanelOut; error?: string } {
+  private testScriptInner(script: string, asset: string, tf: Timeframe, inputs?: Record<string, MslInputValue>, statePrefix?: string): { ok: boolean; direction?: 'call' | 'put' | 'none'; confidence?: number; expiryMin?: number; trace?: string[]; price?: number; panel?: MslPanelOut; plots?: MslPlotOut; error?: string } {
     const parsed = parseStrategyScript(script)
     if (!parsed.ok) return { ok: false, error: parsed.error }
     this.setSeriesBarsFor(script)
@@ -2917,7 +2917,7 @@ export class MetaStrategyService {
     } catch {
       /* price stays 0 */
     }
-    return { ok: true, direction: final.direction, confidence: final.confidence, ...(final.expiryMin !== undefined ? { expiryMin: final.expiryMin } : {}), trace: final.trace, price, ...(final.panel ? { panel: final.panel } : {}) }
+    return { ok: true, direction: final.direction, confidence: final.confidence, ...(final.expiryMin !== undefined ? { expiryMin: final.expiryMin } : {}), trace: final.trace, price, ...(final.panel ? { panel: final.panel } : {}), ...(final.plots ? { plots: final.plots } : {}) }
   }
 
   /** Same shape as buildScriptReads(), but computes ONLY the sources in

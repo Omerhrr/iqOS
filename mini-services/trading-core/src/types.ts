@@ -565,6 +565,8 @@ export interface IndicatorMarker {
   size?: number
 }
 
+export interface IndicatorDraw { kind: 'line' | 'hline' | 'zone' | 'label' | 'marker'; p1?: number; t1?: number; p2?: number; t2?: number; top?: number; bottom?: number; text?: string; color?: string; style?: string }
+
 export interface IndicatorOutput {
   lines: IndicatorLine[]
   /** bar markers instead of / besides lines (Williams fractal arrows) */
@@ -579,6 +581,8 @@ export interface IndicatorOutput {
   fillBetween?: [number, number]
   /** background shading on bars where `on[i]` is true (MSL plot.zone) */
   zones?: { color: string; on: boolean[] }[]
+  /** free-form objects from the script's draw.* calls (last bar's evaluation): lines, zones, labels, markers - time/price resolved */
+  draws?: IndicatorDraw[]
   note?: string
 }
 
@@ -606,6 +610,8 @@ export interface IndicatorSeriesResponse {
   bands?: [number, number]
   fillBetween?: [number, number]
   zones?: { color: string; on: boolean[] }[]
+  draws?: IndicatorDraw[]
+  barSec?: number
 }
 
 // ---------- Chart patterns ----------

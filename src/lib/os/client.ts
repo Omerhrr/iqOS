@@ -307,6 +307,9 @@ export interface IndicatorSeries {
   fillBetween?: [number, number]
   /** background shading (MSL plot.zone): bar i is shaded when on[i] */
   zones?: { color: string; on: boolean[] }[]
+  /** free-form draw.* objects of a custom MSL indicator (time/price resolved) */
+  draws?: { kind: 'line' | 'hline' | 'zone' | 'label' | 'marker'; p1?: number; t1?: number; p2?: number; t2?: number; top?: number; bottom?: number; text?: string; color?: string; style?: string }[]
+  barSec?: number
   note?: string
 }
 

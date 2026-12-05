@@ -772,6 +772,8 @@ export function emptyPanelOut(): MslPanelOut { return { cols: [], detail: [], ag
 export interface MslPlotLine { name: string; value: number; color?: string; style?: string; width?: number }
 export interface MslPlotOut {
   title?: string
+  mode?: 'bars' | 'live'
+  replaces?: string
   pane?: 'overlay' | 'sub'
   desc?: string
   category?: string
@@ -780,13 +782,13 @@ export interface MslPlotOut {
   levels: number[]
   band?: [number, number]
   fills: [string, string][]
-  markers: { dir: 'up' | 'down'; text?: string; color?: string }[]
+  markers: { dir: 'up' | 'down'; text?: string; color?: string; ago?: number }[]
   zones: { color?: string }[]
   /** plot.candle(o,h,l,c): the CHART-TYPE bar this evaluation builds (a script that calls it is a chart type, not an indicator) */
   bar?: { o: number; h: number; l: number; c: number; up?: string; down?: string }
 }
 export function emptyPlotOut(): MslPlotOut { return { lines: [], levels: [], fills: [], markers: [], zones: [] } }
-export function plotUsed(p: MslPlotOut): boolean { return !!(p.title || p.pane || p.lines.length || p.hist || p.levels.length || p.band || p.fills.length || p.markers.length || p.zones.length || p.bar) }
+export function plotUsed(p: MslPlotOut): boolean { return !!(p.title || p.pane || p.mode || p.replaces || p.lines.length || p.hist || p.levels.length || p.band || p.fills.length || p.markers.length || p.zones.length || p.bar) }
 
 export type MslDrawKind = 'line' | 'hline' | 'zone' | 'label' | 'marker'
 export interface MslDraw { kind: MslDrawKind; p1?: number; t1?: number; b1?: number; p2?: number; t2?: number; b2?: number; top?: number; bottom?: number; text?: string; color?: string; style?: string }
@@ -1931,6 +1933,11 @@ function seriesMethod(name: string, args: MslValue[], s: MslSeriesValue, ctx?: E
     }
     case 'len':
       return s.values.length
+    case 'last': {
+      // .last() / .last(n): the raw value n bars back (0 = newest) - NaN stays NaN instead of failing the way [-1] does while an indicator warms up; plot.line() draws NaN as a gap
+      const k = Math.max(0, Math.trunc(args.length ? asNum(args[0]) : 0))
+      return s.values[s.values.length - 1 - k] ?? NaN
+    }
     case 'slope':
       return linRegSlope(lastFiniteWindow(s.values, args.length ? asNum(args[0]) : 10))
     case 'max':
@@ -6841,11 +6848,33 @@ function requireSeries(ctx: EvalEnv, tf?: string): MslSeriesCtx {
   return s
 }
 
+/** `ind.builtin("rsi", 14)` - ANY indicator of the Indicator Library by id, params in the library's order; returns a bundle with one series per output line (field = the line key, non-word characters -> _),
+ * `value` = the first line, `hist` when it has a histogram. The maths of the engine-backed built-ins stays in TypeScript; Indicator Studio shows this call as their source so a script can start from it. The resolver is
+ * installed by the kernel (plugins/mslcustom.ts) - registry.ts must not be imported here (it imports the engines this file already imports). */
+/** the MSL field name of an engine line key: + / - spelled out (so vi+ and vi- stay apart), other non-word characters -> _, never starting with a digit */
+export function bridgeField(key: string): string { return key.replace(/\+/g, 'plus').replace(/-/g, 'minus').replace(/\W+/g, '_').replace(/^(\d)/, '_$1') }
+export type BuiltinIndicatorResolver = (id: string, params: number[], s: MslSeriesCtx) => { lines: { key: string; values: number[] }[]; hist?: number[] } | undefined
+let builtinResolver: BuiltinIndicatorResolver | undefined
+export function setBuiltinIndicatorResolver(fn: BuiltinIndicatorResolver | undefined): void { builtinResolver = fn }
+function builtinCall(args: MslValue[], s: MslSeriesCtx): MslValue {
+  if (typeof args[0] !== 'string') throw new MslRuntimeError('ind.builtin("id", param1, param2 ...) needs the library id as a quoted string, e.g. ind.builtin("rsi", 14)')
+  if (!builtinResolver) throw new MslRuntimeError('ind.builtin() is not available in this context (the indicator library is not loaded)')
+  const params = args.slice(1).map((a) => asNum(a))
+  const r = builtinResolver(args[0], params, s)
+  if (!r) throw new MslRuntimeError(`ind.builtin("${args[0]}"): unknown indicator id`)
+  const fields: Record<string, MslValue> = {}
+  r.lines.forEach((ln, i) => { const k = bridgeField(ln.key); fields[k] = seriesValue(ln.values); if (i === 0) fields.value = fields[k] })
+  if (r.hist) fields.hist = seriesValue(r.hist)
+  return bundleValue(fields)
+}
+
 const luxCache = new WeakMap<MslSeriesCtx, Map<string, ReturnType<typeof luxSmc>>>()
 function indicatorCall(name: string, args: MslValue[], s: MslSeriesCtx): MslValue {
   const n = (i: number, fallback: number): number => (args[i] !== undefined ? asNum(args[i]) : fallback)
   const { open, high, low, close, volume } = s
   switch (name) {
+    case 'builtin':
+      return builtinCall(args, s)
     case 'rsi':
       return seriesValue(rsiInd(close, n(0, 14)))
     case 'ema':
@@ -7015,7 +7044,7 @@ function evalExpr(e: Expr, env: Record<string, MslValue>, ctx: EvalEnv): MslValu
         // trading the 1m. Every ind.* param is otherwise numeric, so a
         // trailing string argument is unambiguous.
         // ind.ma("type", len[, v][, "tf"]): the FIRST string is the MA type, so only a string in position 3+ is a timeframe
-        const tf = args.length && typeof args[args.length - 1] === 'string' && (e.name === 'pmax' || e.name === 'lux' || e.name === 'hull' ? /^\d+[smhd]$/.test(String(args[args.length - 1])) : e.name !== 'ma' || args.length >= 3) ? (args.pop() as string) : undefined
+        const tf = args.length && typeof args[args.length - 1] === 'string' && (e.name === 'pmax' || e.name === 'lux' || e.name === 'hull' || e.name === 'builtin' ? /^\d+[smhd]$/.test(String(args[args.length - 1])) : e.name !== 'ma' || args.length >= 3) ? (args.pop() as string) : undefined
         return indicatorCall(e.name, args, requireSeries(ctx, tf))
       }
       // `tick.delta(5)` etc - same namespace-marker special case as "ind",
@@ -8081,7 +8110,7 @@ function panelUsed(p: MslPanelOut): boolean { return !!(p.title || p.cols.length
  *   plot.level(30)   horizontal reference line (max 8)      plot.band(0, 100)   fixed scale for a sub-pane      plot.fill("lineA", "lineB")   shade between two named lines
  *   plot.marker(cond, "up"|"down" [, "text" [, color]])   an arrow on THIS bar when cond is true (up = below the bar, down = above)      plot.zone(cond [, color])   shade the chart background on THIS bar when cond is true */
 const PLOT_COLOR = /^(#[0-9a-fA-F]{3,8}|[a-zA-Z]{3,20}|rgba?\([0-9 .,%]+\))$/
-const PLOT_MAX_LINES = 8
+const PLOT_MAX_LINES = 16
 function plotMethod(name: string, args: MslValue[], ctx: EvalEnv): MslValue {
   const out = ctx.plots
   if (!out) return 0
@@ -8093,6 +8122,8 @@ function plotMethod(name: string, args: MslValue[], ctx: EvalEnv): MslValue {
     case 'title': out.title = (str(0) ?? '').slice(0, 40); return 1
     case 'desc': out.desc = (str(0) ?? '').slice(0, 200); return 1
     case 'category': out.category = (str(0) ?? '').slice(0, 20); return 1
+    case 'replaces': { out.replaces = (str(0) ?? '').slice(0, 40); return 1 }
+    case 'mode': { const v = str(0); if (v !== 'bars' && v !== 'live') throw new MslRuntimeError('plot.mode("bars"|"live") - "live" samples the script on the live feed (payout, ticks, order flow ...) and records one value per bar'); out.mode = v; return 1 }
     case 'pane': { const v = str(0); if (v !== 'overlay' && v !== 'sub') throw new MslRuntimeError('plot.pane("overlay"|"sub")'); out.pane = v; return 1 }
     case 'line': {
       if (args.length < 2) throw new MslRuntimeError('plot.line("name", value [, color [, style [, width]]])')
@@ -8108,13 +8139,14 @@ function plotMethod(name: string, args: MslValue[], ctx: EvalEnv): MslValue {
       return 1
     }
     case 'hist': { if (args.length < 1) throw new MslRuntimeError('plot.hist(value [, color | "updown"])'); const v = num(0); out.hist = { value: Number.isFinite(v) ? v : NaN, color: str(1) === 'updown' ? 'updown' : col(1) }; return 1 }
-    case 'level': { if (args.length < 1) throw new MslRuntimeError('plot.level(value)'); const v = num(0); if (Number.isFinite(v) && !out.levels.includes(v) && out.levels.length < 8) out.levels.push(v); return 1 }
+    case 'level': { if (args.length < 1) throw new MslRuntimeError('plot.level(value)'); const v = num(0); if (Number.isFinite(v) && !out.levels.includes(v) && out.levels.length < 16) out.levels.push(v); return 1 }
     case 'band': { if (args.length < 2) throw new MslRuntimeError('plot.band(low, high)'); const lo = num(0), hi = num(1); if (Number.isFinite(lo) && Number.isFinite(hi) && hi > lo) out.band = [lo, hi]; return 1 }
     case 'fill': { if (args.length < 2) throw new MslRuntimeError('plot.fill("lineA", "lineB")'); const a = str(0) ?? '', b = str(1) ?? ''; if (!out.fills.some((f) => f[0] === a && f[1] === b) && out.fills.length < 4) out.fills.push([a, b]); return 1 }
     case 'marker': {
-      if (args.length < 2) throw new MslRuntimeError('plot.marker(cond, "up"|"down" [, "text" [, color]])')
+      if (args.length < 2) throw new MslRuntimeError('plot.marker(cond, "up"|"down" [, "text" [, color [, barsAgo]]])')
       const d = String(args[1]); if (d !== 'up' && d !== 'down') throw new MslRuntimeError('plot.marker(): direction must be "up" or "down"')
-      if (truthy(0) && out.markers.length < 4) out.markers.push({ dir: d, text: str(2)?.slice(0, 12), color: col(3) })
+      const ago = args.length > 4 ? Math.max(0, Math.min(200, Math.round(num(4)))) : 0
+      if (truthy(0) && out.markers.length < 8) out.markers.push({ dir: d, text: str(2)?.slice(0, 12), color: col(3), ...(ago ? { ago } : {}) })
       return 1
     }
     case 'candle': {
@@ -8123,8 +8155,8 @@ function plotMethod(name: string, args: MslValue[], ctx: EvalEnv): MslValue {
       if ([o, h, l, c].every(Number.isFinite)) out.bar = { o, h: Math.max(h, o, c, l), l: Math.min(l, o, c, h), c, up: col(4), down: col(5) }
       return 1
     }
-    case 'zone': { if (args.length < 1) throw new MslRuntimeError('plot.zone(cond [, color])'); if (truthy(0) && out.zones.length < 2) out.zones.push({ color: col(1) }); return 1 }
-    default: throw new MslRuntimeError(`unknown plot method "plot.${name}(...)" - use title/desc/category/pane/line/hist/level/band/fill/marker/zone/candle`)
+    case 'zone': { if (args.length < 1) throw new MslRuntimeError('plot.zone(cond [, color])'); if (truthy(0) && out.zones.length < 6) out.zones.push({ color: col(1) }); return 1 }
+    default: throw new MslRuntimeError(`unknown plot method "plot.${name}(...)" - use title/desc/category/mode/replaces/pane/line/hist/level/band/fill/marker/zone/candle`)
   }
 }
 

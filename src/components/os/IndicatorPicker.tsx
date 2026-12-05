@@ -76,7 +76,8 @@ export default function IndicatorPicker({
         setBusy(false)
         return
       }
-      const d = await osPost<{ ok: boolean; error?: string; series?: { lines: unknown[]; markers?: unknown[]; zones?: unknown[]; hist?: unknown } }>('/msl_indicator_test', { script: edScript })
+      const d = await osPost<{ ok: boolean; error?: string; live?: boolean; note?: string; series?: { lines: unknown[]; markers?: unknown[]; zones?: unknown[]; hist?: unknown } }>('/msl_indicator_test', { script: edScript })
+      if (d.ok && d.live) { setEdMsg({ ok: true, text: d.note ?? 'live indicator' }); setBusy(false); return }
       setEdMsg(d.ok && d.series ? { ok: true, text: `OK - ${d.series.lines.length} line(s)${d.series.hist ? ', histogram' : ''}${d.series.markers?.length ? `, ${d.series.markers.length} marker(s)` : ''}${d.series.zones?.length ? `, ${d.series.zones.length} zone set(s)` : ''}` } : { ok: false, text: d.error ?? 'failed' })
     } catch (e) { setEdMsg({ ok: false, text: e instanceof Error ? e.message : String(e) }) }
     setBusy(false)

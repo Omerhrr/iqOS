@@ -78,7 +78,8 @@ import { reversalEventsPlugin, ReversalEventsService } from './src/plugins/rever
 import { explainerPlugin, ExplainerService } from './src/plugins/explainer'
 import { regimeScanPlugin, RegimeScanService } from './src/plugins/regimescan'
 import { scriptPanelPlugin, ScriptPanelService } from './src/plugins/scriptpanel'
-import { mslCustomPlugin, MslCustomService } from './src/plugins/mslcustom'
+import { mslCustomPlugin, MslCustomService, builtinIndicatorSources } from './src/plugins/mslcustom'
+import { BUILTIN_CHART_SOURCES, ENGINE_CHART_NOTE } from './src/analytics/builtincharts'
 import { computeMslIndicator, computeMslChartType, readMslIndicatorMeta } from './src/analytics/mslindicator'
 import { pvScanPlugin, PvScanService } from './src/plugins/pvscan'
 import { rangeMapPlugin, RangeMapService } from './src/plugins/rangemap'
@@ -1297,6 +1298,13 @@ const httpServer = createServer(async (req, res) => {
         })
       }
 
+      // Indicator / Chart Studio catalogs: the MSL source of every built-in (read-only until forked), and which built-ins a saved script currently replaces
+      if (path === '/msl_builtin_indicators') {
+        return json(200, { ok: true, indicators: builtinIndicatorSources(), replaced: kernel.context().use<MslCustomService>('mslcustom').replacements() })
+      }
+      if (path === '/msl_builtin_charts') {
+        return json(200, { ok: true, charts: BUILTIN_CHART_SOURCES, notes: ENGINE_CHART_NOTE })
+      }
       if (path === '/msl_chart_types') {
         return json(200, { ok: true, chartTypes: kernel.context().use<MslCustomService>('mslcustom').listCharts() })
       }
@@ -1305,8 +1313,10 @@ const httpServer = createServer(async (req, res) => {
         try {
           const spec = kernel.context().use<MslCustomService>('mslcustom').getChart(String(q.get('id') ?? ''))
           if (!spec) return json(404, { ok: false, error: 'unknown MSL chart type' })
-          const candles = market.getCandles(q.get('asset') ?? market.activeAsset, tf(q.get('tf')), 800)
-          return json(200, { ok: true, id: spec.id, name: spec.name, bars: computeMslChartType(candles, spec.script, {}, `mslchart:${spec.id}`) })
+          const candles = market.getCandles(q.get('asset') ?? market.activeAsset, tf(q.get('tf')), 1500)
+          const asset = q.get('asset') ?? market.activeAsset
+          const timeframe = tf(q.get('tf'))
+          return json(200, { ok: true, id: spec.id, name: spec.name, bars: computeMslChartType(candles, spec.script, {}, `mslchart:${spec.id}`, { asset, candlesFor: (t) => market.getCandles(asset, tf(t), 1500), partnerCandles: (a) => market.getCandles(a, timeframe, 1500) }) })
         } catch (err) {
           return json(400, { ok: false, error: String(err instanceof Error ? err.message : err) })
         }
@@ -1327,8 +1337,18 @@ const httpServer = createServer(async (req, res) => {
         const timeframe = tf(q.get('tf'))
         const params: Record<string, number> = {}
         for (const [k, v] of q.entries()) if (k.startsWith('p_')) params[k.slice(2)] = Number(v)
-        const candles = market.getCandles(asset, timeframe, 400)
-        const res = computeIndicator(id, candles, params)
+        const isMsl = id.startsWith('msl_') || !!kernel.context().use<MslCustomService>('mslcustom').specIdFor(id)
+        const candles = market.getCandles(asset, timeframe, isMsl ? 1500 : 400)
+        let res: ReturnType<typeof computeIndicator>
+        try {
+          if (isMsl) {
+            const cust = kernel.context().use<MslCustomService>('mslcustom')
+            if (cust.isLive(id)) res = { def, output: cust.liveSeries(id, asset, timeframe, params, candles) }
+            else res = cust.withCtx({ asset, candlesFor: (t) => market.getCandles(asset, tf(t), 1500), partnerCandles: (a) => market.getCandles(a, timeframe, 1500) }, () => computeIndicator(id, candles, params))
+          } else res = computeIndicator(id, candles, params)
+        } catch (err) {
+          return json(400, { ok: false, error: String(err instanceof Error ? err.message : err) })
+        }
         if (!res) return json(404, { ok: false, error: 'compute failed' })
         const time = candles.map((c) => c.time)
         const nz = (v: number) => (Number.isFinite(v) ? v : null)
@@ -1348,6 +1368,8 @@ const httpServer = createServer(async (req, res) => {
             bands: res.output.bands,
             fillBetween: res.output.fillBetween,
             zones: res.output.zones,
+            draws: res.output.draws,
+            barSec: TIMEFRAME_SECONDS[timeframe],
             note: res.output.note,
           },
         })
@@ -6120,9 +6142,11 @@ const httpServer = createServer(async (req, res) => {
       if (path === '/msl_chart_type_test') {
         try {
           const b = body as { script?: string; asset?: string; tf?: string }
-          const candles = market.getCandles(b.asset || market.activeAsset, tf(b.tf ?? null), 800)
-          const bars = computeMslChartType(candles, String(b.script ?? ''), {}, 'mslchart:test')
-          return json(200, { ok: true, bars: bars.length })
+          const candles = market.getCandles(b.asset || market.activeAsset, tf(b.tf ?? null), 1500)
+          const asset = b.asset || market.activeAsset
+          const timeframe = tf(b.tf ?? null)
+          const bars = computeMslChartType(candles, String(b.script ?? ''), {}, 'mslchart:test', { asset, candlesFor: (t) => market.getCandles(asset, tf(t), 1500), partnerCandles: (a) => market.getCandles(a, timeframe, 1500) })
+          return json(200, { ok: true, bars: bars.length, sample: bars.slice(-80) })
         } catch (err) {
           return json(400, { ok: false, error: String(err instanceof Error ? err.message : err) })
         }
@@ -6133,10 +6157,13 @@ const httpServer = createServer(async (req, res) => {
           const script = String(b.script ?? '')
           const meta = readMslIndicatorMeta(script)
           if (!meta.ok) return json(400, { ok: false, error: meta.error })
-          const candles = market.getCandles(b.asset || market.activeAsset, tf(b.tf ?? null), 400)
-          const out = computeMslIndicator(candles, script, b.params ?? {}, 'mslind:test')
+          const candles = market.getCandles(b.asset || market.activeAsset, tf(b.tf ?? null), 1500)
+          if (meta.meta.mode === 'live') return json(200, { ok: true, meta: meta.meta, live: true, series: { id: 'msl_test', name: meta.meta.title, category: meta.meta.category, pane: meta.meta.pane, params: {}, time: [], lines: [{ key: 'live', color: '#38bdf8', values: [] }] }, note: 'live indicator: it records while shown on a chart - save it, add it from the library, and values appear bar by bar' })
+          const asset = b.asset || market.activeAsset
+          const timeframe = tf(b.tf ?? null)
+          const out = computeMslIndicator(candles, script, b.params ?? {}, 'mslind:test', { asset, candlesFor: (t) => market.getCandles(asset, tf(t), 1500), partnerCandles: (a) => market.getCandles(a, timeframe, 1500) })
           const nz = (v: number) => (Number.isFinite(v) ? v : null)
-          return json(200, { ok: true, meta: meta.meta, series: { id: 'msl_test', name: meta.meta.title, category: meta.meta.category, pane: meta.meta.pane, params: Object.fromEntries(meta.meta.params.map((pp) => [pp.key, b.params?.[pp.key] ?? pp.default])), time: candles.map((c) => c.time), lines: out.lines.map((ln) => ({ key: ln.key, color: ln.color, style: ln.style, width: ln.width, values: ln.values.map(nz) })), markers: out.markers, hist: out.hist ? { values: out.hist.values.map(nz), color: out.hist.color } : undefined, levels: out.levels, bands: out.bands, fillBetween: out.fillBetween, zones: out.zones, note: out.note } })
+          return json(200, { ok: true, meta: meta.meta, series: { id: 'msl_test', name: meta.meta.title, category: meta.meta.category, pane: meta.meta.pane, params: Object.fromEntries(meta.meta.params.map((pp) => [pp.key, b.params?.[pp.key] ?? pp.default])), time: candles.map((c) => c.time), lines: out.lines.map((ln) => ({ key: ln.key, color: ln.color, style: ln.style, width: ln.width, values: ln.values.map(nz) })), markers: out.markers, hist: out.hist ? { values: out.hist.values.map(nz), color: out.hist.color } : undefined, levels: out.levels, bands: out.bands, fillBetween: out.fillBetween, zones: out.zones, draws: out.draws, barSec: TIMEFRAME_SECONDS[tf(b.tf ?? null)], note: out.note } })
         } catch (err) {
           return json(400, { ok: false, error: String(err instanceof Error ? err.message : err) })
         }

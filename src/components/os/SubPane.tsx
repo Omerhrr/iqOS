@@ -3,7 +3,7 @@
 // IQAIR//OS - SubPane: oscillator indicator pane rendered under the main chart
 import { useEffect, useRef, useState } from 'react'
 import { GripVertical } from 'lucide-react'
-import { ColorType, HistogramSeries, LineSeries, LineStyle, createChart, type IChartApi, type ISeriesApi, type UTCTimestamp } from 'lightweight-charts'
+import { ColorType, HistogramSeries, LineSeries, LineStyle, createChart, createSeriesMarkers, type IChartApi, type ISeriesApi, type UTCTimestamp } from 'lightweight-charts'
 import type { IndicatorSeries, Timeframe } from '@/lib/os/client'
 import { osGet } from '@/lib/os/client'
 import { registerSyncChart, alignToMain } from '@/lib/os/chartSync'
@@ -130,6 +130,42 @@ export default function SubPane({ id, asset, tf, params, onRemove, fill, dragInd
     const anchor = seriesRef.current[0]
     if (anchor && series.levels) {
       for (const lv of series.levels) anchor.createPriceLine({ price: lv, color: 'rgba(148,163,184,0.45)', lineWidth: 1, lineStyle: LineStyle.Dashed, axisLabelVisible: false, title: '' })
+    }
+    // draw.* objects of a custom MSL indicator, in this pane's own value scale
+    if (series.draws?.length) {
+      const bar = series.barSec ?? 60
+      const last = series.time.length ? series.time[series.time.length - 1] : 0
+      const addLine = (pts: { time: number; value: number }[], color: string, width: 1 | 2 | 3) => {
+        const ls = chart.addSeries(LineSeries, { color, lineWidth: width, priceLineVisible: false, lastValueVisible: false, crosshairMarkerVisible: false })
+        const uniq = new Map<number, number>()
+        for (const p of pts) uniq.set(p.time, p.value)
+        ls.setData([...uniq.entries()].sort((a, b) => a[0] - b[0]).map(([time, value]) => ({ time: time as UTCTimestamp, value })))
+        seriesRef.current.push(ls as never)
+        return ls
+      }
+      const tag = (time: number, value: number, text: string, color: string, position: 'aboveBar' | 'belowBar' | 'inBar', shape: 'circle' | 'arrowUp' | 'arrowDown') => {
+        const ls = addLine([{ time, value }], 'rgba(0,0,0,0)', 1)
+        createSeriesMarkers(ls, [{ time: time as UTCTimestamp, position, shape, color, text }])
+      }
+      for (const o of series.draws) {
+        const col = o.color ?? '#f59e0b'
+        if (o.kind === 'hline' && o.p1 !== undefined && anchor) {
+          anchor.createPriceLine({ price: o.p1, color: col, lineWidth: 1, lineStyle: LineStyle.Dashed, axisLabelVisible: !!o.text, title: o.text ?? '' })
+        } else if (o.kind === 'line' && o.p1 !== undefined && o.p2 !== undefined && o.t1 && o.t2 && o.t1 !== o.t2) {
+          const pts = [{ time: o.t1, value: o.p1 }, { time: o.t2, value: o.p2 }]
+          if (o.style === 'right' && last) { const slope = (o.p2 - o.p1) / (o.t2 - o.t1); const tEnd = last + 30 * bar; pts.push({ time: tEnd, value: o.p2 + slope * (tEnd - o.t2) }) }
+          addLine(pts, col, 2)
+          if (o.text) tag(Math.max(o.t1, o.t2), o.p2, o.text, col, 'aboveBar', 'circle')
+        } else if (o.kind === 'zone' && o.top !== undefined && o.bottom !== undefined && o.t1) {
+          const t2 = o.t2 && o.t2 !== o.t1 ? o.t2 : last + bar
+          for (const pr of [o.top, o.bottom]) addLine([{ time: o.t1, value: pr }, { time: Math.max(t2, o.t1 + bar), value: pr }], col, 1)
+          if (o.text) tag(o.t1, o.top, o.text, col, 'aboveBar', 'circle')
+        } else if (o.kind === 'label' && o.p1 !== undefined && o.t1) {
+          tag(o.t1, o.p1, o.text ?? '', col, 'inBar', 'circle')
+        } else if (o.kind === 'marker' && o.p1 !== undefined && o.t1) {
+          tag(o.t1, o.p1, o.text ?? '', col, o.style === 'down' ? 'aboveBar' : 'belowBar', o.style === 'down' ? 'arrowDown' : 'arrowUp')
+        }
+      }
     }
     if (series.bands) {
       chart.priceScale('right').applyOptions({ autoScale: true })
