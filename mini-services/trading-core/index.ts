@@ -78,6 +78,8 @@ import { reversalEventsPlugin, ReversalEventsService } from './src/plugins/rever
 import { explainerPlugin, ExplainerService } from './src/plugins/explainer'
 import { regimeScanPlugin, RegimeScanService } from './src/plugins/regimescan'
 import { scriptPanelPlugin, ScriptPanelService } from './src/plugins/scriptpanel'
+import { mslCustomPlugin, MslCustomService } from './src/plugins/mslcustom'
+import { computeMslIndicator, computeMslChartType, readMslIndicatorMeta } from './src/analytics/mslindicator'
 import { pvScanPlugin, PvScanService } from './src/plugins/pvscan'
 import { rangeMapPlugin, RangeMapService } from './src/plugins/rangemap'
 import { smtScanPlugin, SmtScanService } from './src/plugins/smtscan'
@@ -367,6 +369,7 @@ kernel.register(reversalEventsPlugin)
 kernel.register(explainerPlugin)
 kernel.register(regimeScanPlugin)
 kernel.register(scriptPanelPlugin)
+kernel.register(mslCustomPlugin)
 kernel.register(pvScanPlugin)
 kernel.register(rangeMapPlugin)
 kernel.register(smtScanPlugin)
@@ -1294,6 +1297,24 @@ const httpServer = createServer(async (req, res) => {
         })
       }
 
+      if (path === '/msl_chart_types') {
+        return json(200, { ok: true, chartTypes: kernel.context().use<MslCustomService>('mslcustom').listCharts() })
+      }
+      // bars of a saved MSL chart type (id) on an asset/timeframe - the chart draws them as candles
+      if (path === '/msl_chart_type') {
+        try {
+          const spec = kernel.context().use<MslCustomService>('mslcustom').getChart(String(q.get('id') ?? ''))
+          if (!spec) return json(404, { ok: false, error: 'unknown MSL chart type' })
+          const candles = market.getCandles(q.get('asset') ?? market.activeAsset, tf(q.get('tf')), 800)
+          return json(200, { ok: true, id: spec.id, name: spec.name, bars: computeMslChartType(candles, spec.script, {}, `mslchart:${spec.id}`) })
+        } catch (err) {
+          return json(400, { ok: false, error: String(err instanceof Error ? err.message : err) })
+        }
+      }
+      if (path === '/msl_indicators') {
+        return json(200, { ok: true, indicators: kernel.context().use<MslCustomService>('mslcustom').list() })
+      }
+
       if (path === '/indicators') {
         return json(200, { ok: true, indicators: listRegistry(), stats: { total: registrySize() } })
       }
@@ -1326,6 +1347,7 @@ const httpServer = createServer(async (req, res) => {
             levels: res.output.levels,
             bands: res.output.bands,
             fillBetween: res.output.fillBetween,
+            zones: res.output.zones,
             note: res.output.note,
           },
         })
@@ -6069,6 +6091,52 @@ const httpServer = createServer(async (req, res) => {
           if (path === '/meta_inputs_reset') return json(200, { ok: true, ...meta.resetInputs(slot, id) })
           if (!body.values || typeof body.values !== 'object' || Array.isArray(body.values)) return json(400, { ok: false, error: 'values must be an object {inputName: value | null}' })
           return json(200, { ok: true, ...meta.setInputs(slot, id, body.values as Record<string, unknown>) })
+        } catch (err) {
+          return json(400, { ok: false, error: String(err instanceof Error ? err.message : err) })
+        }
+      }
+
+      // MSL custom indicators (plugins/mslcustom.ts): save / delete / test an unsaved script on the active chart.
+      if (path === '/msl_indicator_save') {
+        try {
+          return json(200, { ok: true, indicator: kernel.context().use<MslCustomService>('mslcustom').save(body as never) })
+        } catch (err) {
+          return json(400, { ok: false, error: String(err instanceof Error ? err.message : err) })
+        }
+      }
+      if (path === '/msl_indicator_delete') {
+        return json(200, { ok: kernel.context().use<MslCustomService>('mslcustom').remove(String((body as { id?: unknown }).id ?? '')) })
+      }
+      if (path === '/msl_chart_type_save') {
+        try {
+          return json(200, { ok: true, chartType: kernel.context().use<MslCustomService>('mslcustom').saveChart(body as never) })
+        } catch (err) {
+          return json(400, { ok: false, error: String(err instanceof Error ? err.message : err) })
+        }
+      }
+      if (path === '/msl_chart_type_delete') {
+        return json(200, { ok: kernel.context().use<MslCustomService>('mslcustom').removeChart(String((body as { id?: unknown }).id ?? '')) })
+      }
+      if (path === '/msl_chart_type_test') {
+        try {
+          const b = body as { script?: string; asset?: string; tf?: string }
+          const candles = market.getCandles(b.asset || market.activeAsset, tf(b.tf ?? null), 800)
+          const bars = computeMslChartType(candles, String(b.script ?? ''), {}, 'mslchart:test')
+          return json(200, { ok: true, bars: bars.length })
+        } catch (err) {
+          return json(400, { ok: false, error: String(err instanceof Error ? err.message : err) })
+        }
+      }
+      if (path === '/msl_indicator_test') {
+        try {
+          const b = body as { script?: string; asset?: string; tf?: string; params?: Record<string, number> }
+          const script = String(b.script ?? '')
+          const meta = readMslIndicatorMeta(script)
+          if (!meta.ok) return json(400, { ok: false, error: meta.error })
+          const candles = market.getCandles(b.asset || market.activeAsset, tf(b.tf ?? null), 400)
+          const out = computeMslIndicator(candles, script, b.params ?? {}, 'mslind:test')
+          const nz = (v: number) => (Number.isFinite(v) ? v : null)
+          return json(200, { ok: true, meta: meta.meta, series: { id: 'msl_test', name: meta.meta.title, category: meta.meta.category, pane: meta.meta.pane, params: Object.fromEntries(meta.meta.params.map((pp) => [pp.key, b.params?.[pp.key] ?? pp.default])), time: candles.map((c) => c.time), lines: out.lines.map((ln) => ({ key: ln.key, color: ln.color, style: ln.style, width: ln.width, values: ln.values.map(nz) })), markers: out.markers, hist: out.hist ? { values: out.hist.values.map(nz), color: out.hist.color } : undefined, levels: out.levels, bands: out.bands, fillBetween: out.fillBetween, zones: out.zones, note: out.note } })
         } catch (err) {
           return json(400, { ok: false, error: String(err instanceof Error ? err.message : err) })
         }

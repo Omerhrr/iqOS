@@ -570,6 +570,7 @@ export interface EvalEnv {
   varRec?: { committed: Map<string, PV>; pending: Map<string, PV> }
   draws?: MslDraw[]
   drawKeys?: Set<string>
+  plots?: MslPlotOut
   panel?: MslPanelOut
   positions?: MslPosView[]
   posUpdates?: Map<number, Record<string, number>>
@@ -710,6 +711,8 @@ export interface MslEvalResult {
   error?: string
   /** `draw.*` output of this evaluation (chart overlays), deduplicated */
   draws?: MslDraw[]
+  /** `plot.*` output of this evaluation (indicator script: lines / histogram / levels / markers / zones for ONE bar) */
+  plots?: MslPlotOut
   /** `panel.*` output of this evaluation (dock-panel row / tiles / notes / mini charts); absent when the script never calls panel.* */
   panel?: MslPanelOut
   /** managed-trade directives evaluated at entry when a side fired (`pos.stop = ...` etc.) */
@@ -764,6 +767,26 @@ export interface MslPanelOut {
   cur: MslPanelPlace
 }
 export function emptyPanelOut(): MslPanelOut { return { cols: [], detail: [], aggs: [], items: [], secs: [], cur: {} } }
+
+/** `plot.*` output of ONE evaluation (= one bar) of an INDICATOR script - see plotMethod. analytics/mslindicator.ts evaluates the script bar by bar and stitches these into chart series. */
+export interface MslPlotLine { name: string; value: number; color?: string; style?: string; width?: number }
+export interface MslPlotOut {
+  title?: string
+  pane?: 'overlay' | 'sub'
+  desc?: string
+  category?: string
+  lines: MslPlotLine[]
+  hist?: { value: number; color?: string }
+  levels: number[]
+  band?: [number, number]
+  fills: [string, string][]
+  markers: { dir: 'up' | 'down'; text?: string; color?: string }[]
+  zones: { color?: string }[]
+  /** plot.candle(o,h,l,c): the CHART-TYPE bar this evaluation builds (a script that calls it is a chart type, not an indicator) */
+  bar?: { o: number; h: number; l: number; c: number; up?: string; down?: string }
+}
+export function emptyPlotOut(): MslPlotOut { return { lines: [], levels: [], fills: [], markers: [], zones: [] } }
+export function plotUsed(p: MslPlotOut): boolean { return !!(p.title || p.pane || p.lines.length || p.hist || p.levels.length || p.band || p.fills.length || p.markers.length || p.zones.length || p.bar) }
 
 export type MslDrawKind = 'line' | 'hline' | 'zone' | 'label' | 'marker'
 export interface MslDraw { kind: MslDrawKind; p1?: number; t1?: number; b1?: number; p2?: number; t2?: number; b2?: number; top?: number; bottom?: number; text?: string; color?: string; style?: string }
@@ -7180,6 +7203,9 @@ function evalExpr(e: Expr, env: Record<string, MslValue>, ctx: EvalEnv): MslValu
       if (e.obj.t === 'ident' && e.obj.name === 'panel' && !(e.obj.name in env)) {
         return panelMethod(e.name, e.args.map((a) => evalExpr(a, env, ctx)), ctx)
       }
+      if (e.obj.t === 'ident' && e.obj.name === 'plot' && !(e.obj.name in env)) {
+        return plotMethod(e.name, e.args.map((a) => evalExpr(a, env, ctx)), ctx)
+      }
       if (e.obj.t === 'ident' && e.obj.name === 'draw' && !(e.obj.name in env)) {
         return drawMethod(e.name, e.args.map((a) => evalExpr(a, env, ctx)), ctx)
       }
@@ -8048,6 +8074,60 @@ function panelMethod(name: string, args: MslValue[], ctx: EvalEnv): MslValue {
 }
 
 function panelUsed(p: MslPanelOut): boolean { return !!(p.title || p.cols.length || p.items.length || p.hide || p.sort || p.group || p.heat || p.aggs.length || p.detail.length || p.layout || p.controls || p.tfs || p.limit || p.refresh) }
+/** `plot.*` - turn a script into a CHART INDICATOR. The script runs once per bar (like a backtest) and every plot.* call adds that bar's value; analytics/mslindicator.ts stitches the bars into series, and a saved indicator shows up in the Indicator Library.
+ * Nothing here trades; `call when` / `put when` are not needed (a script with only plot.* calls is valid). `input` lines become the indicator's parameters.
+ *   plot.title("My RSI")   plot.pane("overlay"|"sub")   plot.category("momentum")   plot.desc("one line")      (put these as plain string literals: the library reads them without running the script)
+ *   plot.line("name", value [, color [, "solid"|"dashed"|"dotted"|"dots" [, width 1|2]]])   a line (max 8; a non-number leaves a gap)     plot.hist(value [, color | "updown"])   one histogram
+ *   plot.level(30)   horizontal reference line (max 8)      plot.band(0, 100)   fixed scale for a sub-pane      plot.fill("lineA", "lineB")   shade between two named lines
+ *   plot.marker(cond, "up"|"down" [, "text" [, color]])   an arrow on THIS bar when cond is true (up = below the bar, down = above)      plot.zone(cond [, color])   shade the chart background on THIS bar when cond is true */
+const PLOT_COLOR = /^(#[0-9a-fA-F]{3,8}|[a-zA-Z]{3,20}|rgba?\([0-9 .,%]+\))$/
+const PLOT_MAX_LINES = 8
+function plotMethod(name: string, args: MslValue[], ctx: EvalEnv): MslValue {
+  const out = ctx.plots
+  if (!out) return 0
+  const num = (i: number): number => { const v = args[i]; if (typeof v === 'boolean') return v ? 1 : 0; if (typeof v === 'number') return v; if (isSeriesValue(v)) return indexSeries(v, -1); throw new MslRuntimeError(`plot.${name}(): argument ${i + 1} must be a number`) }
+  const str = (i: number): string | undefined => (args[i] === undefined ? undefined : String(args[i]))
+  const col = (i: number): string | undefined => { const c = str(i); return c && PLOT_COLOR.test(c) ? c : undefined }
+  const truthy = (i: number): boolean => { const v = args[i]; if (typeof v === 'boolean') return v; if (typeof v === 'number') return v !== 0 && Number.isFinite(v); if (isSeriesValue(v)) return indexSeries(v, -1) !== 0; return false }
+  switch (name) {
+    case 'title': out.title = (str(0) ?? '').slice(0, 40); return 1
+    case 'desc': out.desc = (str(0) ?? '').slice(0, 200); return 1
+    case 'category': out.category = (str(0) ?? '').slice(0, 20); return 1
+    case 'pane': { const v = str(0); if (v !== 'overlay' && v !== 'sub') throw new MslRuntimeError('plot.pane("overlay"|"sub")'); out.pane = v; return 1 }
+    case 'line': {
+      if (args.length < 2) throw new MslRuntimeError('plot.line("name", value [, color [, style [, width]]])')
+      const nm = (str(0) ?? '').slice(0, 24)
+      if (!nm) throw new MslRuntimeError('plot.line(): the line needs a name')
+      if (!out.lines.some((l) => l.name === nm)) { if (out.lines.length >= PLOT_MAX_LINES) throw new MslRuntimeError(`an indicator may plot at most ${PLOT_MAX_LINES} lines`) }
+      const v = num(1)
+      const style = str(3)
+      const w = args.length > 4 ? Math.round(num(4)) : undefined
+      const ln: MslPlotLine = { name: nm, value: Number.isFinite(v) ? v : NaN, color: col(2), style: style === 'solid' || style === 'dashed' || style === 'dotted' || style === 'dots' ? style : undefined, width: w === 1 || w === 2 ? w : undefined }
+      const at = out.lines.findIndex((l) => l.name === nm)
+      if (at >= 0) out.lines[at] = ln; else out.lines.push(ln)
+      return 1
+    }
+    case 'hist': { if (args.length < 1) throw new MslRuntimeError('plot.hist(value [, color | "updown"])'); const v = num(0); out.hist = { value: Number.isFinite(v) ? v : NaN, color: str(1) === 'updown' ? 'updown' : col(1) }; return 1 }
+    case 'level': { if (args.length < 1) throw new MslRuntimeError('plot.level(value)'); const v = num(0); if (Number.isFinite(v) && !out.levels.includes(v) && out.levels.length < 8) out.levels.push(v); return 1 }
+    case 'band': { if (args.length < 2) throw new MslRuntimeError('plot.band(low, high)'); const lo = num(0), hi = num(1); if (Number.isFinite(lo) && Number.isFinite(hi) && hi > lo) out.band = [lo, hi]; return 1 }
+    case 'fill': { if (args.length < 2) throw new MslRuntimeError('plot.fill("lineA", "lineB")'); const a = str(0) ?? '', b = str(1) ?? ''; if (!out.fills.some((f) => f[0] === a && f[1] === b) && out.fills.length < 4) out.fills.push([a, b]); return 1 }
+    case 'marker': {
+      if (args.length < 2) throw new MslRuntimeError('plot.marker(cond, "up"|"down" [, "text" [, color]])')
+      const d = String(args[1]); if (d !== 'up' && d !== 'down') throw new MslRuntimeError('plot.marker(): direction must be "up" or "down"')
+      if (truthy(0) && out.markers.length < 4) out.markers.push({ dir: d, text: str(2)?.slice(0, 12), color: col(3) })
+      return 1
+    }
+    case 'candle': {
+      if (args.length < 4) throw new MslRuntimeError('plot.candle(open, high, low, close [, upColor [, downColor]])')
+      const o = num(0), h = num(1), l = num(2), c = num(3)
+      if ([o, h, l, c].every(Number.isFinite)) out.bar = { o, h: Math.max(h, o, c, l), l: Math.min(l, o, c, h), c, up: col(4), down: col(5) }
+      return 1
+    }
+    case 'zone': { if (args.length < 1) throw new MslRuntimeError('plot.zone(cond [, color])'); if (truthy(0) && out.zones.length < 2) out.zones.push({ color: col(1) }); return 1 }
+    default: throw new MslRuntimeError(`unknown plot method "plot.${name}(...)" - use title/desc/category/pane/line/hist/level/band/fill/marker/zone/candle`)
+  }
+}
+
 function drawMethod(name: string, args: MslValue[], ctx: EvalEnv): MslValue {
   if (!ctx.draws) return 0
   const n = (i: number): number => { const v = args[i]; if (typeof v === 'boolean') return v ? 1 : 0; if (typeof v !== 'number') throw new MslRuntimeError(`draw.${name}(): argument ${i + 1} must be a number`); return v }
@@ -8808,6 +8888,7 @@ export function evaluateStrategyScript(
   ctx.draws = []
   ctx.drawKeys = new Set()
   ctx.panel = emptyPanelOut()
+  ctx.plots = emptyPlotOut()
   ctx.posUpdates = new Map()
   ctx.exits = []
   if (managed) ctx.positions = managed.positions
@@ -8831,6 +8912,7 @@ export function evaluateStrategyScript(
   const extras = (): Partial<MslEvalResult> => ({
     ...(ctx.draws!.length ? { draws: ctx.draws } : {}),
     ...(panelUsed(ctx.panel!) ? { panel: ctx.panel } : {}),
+    ...(plotUsed(ctx.plots!) ? { plots: ctx.plots } : {}),
     ...(ctx.posUpdates!.size ? { posUpdates: [...ctx.posUpdates!].map(([id, m]) => ({ id, ...m })) } : {}),
     ...(ctx.exits!.length ? { exits: ctx.exits } : {}),
   })

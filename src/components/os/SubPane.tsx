@@ -119,6 +119,18 @@ export default function SubPane({ id, asset, tf, params, onRemove, fill, dragInd
       )
       seriesRef.current.push(h)
     }
+    // MSL plot.zone: background shading = a histogram of 1s on a hidden full-height scale
+    for (const z of series.zones ?? []) {
+      const zs = chart.addSeries(HistogramSeries, { priceScaleId: 'mslzone', priceLineVisible: false, lastValueVisible: false, base: 0 })
+      chart.priceScale('mslzone').applyOptions({ visible: false, scaleMargins: { top: 0, bottom: 0 } })
+      zs.setData(series.time.map((t, i) => ({ time: t as UTCTimestamp, value: z.on[i] ? 1 : 0, color: z.color })).filter((p) => p.value === 1) as { time: UTCTimestamp; value: number; color: string }[])
+      seriesRef.current.push(zs)
+    }
+    // reference levels (plot.level / built-in RSI 30/70 ...) as dashed price lines on the first series
+    const anchor = seriesRef.current[0]
+    if (anchor && series.levels) {
+      for (const lv of series.levels) anchor.createPriceLine({ price: lv, color: 'rgba(148,163,184,0.45)', lineWidth: 1, lineStyle: LineStyle.Dashed, axisLabelVisible: false, title: '' })
+    }
     if (series.bands) {
       chart.priceScale('right').applyOptions({ autoScale: true })
     }

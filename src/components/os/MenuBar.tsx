@@ -15,7 +15,7 @@ import {
 import { Switch } from '@/components/ui/switch'
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs'
 import type { AccountState, AssetRow, ChartType, OsMode, RiskConfig, Timeframe } from '@/lib/os/client'
-import { CHART_TYPES, TIMEFRAMES, fmtClock, fmtMoney, fmtPct, osPost } from '@/lib/os/client'
+import { CHART_TYPES, TIMEFRAMES, fmtClock, fmtMoney, fmtPct, osGet, osPost } from '@/lib/os/client'
 import ChartTypePicker from './ChartTypePicker'
 import type { PatternDetail } from './PairSignalPanel'
 
@@ -90,6 +90,14 @@ function DetailLine({ d, grow = true }: { d: PatternDetail; grow?: boolean }) {
 
 export default function MenuBar(props: Props) {
   const [now, setNow] = useState(0)
+  // MSL custom chart types (saved in the kernel) join the chart-type list; the indicator-library editor fires 'msl-chart-types-changed' after a save/delete
+  const [mslCharts, setMslCharts] = useState<{ id: ChartType; label: string }[]>([])
+  useEffect(() => {
+    const load = () => { void osGet<{ ok: boolean; chartTypes: { id: string; name: string }[] }>('/msl_chart_types').then((d) => { if (d.ok) setMslCharts(d.chartTypes.map((c) => ({ id: c.id as ChartType, label: `${c.name} (MSL)` }))) }).catch(() => {}) }
+    load()
+    window.addEventListener('msl-chart-types-changed', load)
+    return () => window.removeEventListener('msl-chart-types-changed', load)
+  }, [])
   useEffect(() => {
     setNow(Math.floor(Date.now() / 1000))
     const t = setInterval(() => setNow(Math.floor(Date.now() / 1000)), 1000)
@@ -173,7 +181,7 @@ export default function MenuBar(props: Props) {
             past 30 entries, long enough that filter-as-you-type (same
             widget AssetPicker.tsx already uses for the pair dropdown)
             beats scrolling an alphabetical-by-insertion list. */}
-        <ChartTypePicker types={CHART_TYPES} value={props.chartType} onChange={props.onChartTypeChange} />
+        <ChartTypePicker types={[...CHART_TYPES, ...mslCharts]} value={props.chartType} onChange={props.onChartTypeChange} />
         <button
           onClick={props.onOpenPicker}
           title="Browse the full indicator registry"

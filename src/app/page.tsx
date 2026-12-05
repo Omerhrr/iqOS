@@ -2714,6 +2714,7 @@ export default function OSPage() {
         onAddSub={(id, params) => setActiveSubs((prev) => (prev.some((o) => o.id === id) ? prev : [...prev, { id, params }]))}
         onRemoveOverlay={(id) => setActiveOverlays((prev) => prev.filter((o) => o.id !== id))}
         onRemoveSub={(id) => setActiveSubs((prev) => prev.filter((o) => o.id !== id))}
+        onReload={() => void osGet<{ ok: boolean; indicators: RegistryEntry[] }>('/indicators').then((d) => { if (d.ok) setRegistry(d.indicators) })}
       />
 
       {/* status bar */}

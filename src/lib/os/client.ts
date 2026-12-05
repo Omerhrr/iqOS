@@ -49,6 +49,8 @@ export type ChartType =
   | 'rangebars' | 'volumebars' | 'footprint' | 'tpo' | 'tickchart' | 'ivhv'
   // OTC micro-tick velocity footprint (kernel route /otc_footprint)
   | 'otcfootprint'
+  // MSL custom chart types (kernel /msl_chart_types): the script builds each bar with plot.candle(); id 'mslc_<slug>'
+  | `mslc_${string}`
   // Tick footprint chart type - measured print cluster ladder on the price
   // chart canvas (kernel route /tick_footprint, same engine the Tick
   // Footprint dock tab renders, analytics/tickdesk.ts's computeTickFootprint)
@@ -303,6 +305,8 @@ export interface IndicatorSeries {
   levels?: number[]
   bands?: [number, number]
   fillBetween?: [number, number]
+  /** background shading (MSL plot.zone): bar i is shaded when on[i] */
+  zones?: { color: string; on: boolean[] }[]
   note?: string
 }
 

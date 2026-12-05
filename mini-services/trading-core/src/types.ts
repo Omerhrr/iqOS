@@ -577,6 +577,8 @@ export interface IndicatorOutput {
   bands?: [number, number]
   /** fill area between two line indices (Bollinger, Keltner, Donchian) */
   fillBetween?: [number, number]
+  /** background shading on bars where `on[i]` is true (MSL plot.zone) */
+  zones?: { color: string; on: boolean[] }[]
   note?: string
 }
 
@@ -603,6 +605,7 @@ export interface IndicatorSeriesResponse {
   levels?: number[]
   bands?: [number, number]
   fillBetween?: [number, number]
+  zones?: { color: string; on: boolean[] }[]
 }
 
 // ---------- Chart patterns ----------

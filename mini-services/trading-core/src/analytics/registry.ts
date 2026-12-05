@@ -1534,6 +1534,19 @@ export function listRegistry(): Omit<IndicatorDef, 'compute'>[] {
   return REGISTRY.map(({ compute: _c, ...rest }) => rest)
 }
 
+/** MSL custom indicators (plugins/mslcustom.ts) join the same registry at runtime, so the library, /indicator and everything keyed by id see them like a built-in. */
+export function registerCustomIndicator(def: IndicatorDef): void {
+  const at = REGISTRY.findIndex((d) => d.id === def.id)
+  if (at >= 0) REGISTRY[at] = def
+  else REGISTRY.push(def)
+  REGISTRY_MAP.set(def.id, def)
+}
+export function unregisterCustomIndicator(id: string): void {
+  const at = REGISTRY.findIndex((d) => d.id === id)
+  if (at >= 0) REGISTRY.splice(at, 1)
+  REGISTRY_MAP.delete(id)
+}
+
 export function getIndicatorDef(id: string): IndicatorDef | undefined {
   return REGISTRY_MAP.get(id)
 }

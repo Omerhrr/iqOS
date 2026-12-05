@@ -1,10 +1,11 @@
 'use client'
 
 // IQAIR//OS - Indicator registry picker: browse 100+ indicators, add overlays & sub-panes
-import { useMemo, useState } from 'react'
+import { useEffect, useMemo, useState } from 'react'
 import { Dialog, DialogContent, DialogHeader, DialogTitle } from '@/components/ui/dialog'
 import { Button } from '@/components/ui/button'
 import type { RegistryEntry } from '@/lib/os/client'
+import { osGet, osPost } from '@/lib/os/client'
 
 interface Props {
   open: boolean
@@ -16,7 +17,13 @@ interface Props {
   onAddSub: (id: string, params?: Record<string, number>) => void
   onRemoveOverlay: (id: string) => void
   onRemoveSub: (id: string) => void
+  /** re-fetch the registry after a custom (MSL) indicator was saved or deleted */
+  onReload?: () => void
 }
+
+interface CustomSpec { id: string; name: string; script: string }
+const CHART_TEMPLATE = `plot.title("Smooth candles")\ninput n = 3 min 1 max 20 "Smoothing"\n// each bar: open = previous smoothed close, close = SMA(n); wicks stay real\nplot.candle(ind.sma(n)[-2], px.high[-1], px.low[-1], ind.sma(n)[-1])\n`
+const TEMPLATE = `plot.title("My RSI")\nplot.pane("sub")\nplot.category("momentum")\nplot.desc("RSI with overbought/oversold shading")\ninput len = 14 min 2 max 50 "Length"\nplot.line("rsi", ind.rsi(len)[-1], "#38bdf8")\nplot.level(30)\nplot.level(70)\nplot.band(0, 100)\nplot.zone(ind.rsi(len)[-1] > 70, "rgba(244,63,94,0.12)")\nplot.zone(ind.rsi(len)[-1] < 30, "rgba(16,185,129,0.12)")\nplot.marker(ind.rsi(len)[-1] < 30, "up", "OS")\n`
 
 const CATS = ['all', 'overlap', 'momentum', 'trend', 'volatility', 'volume', 'cycle', 'statistic', 'structural'] as const
 const CAT_COLOR: Record<string, string> = {
@@ -40,10 +47,61 @@ export default function IndicatorPicker({
   onAddSub,
   onRemoveOverlay,
   onRemoveSub,
+  onReload,
 }: Props) {
   const [cat, setCat] = useState<(typeof CATS)[number]>('all')
   const [q, setQ] = useState('')
   const [expanded, setExpanded] = useState<string | null>(null)
+  const [editing, setEditing] = useState(false)
+  const [mode, setMode] = useState<'indicator' | 'chart'>('indicator')
+  const [custom, setCustom] = useState<CustomSpec[]>([])
+  const [edId, setEdId] = useState<string | undefined>()
+  const [edName, setEdName] = useState('')
+  const [edScript, setEdScript] = useState(TEMPLATE)
+  const [edMsg, setEdMsg] = useState<{ ok: boolean; text: string } | null>(null)
+  const [busy, setBusy] = useState(false)
+  const loadCustom = () => {
+    if (mode === 'chart') void osGet<{ ok: boolean; chartTypes: CustomSpec[] }>('/msl_chart_types').then((d) => { if (d.ok) setCustom(d.chartTypes) }).catch(() => {})
+    else void osGet<{ ok: boolean; indicators: CustomSpec[] }>('/msl_indicators').then((d) => { if (d.ok) setCustom(d.indicators) }).catch(() => {})
+  }
+  const changed = () => { loadCustom(); if (mode === 'chart') window.dispatchEvent(new Event('msl-chart-types-changed')); else onReload?.() }
+  const switchMode = (m: 'indicator' | 'chart') => { setMode(m); setCustom([]); setEdId(undefined); setEdName(''); setEdScript(m === 'chart' ? CHART_TEMPLATE : TEMPLATE); setEdMsg(null) }
+  useEffect(() => { if (open && editing) loadCustom() }, [open, editing, mode])
+  const testIt = async () => {
+    setBusy(true); setEdMsg(null)
+    try {
+      if (mode === 'chart') {
+        const c = await osPost<{ ok: boolean; error?: string; bars?: number }>('/msl_chart_type_test', { script: edScript })
+        setEdMsg(c.ok ? { ok: true, text: `OK - ${c.bars} bar(s) drawn` } : { ok: false, text: c.error ?? 'failed' })
+        setBusy(false)
+        return
+      }
+      const d = await osPost<{ ok: boolean; error?: string; series?: { lines: unknown[]; markers?: unknown[]; zones?: unknown[]; hist?: unknown } }>('/msl_indicator_test', { script: edScript })
+      setEdMsg(d.ok && d.series ? { ok: true, text: `OK - ${d.series.lines.length} line(s)${d.series.hist ? ', histogram' : ''}${d.series.markers?.length ? `, ${d.series.markers.length} marker(s)` : ''}${d.series.zones?.length ? `, ${d.series.zones.length} zone set(s)` : ''}` } : { ok: false, text: d.error ?? 'failed' })
+    } catch (e) { setEdMsg({ ok: false, text: e instanceof Error ? e.message : String(e) }) }
+    setBusy(false)
+  }
+  const saveIt = async () => {
+    setBusy(true); setEdMsg(null)
+    try {
+      if (mode === 'chart') {
+        const c = await osPost<{ ok: boolean; error?: string; chartType?: CustomSpec }>('/msl_chart_type_save', { id: edId, name: edName || undefined, script: edScript })
+        if (c.ok && c.chartType) { setEdId(c.chartType.id); setEdMsg({ ok: true, text: `Saved - pick "${c.chartType.name} (MSL)" in the chart-type dropdown` }); changed() }
+        else setEdMsg({ ok: false, text: c.error ?? 'save failed' })
+        setBusy(false)
+        return
+      }
+      const d = await osPost<{ ok: boolean; error?: string; indicator?: CustomSpec }>('/msl_indicator_save', { id: edId, name: edName || undefined, script: edScript })
+      if (d.ok && d.indicator) { setEdId(d.indicator.id); setEdMsg({ ok: true, text: `Saved as "${d.indicator.name}" - find it in the list below (search "${d.indicator.name}")` }); changed() }
+      else setEdMsg({ ok: false, text: d.error ?? 'save failed' })
+    } catch (e) { setEdMsg({ ok: false, text: e instanceof Error ? e.message : String(e) }) }
+    setBusy(false)
+  }
+  const deleteIt = async (id: string) => {
+    await osPost(mode === 'chart' ? '/msl_chart_type_delete' : '/msl_indicator_delete', { id }).catch(() => {})
+    if (edId === id) { setEdId(undefined); setEdName('') }
+    changed()
+  }
   const [paramVals, setParamVals] = useState<Record<string, Record<string, number>>>({})
 
   const filtered = useMemo(() => {
@@ -75,6 +133,40 @@ export default function IndicatorPicker({
             <span className="font-mono text-[10px] text-cyan-400">{registry.length} loaded</span>
           </DialogTitle>
         </DialogHeader>
+
+        <div className="flex items-center justify-between px-4 pt-2">
+          <span className="font-mono text-[9px] text-[#4b5a72]">custom indicators are MSL scripts using plot.*</span>
+          <Button size="sm" variant="outline" onClick={() => setEditing((v) => !v)} className="h-6 border-amber-500/40 px-2 text-[10px] font-bold uppercase text-amber-300 hover:bg-amber-500/10">
+            {editing ? 'Hide MSL editor' : '+ MSL indicator'}
+          </Button>
+        </div>
+        {editing && (
+          <div className="mx-4 mt-2 rounded border border-amber-500/30 bg-[#0d1420] p-2">
+            <div className="mb-2 flex gap-1">
+              {(['indicator', 'chart'] as const).map((m) => (
+                <button key={m} onClick={() => switchMode(m)} className={`rounded px-2 py-0.5 font-mono text-[9px] font-bold uppercase ${mode === m ? 'bg-amber-500/20 text-amber-200' : 'bg-[#101828] text-[#4b5a72]'}`}>{m === 'chart' ? 'chart type' : 'indicator'}</button>
+              ))}
+            </div>
+            <div className="flex gap-2">
+              <input value={edName} onChange={(e) => setEdName(e.target.value)} placeholder="name (default: plot.title)" className="w-48 rounded border border-[#1c2739] bg-[#101828] px-2 py-1 font-mono text-[10px] text-[#e2e8f0] outline-none" />
+              <div className="flex flex-1 flex-wrap items-center gap-1">
+                {custom.map((c) => (
+                  <span key={c.id} className={`flex items-center gap-1 rounded px-1.5 py-0.5 font-mono text-[9px] ${edId === c.id ? 'bg-amber-500/20 text-amber-200' : 'bg-[#101828] text-[#7c8aa5]'}`}>
+                    <button onClick={() => { setEdId(c.id); setEdName(c.name); setEdScript(c.script); setEdMsg(null) }}>{c.name}</button>
+                    <button onClick={() => void deleteIt(c.id)} className="text-rose-400" title="delete">x</button>
+                  </span>
+                ))}
+                <button onClick={() => { setEdId(undefined); setEdName(''); setEdScript(mode === 'chart' ? CHART_TEMPLATE : TEMPLATE); setEdMsg(null) }} className="rounded bg-[#101828] px-1.5 py-0.5 font-mono text-[9px] text-cyan-300">new</button>
+              </div>
+            </div>
+            <textarea value={edScript} onChange={(e) => setEdScript(e.target.value)} spellCheck={false} rows={10} className="mt-2 w-full resize-y rounded border border-[#1c2739] bg-[#080d16] p-2 font-mono text-[10px] leading-4 text-[#cbd5e1] outline-none focus:border-amber-500/50" />
+            <div className="mt-1 flex items-center gap-2">
+              <Button size="sm" variant="outline" disabled={busy} onClick={() => void testIt()} className="h-6 px-2 text-[10px] font-bold uppercase">Test</Button>
+              <Button size="sm" variant="outline" disabled={busy} onClick={() => void saveIt()} className="h-6 border-emerald-500/40 px-2 text-[10px] font-bold uppercase text-emerald-300">{edId ? 'Update' : 'Save'}</Button>
+              {edMsg && <span className={`min-w-0 truncate font-mono text-[9px] ${edMsg.ok ? 'text-emerald-400' : 'text-rose-400'}`} title={edMsg.text}>{edMsg.text}</span>}
+            </div>
+          </div>
+        )}
 
         <div className="flex flex-wrap gap-1 px-4 pt-3">
           {CATS.map((c) => (
@@ -109,6 +201,7 @@ export default function IndicatorPicker({
                   <button className="min-w-0 flex-1 text-left" onClick={() => setExpanded(isExp ? null : r.id)}>
                     <div className="flex items-center gap-2">
                       <span className="text-[12px] font-semibold text-[#dbe4f0]">{r.name}</span>
+                      {r.id.startsWith('msl_') && <span className="rounded bg-amber-500/15 px-1 text-[8px] font-mono uppercase text-amber-300">MSL</span>}
                       <span className="rounded px-1 text-[8px] font-mono uppercase" style={{ color: CAT_COLOR[r.category], background: `${CAT_COLOR[r.category]}14` }}>
                         {r.category}
                       </span>

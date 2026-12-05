@@ -1150,6 +1150,7 @@ export default function ChartPanel({
   // (the library default of 2 decimals turns 1.10283 into 1.10)
   const priceFmt = useMemo(() => chartPriceFormat(digitsTicker, price), [digitsTicker, price])
   const overlayRefs = useRef<Map<string, ISeriesApi<'Line'>>>(new Map())
+  const zoneRefs = useRef<Map<string, ISeriesApi<'Histogram'>>>(new Map())
   // registry indicator markers (fractal arrows) + trade markers merge into ONE
   // setMarkers payload on the price series - two refs, one plugin
   const indMarkersRef = useRef<SeriesMarker<Time>[]>([])
@@ -1427,7 +1428,27 @@ export default function ChartPanel({
     return `${candles.length}:${anchor.time}`
   }, [candles])
 
+  // MSL custom chart type: the kernel runs the saved script per bar and returns the bars; refetched on a new bar and every 5s so the forming bar follows
+  const isMslChart = chartType.startsWith('mslc_')
+  const [mslBars, setMslBars] = useState<Candle[]>([])
+  const mslLastT = candles.length ? candles[candles.length - 1].time : 0
+  const [mslTick, setMslTick] = useState(0)
+  useEffect(() => {
+    if (!isMslChart) return
+    const h = setInterval(() => setMslTick((n) => n + 1), 5000)
+    return () => clearInterval(h)
+  }, [isMslChart])
+  useEffect(() => {
+    if (!isMslChart) { setMslBars([]); return }
+    let dead = false
+    osGet<{ ok: boolean; bars: Candle[] }>('/msl_chart_type', { id: chartType, asset: digitsTicker, tf: tf ?? '1m' })
+      .then((d) => { if (!dead && d.ok) setMslBars(d.bars) })
+      .catch(() => {})
+    return () => { dead = true }
+  }, [isMslChart, chartType, digitsTicker, tf, mslLastT, mslTick])
+
   const displayCandles = useMemo(() => {
+    if (isMslChart) return mslBars.length ? mslBars : candles
     if (chartType === 'heikin') return heikinAshi(candles)
     if (chartType === 'renko') return renko(candles, tfSec, renkoCacheRef)
     if (chartType === 'pointfigure') return pointFigureChart(candles, tfSec, pfCacheRef)
@@ -1447,7 +1468,7 @@ export default function ChartPanel({
       return bars.length ? bars : candles
     }
     return candles
-  }, [candles, chartType, tfSec, tickBarsState, anchorDiff])
+  }, [candles, chartType, tfSec, tickBarsState, anchorDiff, isMslChart, mslBars])
 
   // create/recreate chart when chartType changes; built-in series live & die with the chart
   useEffect(() => {
@@ -1487,7 +1508,7 @@ export default function ChartPanel({
         upColor: 'transparent', downColor: DOWN, borderUpColor: UP, borderDownColor: DOWN, wickUpColor: UP, wickDownColor: DOWN,
         priceLineColor: '#38bdf8',
       })
-    } else if (chartType === 'heikin' || chartType === 'renko' || chartType === 'pointfigure' || chartType === 'rangebars' || chartType === 'volumebars' || chartType === 'tickchart' || chartType === 'linebreak' || chartType === 'kagi' || chartType === 'swing' || chartType === 'effort' || chartType === 'anchorDiff' || chartType === 'mrc' || chartType === 'outcomeMemory' || chartType === 'spring' || chartType === 'echo') {
+    } else if (chartType === 'heikin' || chartType === 'renko' || chartType === 'pointfigure' || chartType === 'rangebars' || chartType === 'volumebars' || chartType === 'tickchart' || chartType === 'linebreak' || chartType === 'kagi' || chartType === 'swing' || chartType === 'effort' || chartType === 'anchorDiff' || chartType === 'mrc' || chartType === 'outcomeMemory' || chartType === 'spring' || chartType === 'echo' || chartType.startsWith('mslc_')) {
       price = chart.addSeries(CandlestickSeries, {
         upColor: UP, downColor: DOWN, borderUpColor: UP, borderDownColor: DOWN, wickUpColor: UP, wickDownColor: DOWN,
         priceLineColor: '#38bdf8',
@@ -1599,6 +1620,7 @@ export default function ChartPanel({
       kagiOverlayUpRef.current = null
       kagiOverlayDownRef.current = null
       overlayRefs.current.clear()
+      zoneRefs.current.clear()
       entryLineRefs.current.clear()
       markersRef.current = null
       indMarkersRef.current = []
@@ -2450,6 +2472,26 @@ export default function ChartPanel({
         )
         series.applyOptions({ visible: true })
       })
+    }
+    // MSL plot.zone: background shading on the main chart (histogram of 1s on a hidden full-height scale)
+    for (const s of overlays) {
+      ;(s.zones ?? []).forEach((z, zi) => {
+        const key = `${s.id}:zone:${zi}`
+        seen.add(key)
+        let zs = zoneRefs.current.get(key)
+        if (!zs) {
+          zs = chart.addSeries(HistogramSeries, { priceScaleId: 'mslzone', priceLineVisible: false, lastValueVisible: false, base: 0 })
+          chart.priceScale('mslzone').applyOptions({ visible: false, scaleMargins: { top: 0, bottom: 0 } })
+          zoneRefs.current.set(key, zs)
+        }
+        zs.setData(s.time.map((t, ti) => ({ time: t as UTCTimestamp, value: z.on[ti] ? 1 : 0, color: z.color })).filter((p) => p.value === 1) as { time: UTCTimestamp; value: number; color: string }[])
+      })
+    }
+    for (const [key, zs] of zoneRefs.current) {
+      if (!seen.has(key)) {
+        try { chart.removeSeries(zs) } catch { /* chart already torn down */ }
+        zoneRefs.current.delete(key)
+      }
     }
     // remove stale
     for (const [key, series] of overlayRefs.current) {
