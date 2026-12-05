@@ -479,9 +479,35 @@ threading.Thread(target=_tick_capture_loop, daemon=True).start()
 MOOD_POLL_SEC = 5.0
 MOOD_HIST_MAX = 2000
 MOOD_VALUE_IS = os.environ.get("MOOD_VALUE_IS", "call").lower()
+# IQ publishes mood PER INSTRUMENT (the website bar follows the instrument you trade); the iqair lib only subscribes turbo-option and drops the
+# instrument name, which can leave a flat 50%. We subscribe all of these, keep the raw message per (active_id, instrument) and prefer in this order
+# (MOOD_INSTRUMENT=<name> forces one; see /mood_raw to compare with the website).
+MOOD_INSTRUMENTS = ["binary-option", "turbo-option", "blitz-option", "digital-option"]
+MOOD_INSTRUMENT = os.environ.get("MOOD_INSTRUMENT", "auto").lower()
 _mood_hist = {}     # normalized ticker -> [(ts_sec, call_share 0..1)]
-_mood_subbed = set()  # (id(client), active_id)
+_mood_subbed = set()  # (id(client), active_id, instrument)
+_mood_raw = {}      # (active_id, instrument) -> (value, ts, raw_msg)
 _mood_lock = threading.Lock()
+
+try:
+    from iqair.ws.client import WebsocketClient as _WSC
+    _orig_publish = _WSC._publish_event
+
+    def _publish_with_mood(self, message):
+        try:
+            if isinstance(message, dict) and message.get("name") == "traders-mood-changed":
+                m = message.get("msg") or {}
+                aid = m.get("asset_id")
+                if aid is not None and m.get("value") is not None:
+                    with _mood_lock:
+                        _mood_raw[(aid, str(m.get("instrument") or "turbo-option"))] = (m.get("value"), time.time(), m)
+        except Exception:  # noqa: BLE001
+            pass
+        return _orig_publish(self, message)
+
+    _WSC._publish_event = _publish_with_mood
+except Exception as _exc:  # noqa: BLE001
+    print(f"[sidecar] mood raw capture unavailable: {_exc}")
 
 
 def _mood_active_id(ticker):
@@ -491,35 +517,54 @@ def _mood_active_id(ticker):
     return OP_code.ACTIVES.get(canon)
 
 
-def _mood_sample(ticker):
-    """Subscribe (once per client) and read the latest mood for a ticker; returns the call share 0..1 or None."""
+def _mood_subscribe(aid):
     cl = _client
     if cl is None:
+        return
+    for ins in MOOD_INSTRUMENTS:
+        k = (id(cl), aid, ins)
+        if k in _mood_subbed:
+            continue
+        _mood_subbed.add(k)
+        try:
+            cl.api.send_websocket_request("subscribeMessage", {
+                "name": "traders-mood-changed",
+                "params": {"routingFilters": {"instrument": ins, "asset_id": aid}},
+            })
+        except Exception:  # noqa: BLE001
+            _mood_subbed.discard(k)
+
+
+def _mood_pick(aid):
+    """(value 0..1, instrument) preferred reading for an active id, or (None, None)."""
+    with _mood_lock:
+        got = {ins: _mood_raw[(aid, ins)] for ins in MOOD_INSTRUMENTS if (aid, ins) in _mood_raw}
+    if MOOD_INSTRUMENT != "auto" and MOOD_INSTRUMENT in got:
+        order = [MOOD_INSTRUMENT]
+    else:
+        order = [i for i in MOOD_INSTRUMENTS if i in got]
+    for ins in order:
+        try:
+            v = float(got[ins][0])
+        except Exception:  # noqa: BLE001
+            continue
+        if v > 1.0:
+            v = v / 100.0
+        return min(1.0, max(0.0, v)), ins
+    return None, None
+
+
+def _mood_sample(ticker):
+    """Subscribe (once per client + instrument) and read the latest mood; returns the call share 0..1 or None."""
+    if _client is None:
         return None
     aid = _mood_active_id(ticker)
     if aid is None:
         return None
-    k = (id(cl), aid)
-    if k not in _mood_subbed:
-        _mood_subbed.add(k)
-        try:
-            cl.api.subscribe_Traders_mood(aid)
-        except Exception:  # noqa: BLE001
-            _mood_subbed.discard(k)
-            return None
-    try:
-        raw = cl.api.traders_mood.get(aid)
-    except Exception:  # noqa: BLE001
-        raw = None
-    if raw is None:
+    _mood_subscribe(aid)
+    v, _ins = _mood_pick(aid)
+    if v is None:
         return None
-    try:
-        v = float(raw)
-    except Exception:  # noqa: BLE001
-        return None
-    if v > 1.0:
-        v = v / 100.0
-    v = min(1.0, max(0.0, v))
     return 1.0 - v if MOOD_VALUE_IS == "put" else v
 
 
@@ -1669,6 +1714,19 @@ class Handler(BaseHTTPRequestHandler):
             points = _tick_series_for(asset)
             return self._send(_ok({"asset": asset, "points": points, "pollSec": TICK_POLL_SEC}))
 
+        if path == "/mood_raw":
+            # debug: every raw traders-mood value IQ pushed for this asset, per instrument - compare with the website bar
+            asset = params.get("asset", "EURUSD")
+            canon = _canonical_ticker(asset) or asset
+            aid = _mood_active_id(canon)
+            if aid is None:
+                return self._send(_err(f"unknown asset {asset}"), 400)
+            _touch_watch(canon)
+            _mood_subscribe(aid)
+            with _mood_lock:
+                raw = {ins: {"value": _mood_raw[(aid, ins)][0], "ageSec": round(time.time() - _mood_raw[(aid, ins)][1], 1), "msg": _mood_raw[(aid, ins)][2]} for ins in MOOD_INSTRUMENTS if (aid, ins) in _mood_raw}
+            return self._send(_ok({"asset": asset, "activeId": aid, "raw": raw, "subscribed": [i for i in MOOD_INSTRUMENTS if (id(_client), aid, i) in _mood_subbed], "valueIs": MOOD_VALUE_IS, "forced": MOOD_INSTRUMENT}))
+
         if path == "/mood":
             # IQ Option "traders mood": share of traders on CALL vs PUT for the asset, latest + short history
             asset = params.get("asset", "EURUSD")
@@ -1688,6 +1746,7 @@ class Handler(BaseHTTPRequestHandler):
                 "ts": hist[-1][0] if hist else None,
                 "history": [[round(ts, 1), round(x * 100, 2)] for ts, x in hist],
                 "valueIs": MOOD_VALUE_IS,
+                "instrument": _mood_pick(_mood_active_id(canon))[1] if _mood_active_id(canon) is not None else None,
             }))
 
         if path == "/balance":

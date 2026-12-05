@@ -5,6 +5,7 @@ import { mkdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import type { KernelContext, Plugin } from '../kernel'
 import { setMoodResolver, type MslSeriesCtx } from '../analytics/strategylang'
+import { activeFullCandles } from '../analytics/mslindicator'
 
 const SWEEP_MS = 10_000
 const PULL_CAP = 10
@@ -35,6 +36,8 @@ export class MoodService {
   private timer: ReturnType<typeof setInterval> | null = null
   private saveTimer: ReturnType<typeof setInterval> | null = null
   private dirty = false
+  private lastPull = new Map<string, number>()
+  private serCache = new Map<string, { call: number[]; put: number[] }>()
   private path = join(process.cwd(), 'data', 'mood_history.json')
   private market!: { mode: string; liveUrl: string; activeAsset: string }
 
@@ -118,11 +121,18 @@ export class MoodService {
     const a = (asset ?? s.asset ?? '').toUpperCase()
     if (!a || !s.time) return undefined
     this.ensure(a)
-    if (this.market.mode === 'live' && !this.history(a).length) void this.pull(a)
+    if (this.market.mode === 'live' && !this.history(a).length && Date.now() - (this.lastPull.get(a) ?? 0) > 4000) { this.lastPull.set(a, Date.now()); void this.pull(a) }
     const h = this.history(a)
     if (!h.length) return undefined
-    const barSec = s.time.length > 1 ? s.time[1] - s.time[0] : 60
-    const { call, put } = moodSeries(h, s.time, barSec)
+    const L = s.time.length
+    const barSec = L > 1 ? s.time[1] - s.time[0] : 60
+    // a script is evaluated bar by bar over growing prefixes: compute the series ONCE over the whole run and hand each bar its prefix (O(n), not O(n^2))
+    const full = activeFullCandles()
+    const times = full && full.length >= L && full[L - 1].time === s.time[L - 1] ? full.map((c) => c.time) : s.time
+    const key = `${a}|${h.length}|${h[h.length - 1].t}|${times.length}|${times[times.length - 1]}|${barSec}`
+    let ser = this.serCache.get(key)
+    if (!ser) { ser = moodSeries(h, times, barSec); this.serCache.set(key, ser); if (this.serCache.size > 8) this.serCache.delete(this.serCache.keys().next().value as string) }
+    const call = ser.call.slice(0, L), put = ser.put.slice(0, L)
     return { call, put, ageSec: Math.max(0, Math.round(Date.now() / 1000 - h[h.length - 1].t)), samples: h.length }
   }
 }
