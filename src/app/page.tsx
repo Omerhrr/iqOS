@@ -82,7 +82,7 @@ import type {
   StrategyInfo,
   Timeframe,
 } from '@/lib/os/client'
-import { getCandles, osGet, osPost, TIMEFRAME_SECONDS, useOSFeed } from '@/lib/os/client'
+import { CHART_TYPES, getCandles, osGet, osPost, TIMEFRAME_SECONDS, useOSFeed } from '@/lib/os/client'
 import type { ChartSignal } from '@/lib/os/client'
 
 const BOOT_MSGS = [
@@ -1518,6 +1518,12 @@ export default function OSPage() {
     try {
       const savedAsset = localStorage.getItem('iqos.asset')
       const savedTf = localStorage.getItem('iqos.tf.v2') as Timeframe | null
+      // Settings > Chart: the chart type to open with (a custom MSL type only if it still exists in the kernel)
+      const dct = localStorage.getItem('iqos.defaultChartType')
+      if (dct) {
+        if (dct.startsWith('mslc_')) void osGet<{ ok: boolean; chartTypes: { id: string }[] }>('/msl_chart_types').then((d) => { if (d.ok && d.chartTypes.some((c) => c.id === dct)) setChartType(dct as ChartType) }).catch(() => {})
+        else if (CHART_TYPES.some((c) => c.id === dct)) setChartType(dct as ChartType)
+      }
       if (savedTf && (TF_VALUES as readonly string[]).includes(savedTf)) setTf(savedTf)
       if (savedAsset) {
         setAsset(savedAsset)

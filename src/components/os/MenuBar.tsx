@@ -472,6 +472,17 @@ function SettingsDialog(props: Props & { onReset: () => void }) {
   const [clearArmed, setClearArmed] = useState(false)
   const [clearBusy, setClearBusy] = useState(false)
   const [clearMsg, setClearMsg] = useState('')
+  const [defaultCt, setDefaultCt] = useState('renko')
+  const [defaultSaved, setDefaultSaved] = useState(false)
+  const [mslCharts, setMslCharts] = useState<{ id: ChartType; label: string }[]>([])
+  useEffect(() => {
+    try { const v = localStorage.getItem('iqos.defaultChartType'); if (v) setDefaultCt(v) } catch { /* private mode */ }
+    void osGet<{ ok: boolean; chartTypes: { id: string; name: string }[] }>('/msl_chart_types').then((d) => { if (d.ok) setMslCharts(d.chartTypes.map((c) => ({ id: c.id as ChartType, label: `${c.name} (MSL)` }))) }).catch(() => {})
+  }, [])
+  const saveDefaultCt = (id: string) => {
+    setDefaultCt(id); setDefaultSaved(true)
+    try { localStorage.setItem('iqos.defaultChartType', id) } catch { /* private mode - not saved */ }
+  }
 
   const saveRisk = async () => {
     const res = await osPost<{ ok: boolean; risk: RiskConfig }>('/risk', risk)
@@ -543,6 +554,7 @@ function SettingsDialog(props: Props & { onReset: () => void }) {
             {(
               [
                 ['risk', 'Risk'],
+                ['chart', 'Chart'],
                 ['data', 'Data'],
                 ['live', 'Live broker'],
               ] as const
@@ -589,6 +601,22 @@ function SettingsDialog(props: Props & { onReset: () => void }) {
               </Button>
             </div>
           </section>
+          </TabsContent>
+
+          <TabsContent value="chart" className="max-h-[65vh] space-y-4 overflow-y-auto pr-1">
+            <section>
+              <h4 className="mb-2 text-[10px] font-bold uppercase tracking-[0.18em] text-cyan-400">Default chart type</h4>
+              <p className="mb-2 text-[10px] leading-4 text-[#7c8aa5]">The chart type the OS opens with (this browser). Your own MSL chart types from the Chart Studio are listed too. Currently showing: <span className="text-cyan-300">{props.chartType}</span></p>
+              <div className="flex flex-wrap items-center gap-2">
+                <select value={defaultCt} onChange={(e) => saveDefaultCt(e.target.value)} className="h-8 rounded border border-[#2a3750] bg-[#05080f] px-2 text-[11px] text-[#dbe4f0] outline-none focus:border-cyan-500/60">
+                  {[...CHART_TYPES, ...mslCharts].map((c) => <option key={c.id} value={c.id}>{c.label}</option>)}
+                </select>
+                <Button size="sm" variant="outline" onClick={() => saveDefaultCt(props.chartType)} className="h-8 border-[#2a3750] text-[10px] uppercase">Use current chart</Button>
+                <Button size="sm" variant="outline" onClick={() => props.onChartTypeChange(defaultCt as ChartType)} className="h-8 border-[#2a3750] text-[10px] uppercase">Apply now</Button>
+                <Button size="sm" variant="outline" onClick={() => saveDefaultCt('renko')} className="h-8 border-[#2a3750] text-[10px] uppercase">Reset (renko)</Button>
+              </div>
+              {defaultCt !== 'renko' || defaultSaved ? <p className="mt-1.5 text-[10px] text-emerald-400">{defaultSaved ? 'Saved - the OS will open on this chart type.' : ''}</p> : null}
+            </section>
           </TabsContent>
 
           <TabsContent value="data" className="max-h-[65vh] space-y-4 overflow-y-auto pr-1">
