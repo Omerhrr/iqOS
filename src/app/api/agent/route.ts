@@ -1,6 +1,6 @@
 import { NextRequest, NextResponse } from 'next/server'
 import { chatComplete, enabledProviders, type ChatMessage } from '@/lib/llm'
-import { AI_LEARNING_AGENT_KNOWLEDGE, AI_TRADER_KNOWLEDGE, META_STRATEGY_MSL_KNOWLEDGE, MSL_RAW_PRIMITIVES_KNOWLEDGE, MSL_MODEL_NAMESPACES_KNOWLEDGE, BRAIN_TRADER_KNOWLEDGE, SCRIPT_PANEL_KNOWLEDGE } from '@/lib/copilotKnowledge'
+import { AI_LEARNING_AGENT_KNOWLEDGE, AI_TRADER_KNOWLEDGE, META_STRATEGY_MSL_KNOWLEDGE, MSL_RAW_PRIMITIVES_KNOWLEDGE, MSL_MODEL_NAMESPACES_KNOWLEDGE, BRAIN_TRADER_KNOWLEDGE, SCRIPT_PANEL_KNOWLEDGE, INDICATOR_STUDIO_KNOWLEDGE } from '@/lib/copilotKnowledge'
 
 // IQAIR//OS - Copilot v2: a streaming agent harness.
 // The LLM drives the trading-core kernel through a 20-tool loop and the run is
@@ -2202,7 +2202,7 @@ const TOOLS: ToolSpec[] = [
   // ---------- OS control (executed client-side) ----------
   {
     name: 'ui_control',
-    description: `Operate the user's OS interface. ALWAYS pass "cmd" - one of: set_asset (+"asset":"BTCUSD"), set_tf (+"tf":"5m"), set_chart_type (+"chartType":"heikin-ashi" - candles|hollow|bars|line|area|baseline|heikin-ashi|renko|pointfigure|rangebars|volumebars|footprint|otcfootprint|tickfootprint|tpo|tickchart|ivhv|linebreak|kagi|kagi-overlay|volumeprofile|deltaprofile|swing|effort|mrc|outcome-memory|pulse|spring|echo|expiry-radar|expiry-surface), add_indicator (+"id":"bollinger", optional "params":{...}, "pane":"overlay"|"sub"), remove_indicator (+"id":"macd"), clear_indicators. Use it to set up the workspace for your analysis.`,
+    description: `Operate the user's OS interface. ALWAYS pass "cmd" - one of: set_asset (+"asset":"BTCUSD"), set_tf (+"tf":"5m"), set_chart_type (+"chartType":"heikin-ashi" - candles|hollow|bars|line|area|baseline|heikin-ashi|renko|pointfigure|rangebars|volumebars|footprint|otcfootprint|tickfootprint|tpo|tickchart|ivhv|linebreak|kagi|kagi-overlay|volumeprofile|deltaprofile|swing|effort|mrc|outcome-memory|pulse|spring|echo|expiry-radar|expiry-surface, or a custom MSL chart type id like mslc_smooth_candles from chart_type_list), add_indicator (+"id":"bollinger", optional "params":{...}, "pane":"overlay"|"sub"), remove_indicator (+"id":"macd"), clear_indicators. Use it to set up the workspace for your analysis.`,
     args: '{"cmd": "set_asset", "asset": "BTCUSD"}  |  {"cmd": "add_indicator", "id": "macd", "pane": "sub"}',
     run: async (aRaw, ctx) => {
       const ALL_TFS = ['5s', '15s', '30s', '1m', '2m', '5m', '15m', '30m', '1h', '4h', '1d']
@@ -2302,6 +2302,15 @@ const TOOLS: ToolSpec[] = [
           ctx.emit({ type: 'ui', cmd: 'set_tf', args: { tf: tfv } })
           applied.push(`tf=${tfv}`)
         } else if (c === 'set_chart_type') {
+          // a custom MSL chart type keeps its id as written (mslc_<slug>): the alias pass below strips underscores
+          const customCt = /^mslc_[a-z0-9_]{1,40}$/i.test(String(args.chartType ?? '').trim()) ? String(args.chartType).trim().toLowerCase() : undefined
+          if (customCt) {
+            const known = (await coreGet('/msl_chart_types')) as { chartTypes?: { id: string }[] }
+            if (!known.chartTypes?.some((c) => c.id === customCt)) return { ok: false, error: `unknown custom chart type "${customCt}" - see chart_type_list` }
+            ctx.emit({ type: 'ui', cmd: 'set_chart_type', args: { chartType: customCt } })
+            applied.push(`chart=${customCt}`)
+            continue
+          }
           const raw = String(args.chartType ?? '').toLowerCase().replace(/[\s_-]/g, '')
           const ct = CHART_ALIASES[raw] ?? (CHART_TYPES.includes(raw) ? raw : undefined)
           if (!ct) return { ok: false, error: `unknown chartType "${raw}" - use ${CHART_TYPES.join('|')}` }
@@ -2430,6 +2439,73 @@ const TOOLS: ToolSpec[] = [
     run: (a) => corePost('/meta_strategy_delete', { id: String(a.id) }),
   },
   {
+    name: 'indicator_list',
+    description:
+      'List the Indicator Library for the Indicator Studio: every BUILT-IN indicator (id, name, category, pane, params, tier native|formula|bridge, partial) and every MY/custom MSL indicator (id "msl_<slug>", name, script). Built-in rows come without source - call indicator_source for one. "replaced" maps a built-in id to the saved script that currently takes it over. Call this before editing or deleting a custom indicator, and to find the right id before ui_control add_indicator.',
+    args: '{}',
+    run: async () => {
+      const [b, c] = (await Promise.all([coreGet('/msl_builtin_indicators?summary=1'), coreGet('/msl_indicators')])) as [Record<string, unknown>, Record<string, unknown>]
+      return { ok: true, builtin: b.indicators, replaced: b.replaced, custom: c.indicators }
+    },
+  },
+  {
+    name: 'indicator_source',
+    description: 'The MSL source of ONE built-in indicator by id (e.g. "rsi", "macd", "supertrend", "fractals") so you can read it, explain it, or fork it: edit the text then indicator_save it (a custom copy, or add plot.replaces("<id>") to take the built-in over). tier says how real the source is: native/formula = the maths is in the script; bridge = it calls ind.builtin() into the TypeScript engine.',
+    args: '{"id": "rsi"}',
+    run: (a) => coreGet(`/msl_builtin_indicators?id=${encodeURIComponent(String(a.id ?? ''))}`),
+  },
+  {
+    name: 'indicator_test',
+    description:
+      'Run an indicator script WITHOUT saving it on a pair/timeframe and get the real result back: {ok, meta{title,pane,category,params,mode}, series{lines[{key,color,values}], hist, levels, bands, markers, zones, draws, time}} or {ok:false, error}. ALWAYS do this before indicator_save and fix the error it reports. For plot.mode("live") scripts it only validates (they record while shown on a chart). Summarize the last few values for the user; do not dump the arrays.',
+    args: '{"script": "plot.title(\\"EMA gap\\")\\nplot.pane(\\"sub\\")\\nplot.line(\\"gap\\", ind.ema(9)[-1] - ind.ema(21)[-1])", "asset": "EURUSD", "tf": "1m"}',
+    run: (a) => corePost('/msl_indicator_test', { script: String(a.script ?? ''), asset: a.asset, tf: a.tf, params: a.params }),
+  },
+  {
+    name: 'indicator_save',
+    description:
+      'Create or update a custom MSL indicator in the kernel library (it appears in the Indicator Library and Indicator Studio and can be added to the chart). Test it with indicator_test FIRST. Omit id to create; pass an existing "msl_..." id (from indicator_list) to overwrite it. Fields: script (required), name (default = plot.title). A script containing plot.replaces("<built-in id>") REPLACES that built-in everywhere (every chart using it switches) - tell the user and get a yes first; indicator_delete on that script restores the original. Returns {indicator:{id,name}} - then offer ui_control add_indicator with that id.',
+    args: '{"script": "plot.title(\\"EMA gap\\")\\nplot.pane(\\"sub\\")\\nplot.line(\\"gap\\", ind.ema(9)[-1] - ind.ema(21)[-1])", "name": "EMA gap"}',
+    run: (a) => corePost('/msl_indicator_save', { id: a.id, name: a.name, script: String(a.script ?? '') }),
+  },
+  {
+    name: 'indicator_delete',
+    description: 'Delete a custom MSL indicator by id ("msl_..."). If it replaced a built-in, the original is restored. Confirm with the user in plain words first - name the indicator - because the script is lost.',
+    args: '{"id": "msl_ema_gap"}',
+    run: (a) => corePost('/msl_indicator_delete', { id: String(a.id ?? '') }),
+  },
+  {
+    name: 'chart_type_list',
+    description: 'List chart types for the Chart Studio: custom MSL chart types (id "mslc_<slug>", name, script) and the built-in ones that are scriptable with their source (candles, heikin). Other built-ins (renko, point&figure, range/volume bars, footprint, tpo, tick charts, hollow/bars/line/area/baseline) are engine-backed or drawing styles with no source - notes explains each. Use the id with ui_control set_chart_type.',
+    args: '{}',
+    run: async () => {
+      const [b, c] = (await Promise.all([coreGet('/msl_builtin_charts'), coreGet('/msl_chart_types')])) as [Record<string, unknown>, Record<string, unknown>]
+      return { ok: true, builtin: b.charts, notes: b.notes, custom: c.chartTypes }
+    },
+  },
+  {
+    name: 'chart_type_test',
+    description: 'Run a chart-type script WITHOUT saving it: {ok, bars (count drawn), sample (the last 80 {time,open,high,low,close})} or {ok:false, error}. A chart type builds each bar with ONE plot.candle(open, high, low, close). ALWAYS test before chart_type_save.',
+    args: '{"script": "plot.title(\\"Smooth\\")\\nplot.candle(ind.sma(3)[-2], px.high[-1], px.low[-1], ind.sma(3)[-1])", "asset": "EURUSD", "tf": "1m"}',
+    run: async (a) => {
+      const r = (await corePost('/msl_chart_type_test', { script: String(a.script ?? ''), asset: a.asset, tf: a.tf })) as { ok?: boolean; sample?: unknown[] }
+      if (r.ok && Array.isArray(r.sample)) r.sample = r.sample.slice(-8) // enough to see it works without flooding the context
+      return r
+    },
+  },
+  {
+    name: 'chart_type_save',
+    description: 'Create or update a custom MSL chart type (it appears in the chart-type dropdown as "name (MSL)"). Test it with chart_type_test FIRST. Omit id to create; pass an existing "mslc_..." id (from chart_type_list) to overwrite. Returns {chartType:{id,name}} - then offer ui_control set_chart_type with that id.',
+    args: '{"script": "plot.title(\\"Smooth\\")\\nplot.candle(ind.sma(3)[-2], px.high[-1], px.low[-1], ind.sma(3)[-1])", "name": "Smooth candles"}',
+    run: (a) => corePost('/msl_chart_type_save', { id: a.id, name: a.name, script: String(a.script ?? '') }),
+  },
+  {
+    name: 'chart_type_delete',
+    description: 'Delete a custom MSL chart type by id ("mslc_..."). Confirm with the user in plain words first - name it - because the script is lost.',
+    args: '{"id": "mslc_smooth_candles"}',
+    run: (a) => corePost('/msl_chart_type_delete', { id: String(a.id ?? '') }),
+  },
+  {
     name: 'script_panel_list',
     description:
       'List every saved Script Panel (a dock tab built from an MSL script that uses panel.*): id ("panel:<slug>"), name, the full script, tf, source (current|open|best|list), category, limit, pairs, includeOtc, inputs, refreshSec, tab (shown as a dock tab) and updatedAt. Call this before editing or deleting a panel, and to read an existing panel\'s script. See the SCRIPT PANELS knowledge block for the panel.* language.',
@@ -2439,7 +2515,7 @@ const TOOLS: ToolSpec[] = [
   {
     name: 'script_panel_preview',
     description:
-      'Run a panel script WITHOUT saving it and get the real result back: {ok, title, groups[] (each: name, columns[], rows[] with asset, dir, conf, cells{label:{value,fmt,color}}, detail[]), aggs[] (cross-pair tiles), items[] (focus widgets: card/text/series/gauge/ladder/candles/button with sec/tab), heat, controls, tfs, inputs, scanned, evaluated, hidden, failed, errors[], truncated, ms} or {ok:false, error} with the script\'s own error (line-numbered). ALWAYS call this on a new or changed panel script before script_panel_save, read the rows/tiles back to check they say what the user asked for, and fix any error. Args: script (MSL using panel.*), asset (the focus pair for tiles/notes/charts - default the user\'s chart pair, e.g. EURUSD), tf, source (current|open|best|list; default current), category (source open; default all), limit (pairs scanned, 1-250, default 30 - use a small limit like 10 while previewing), pairs[] (source list), includeOtc (default true), inputs ({name: value} overrides for the script\'s `input` lines), name. Panels are display only and never place trades; they support groups, heatmaps, agg tiles, gauges, ladders, candles, sections/tabs, live controls and safe buttons (load pair, open tab, copy, refresh, set input) - see SCRIPT PANELS knowledge.',
+      'Run a panel script WITHOUT saving it and get the real result back: {ok, title, groups[] (each: name, columns[], rows[] with asset, dir, conf, cells{label:{value,fmt,color}}, detail[]), aggs[] (cross-pair tiles), items[] (focus widgets: card/text/series/gauge/ladder/candles/button with sec/tab), heat, controls, tfs, inputs, scanned, evaluated, hidden, failed, errors[], truncated, ms} or {ok:false, error} with the script\'s own error (line-numbered). ALWAYS call this on a new or changed panel script before script_panel_save, read the rows/tiles back to check they say what the user asked for, and fix any error. Args: script (MSL using panel.*), asset (the focus pair for tiles/notes/charts - default the user\'s chart pair, e.g. EURUSD), tf, source (current|open|best|list; default current), category (source open; default all), limit (pairs scanned, 1-80, default 30 - use a small limit like 10 while previewing), pairs[] (source list), includeOtc (default true), inputs ({name: value} overrides for the script\'s `input` lines), name. Panels are display only and never place trades; they support groups, heatmaps, agg tiles, gauges, ladders, candles, sections/tabs, live controls and safe buttons (load pair, open tab, copy, refresh, set input) - see SCRIPT PANELS knowledge.',
     args: '{"script": "panel.title(\\"Regime scan\\")\\npanel.col(\\"Regime\\", regime.kind(), \\"badge\\", \\"blue\\")\\npanel.col(\\"ADX\\", regime.adx(), \\"int\\")\\npanel.sort(regime.adx())", "asset": "EURUSD", "tf": "1m", "source": "open", "limit": 10}',
     run: (a) =>
       corePost('/script_panel_run', {
@@ -2464,7 +2540,7 @@ const TOOLS: ToolSpec[] = [
   {
     name: 'script_panel_save',
     description:
-      'Create or update a Script Panel; with tab=true (default) it appears immediately as its own tab in the bottom dock (the user may need to look at the tab row). Test it with script_panel_preview FIRST. Omit id to create, pass an existing id (from script_panel_list) to overwrite it. Fields: name (<=40 chars), script (MSL using panel.*), tf, source (current|open|best|list), category, limit (1-250), pairs[], includeOtc, inputs, refreshSec (3-600), tab. Display only - saving a panel never trades or arms anything, so no deployment confirmation is needed, but tell the user the panel name and what it shows. Returns {ok, panel}.',
+      'Create or update a Script Panel; with tab=true (default) it appears immediately as its own tab in the bottom dock (the user may need to look at the tab row). Test it with script_panel_preview FIRST. Omit id to create, pass an existing id (from script_panel_list) to overwrite it. Fields: name (<=40 chars), script (MSL using panel.*), tf, source (current|open|best|list), category, limit (1-80), pairs[], includeOtc, inputs, refreshSec (3-600), tab. Display only - saving a panel never trades or arms anything, so no deployment confirmation is needed, but tell the user the panel name and what it shows. Returns {ok, panel}.',
     args: '{"name": "Regime scanner", "script": "panel.title(\\"Regime scanner\\")\\npanel.col(\\"Regime\\", regime.kind(), \\"badge\\", \\"blue\\")", "tf": "1m", "source": "open", "limit": 30, "tab": true}',
     run: (a) =>
       corePost('/script_panel_save', {
@@ -2560,6 +2636,7 @@ SYNTHETIC-DATA TRAP: asset_sweep rows carry liveDataPct - the % of the tested wi
 - ${MSL_RAW_PRIMITIVES_KNOWLEDGE}
 - ${MSL_MODEL_NAMESPACES_KNOWLEDGE}
 - ${SCRIPT_PANEL_KNOWLEDGE}
+- ${INDICATOR_STUDIO_KNOWLEDGE}
 - ${BRAIN_TRADER_KNOWLEDGE}
 - When the user asks to be notified/watch an instrument ("alert me when...", "let me know if..."), create an alert rule with alert_rule_create and confirm the trigger in plain words. NEVER use alert rules to trade - they only notify.
 - NEVER promise profits. Always frame outputs as probabilistic analysis, not certainty.

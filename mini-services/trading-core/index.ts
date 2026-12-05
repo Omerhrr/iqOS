@@ -1300,7 +1300,12 @@ const httpServer = createServer(async (req, res) => {
 
       // Indicator / Chart Studio catalogs: the MSL source of every built-in (read-only until forked), and which built-ins a saved script currently replaces
       if (path === '/msl_builtin_indicators') {
-        return json(200, { ok: true, indicators: builtinIndicatorSources(), replaced: kernel.context().use<MslCustomService>('mslcustom').replacements() })
+        // ?id=rsi -> just that one (with source); ?summary=1 -> the whole list without source text (the Copilot reads it this way)
+        const want = q.get('id')
+        let list = builtinIndicatorSources()
+        if (want) list = list.filter((b) => b.id === want)
+        if (q.get('summary') === '1') return json(200, { ok: true, indicators: list.map(({ source: _s, ...rest }) => rest), replaced: kernel.context().use<MslCustomService>('mslcustom').replacements() })
+        return json(200, { ok: true, indicators: list, replaced: kernel.context().use<MslCustomService>('mslcustom').replacements() })
       }
       if (path === '/msl_builtin_charts') {
         return json(200, { ok: true, charts: BUILTIN_CHART_SOURCES, notes: ENGINE_CHART_NOTE })

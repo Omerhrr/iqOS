@@ -1593,6 +1593,7 @@ export default function OSPage() {
           // normalize + whitelist: the copilot can send aliases ('heikin-ashi',
           // 'p&f', 'point-and-figure'...) and an unknown id would otherwise
           // fall through ChartPanel's branches into the baseline chart
+          if (typeof args?.chartType === 'string' && /^mslc_[a-z0-9_]{1,40}$/.test(args.chartType)) { setChartType(args.chartType as ChartType); break }
           if (typeof args?.chartType === 'string') {
             const raw = args.chartType.toLowerCase().replace(/[^a-z0-9]/g, '')
             const map: Record<string, ChartType> = {
