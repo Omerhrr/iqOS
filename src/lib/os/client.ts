@@ -2256,6 +2256,8 @@ export interface TickFootprintCandle {
   upTicks: number
   dnTicks: number
   delta: number
+  /** running net delta from the first bucket of the window */
+  cumDelta?: number
   poc: number | null
   rows: TickFootprintRow[]
 }
@@ -2267,6 +2269,11 @@ export interface TickFootprintResult {
   bins: number
   imbRatio: number
   candles: TickFootprintCandle[]
+  /** price height of every ladder row (shared by all buckets) */
+  step?: number
+  /** first / last print (ms) the window was built from */
+  fromTs?: number
+  toTs?: number
   summary: {
     netDelta: number
     totalUp: number

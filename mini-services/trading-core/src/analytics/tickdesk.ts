@@ -886,6 +886,8 @@ export interface TickFootprintCandle {
   upTicks: number
   dnTicks: number
   delta: number
+  /** running net delta (up - down prints) from the first bucket of the window to this one */
+  cumDelta?: number
   poc: number | null
   rows: TickFootprintRow[]
 }
@@ -897,6 +899,11 @@ export interface TickFootprintResult {
   bins: number
   imbRatio: number
   candles: TickFootprintCandle[]
+  /** price height of every ladder row (a round number shared by all buckets, so the same price is the same row in every bucket) */
+  step?: number
+  /** first / last print (ms) the window was built from - how far back the history reaches */
+  fromTs?: number
+  toTs?: number
   summary: {
     netDelta: number
     totalUp: number
@@ -909,11 +916,11 @@ export interface TickFootprintResult {
 
 export function computeTickFootprint(
   ticks: TickPoint[],
-  opts: { bucketSec?: number; bins?: number; maxBuckets?: number; imbRatio?: number; nowMs?: number } = {},
+  opts: { bucketSec?: number; bins?: number; maxBuckets?: number; imbRatio?: number; nowMs?: number; step?: number } = {},
 ): TickFootprintResult {
   const bucketSec = Math.max(1, Math.min(3600, Math.round(opts.bucketSec ?? 60)))
   const bins = Math.max(2, Math.min(24, Math.round(opts.bins ?? 12)))
-  const maxBuckets = Math.max(2, Math.min(80, Math.round(opts.maxBuckets ?? 30)))
+  const maxBuckets = Math.max(2, Math.min(240, Math.round(opts.maxBuckets ?? 30)))
   const imbRatio = Math.max(1.5, Math.min(10, opts.imbRatio ?? 3))
   const tc = tickCandles(ticks, bucketSec, opts.nowMs)
   // the bucketing loop above loses per-print info, so re-walk the raw prints
@@ -922,10 +929,17 @@ export function computeTickFootprint(
   const pocCounts = new Map<number, number>()
   let totalUp = 0
   let totalDn = 0
+  let ladderStep = 0
   if (tc.closed.length) {
     const win = tc.closed.slice(-maxBuckets)
     const t0 = win[0].time
     const t1 = (win[win.length - 1].time + bucketSec) * 1000
+    // ONE fixed price ladder for the whole window: a round step ~ the typical bucket range / bins, so a price level is the same row in every bucket (POCs and imbalances line up across buckets)
+    const ranges = win.map((c) => c.high - c.low).filter((x) => x > 0).sort((a, b) => a - b)
+    const rawStep = opts.step && opts.step > 0 ? opts.step : ranges.length ? ranges[ranges.length >> 1] / bins : Math.max(1e-9, win[win.length - 1].close * 1e-5)
+    const mag = Math.pow(10, Math.floor(Math.log10(Math.max(1e-12, rawStep))))
+    const frac = rawStep / mag
+    ladderStep = (frac <= 1 ? 1 : frac <= 2 ? 2 : frac <= 5 ? 5 : 10) * mag
     const rowsByTime = new Map<number, Map<number, TickFootprintRow>>()
     const skelByTime = new Map<number, TickCandle>(win.map((c) => [c.time, c as TickCandle]))
     let prevPrice = Number.NaN
@@ -948,17 +962,14 @@ export function computeTickFootprint(
         binMap = new Map()
         rowsByTime.set(key, binMap)
       }
-      const lo = skel.low
-      const hi = Math.max(skel.high, skel.low)
-      const span = Math.max(hi - lo, 1e-12)
-      const idx = Math.min(bins - 1, Math.max(0, Math.floor(((t.price - lo) / span) * bins)))
-      const binLo = lo + (span * idx) / bins
-      const binHi = binLo + span / bins
+      const k = Math.floor(t.price / ladderStep + 1e-9)
+      const binLo = k * ladderStep
+      const binHi = binLo + ladderStep
       const mid = (binLo + binHi) / 2
-      let row = binMap.get(mid)
+      let row = binMap.get(k)
       if (!row) {
         row = { priceLow: binLo, priceHigh: binHi, mid, up: 0, dn: 0, upMs: 0, dnMs: 0, delta: 0, imbalance: null }
-        binMap.set(mid, row)
+        binMap.set(k, row)
       }
       if (Number.isFinite(prevPrice) && Number.isFinite(prevTs)) {
         const gap = Math.max(0, t.ts - prevTs)
@@ -968,6 +979,7 @@ export function computeTickFootprint(
       prevPrice = t.price
       prevTs = t.ts
     }
+    let cum = 0
     for (const c of win) {
       const binMap = rowsByTime.get(c.time)
       const rows = binMap
@@ -989,7 +1001,7 @@ export function computeTickFootprint(
       candles.push({
         time: c.time, open: c.open, high: c.high, low: c.low, close: c.close,
         ticks: c.ticks, upTicks: c.upTicks, dnTicks: c.dnTicks,
-        delta: c.upTicks - c.dnTicks, poc, rows,
+        delta: c.upTicks - c.dnTicks, cumDelta: (cum += c.upTicks - c.dnTicks), poc, rows,
       })
     }
   }
@@ -1006,6 +1018,9 @@ export function computeTickFootprint(
     bins,
     imbRatio,
     candles,
+    step: ladderStep || undefined,
+    fromTs: ticks.length ? ticks[0].ts : undefined,
+    toTs: ticks.length ? ticks[ticks.length - 1].ts : undefined,
     summary: {
       netDelta: totalUp - totalDn,
       totalUp,

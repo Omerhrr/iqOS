@@ -37,6 +37,8 @@
 // feed (same reasoning market-data.ts's flushArchive() states for candles).
 
 import type { KernelContext, Plugin } from '../kernel'
+import { mkdirSync, readFileSync, writeFileSync } from 'node:fs'
+import { join } from 'node:path'
 import type { MarketDataService } from './market-data'
 import type { Store } from '../store'
 import { buildFootprint, registerTickProvider, type FootprintResult, type TickPoint } from '../analytics/otcfootprint'
@@ -44,7 +46,9 @@ import { buildFootprint, registerTickProvider, type FootprintResult, type TickPo
 const OTF_MAX_TICKS = 60_000 // per asset (~16h at the sim engine's 1s cadence)
 const LIVE_PULL_MS = 8_000 // sidecar /tick_stats merge cadence
 const LIVE_PULL_MIN_MS = 5_000 // on-demand throttle (footprint() awaits a fresh pull)
-const PULL_ASSETS_CAP = 10 // active + enabled-bot watchlist assets per sweep
+const PULL_ASSETS_CAP = 24 // active + collect list + enabled-bot watchlist assets per sweep
+const COLLECT_KEEP_MS = 14 * 86_400_000 // a pair stays on the always-collect list this long after it was last opened
+const COLLECT_MAX = 16
 const TICK_ARCHIVE_FLUSH_MS = 5_000 // batched write cadence (matches market-data.ts's ARCHIVE_FLUSH_MS)
 const TICK_ARCHIVE_PRUNE_FLUSHES = 60 // ~every 5 minutes, same cadence market-data.ts prunes candles at
 const TICK_ARCHIVE_CAP = 50_000 // per-asset trim cap (bun:sqlite getTicksArchive's own hard ceiling)
@@ -68,6 +72,10 @@ export class OtcFootprintService {
   private coverFrom = new Map<string, number>()
   private losses = new Map<string, { from: number; to: number }[]>()
   private tabWatch = new Map<string, number>()
+  /** pairs the user has opened lately (asset -> last seen ms): their ticks keep being collected and archived even while nothing is watching them, so a tick chart opened later still has history */
+  private collect = new Map<string, number>()
+  private collectDirty = false
+  private collectPath = join(process.cwd(), 'data', 'tick_collect.json')
 
   async start(ctx: KernelContext): Promise<void> {
     this.ctx = ctx
@@ -78,6 +86,10 @@ export class OtcFootprintService {
       // store not available - tick archive disabled, pure in-memory mode (same fallback market-data.ts takes for candles)
     }
     registerTickProvider((asset) => this.ticksFor(asset))
+    try {
+      const raw = JSON.parse(readFileSync(this.collectPath, 'utf8')) as Record<string, number>
+      for (const [a, ts] of Object.entries(raw)) if (typeof ts === 'number' && Date.now() - ts < COLLECT_KEEP_MS) this.collect.set(a, ts)
+    } catch { /* first run */ }
     // sim engine ticks (1s cadence, price may repeat) - record changes only
     this.unsub = ctx.bus.on('tick', ({ asset, price, ts }) => {
       this.record(asset, [{ ts: ts * 1000, price }])
@@ -95,6 +107,7 @@ export class OtcFootprintService {
     this.timer = null
     if (this.archiveTimer) clearInterval(this.archiveTimer)
     this.archiveTimer = null
+    this.saveCollect()
     this.flushTickArchive() // final write-back, same reasoning market-data.ts's stop() states for candles
   }
 
@@ -225,6 +238,9 @@ export class OtcFootprintService {
   private async sweepLive(): Promise<void> {
     if (this.market.mode !== 'live') return
     const assets = new Set<string>([this.market.activeAsset])
+    this.noteCollect(this.market.activeAsset)
+    for (const [a] of [...this.collect.entries()].sort((x, y) => y[1] - x[1])) assets.add(a)
+    this.saveCollect()
     const nowW = Date.now()
     for (const [a, exp] of this.tabWatch) { if (exp < nowW) this.tabWatch.delete(a); else assets.add(a) }
     try {
@@ -263,10 +279,46 @@ export class OtcFootprintService {
     }
   }
 
+  private saveCollect(): void {
+    if (!this.collectDirty) return
+    try {
+      mkdirSync(join(process.cwd(), 'data'), { recursive: true })
+      writeFileSync(this.collectPath, JSON.stringify(Object.fromEntries(this.collect)))
+      this.collectDirty = false
+    } catch { /* never break the collector */ }
+  }
+
+  /** remember a pair as "collect its ticks from now on" (refreshes its last-seen time) */
+  noteCollect(asset: string): void {
+    const a = String(asset ?? '').toUpperCase()
+    if (!a) return
+    if (!this.collect.has(a) && this.collect.size >= COLLECT_MAX) {
+      let oldest = '', oldestTs = Infinity
+      for (const [k, ts] of this.collect) if (ts < oldestTs) { oldest = k; oldestTs = ts }
+      if (oldest) this.collect.delete(oldest)
+    }
+    const had = this.collect.get(a)
+    this.collect.set(a, Date.now())
+    if (had === undefined || Date.now() - had > 60_000) this.collectDirty = true
+  }
+
+  /** pairs being collected, newest first */
+  collectList(): { asset: string; lastSeen: number; ticks: number }[] {
+    return [...this.collect.entries()].reverse().sort((x, y) => y[1] - x[1]).map(([asset, lastSeen]) => ({ asset, lastSeen, ticks: this.buffers.get(asset)?.length ?? 0 }))
+  }
+
+  /** stop collecting a pair (its saved history stays) */
+  dropCollect(asset: string): boolean {
+    const had = this.collect.delete(String(asset ?? '').toUpperCase())
+    if (had) { this.collectDirty = true; this.saveCollect() }
+    return had
+  }
+
   /** IQ Option tab: keep this asset's ticks flowing for the next 2 minutes (sweeps skip it otherwise) and, live, merge once now so the tab is not stale. */
   async ensure(asset: string): Promise<TickPoint[]> {
     const a = String(asset ?? '').toUpperCase() || this.market.activeAsset
     this.tabWatch.set(a, Date.now() + 120_000)
+    this.noteCollect(a)
     if (this.market.mode === 'live' && Date.now() - (this.lastPull.get(a) ?? 0) > 1500) await this.pullLive(a)
     return this.ticksFor(a)
   }

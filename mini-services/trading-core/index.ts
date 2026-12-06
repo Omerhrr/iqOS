@@ -1664,6 +1664,13 @@ const httpServer = createServer(async (req, res) => {
         const call = got?.call ?? last!.call
         return json(200, { ok: true, asset, call, put: 100 - call, ts: got?.ts ?? last!.t, samples: h.length, ...(q.get('hist') === '0' ? {} : { history: h.slice(-600).map((x) => [x.t, x.call]) }) })
       }
+      if (path === '/tick_collect') {
+        // pairs whose ticks are collected + archived around the clock (every pair you open joins; 16 max, 14 days after last use). ?asset=X&on=0 drops one.
+        const fp = kernel.context().use<OtcFootprintService>('otcFootprint')
+        const a = q.get('asset')
+        if (a) { if (q.get('on') === '0') fp.dropCollect(a); else fp.noteCollect(a) }
+        return json(200, { ok: true, collecting: fp.collectList() })
+      }
       if (path === '/ticks') {
         const asset = q.get('asset') ?? market.activeAsset
         const perRaw = Number(q.get('per'))
@@ -3178,9 +3185,9 @@ const httpServer = createServer(async (req, res) => {
         try {
           const fp = kernel.context().use<OtcFootprintService>('otcFootprint')
           const asset = String(q.get('asset') ?? market.activeAsset)
-          const ticks = fp.ticksFor(asset)
+          const ticks = await fp.ensure(asset)
           const live = market.mode === 'live'
-          const dataSource = live ? 'sidecar-tick-100ms' : ticks.length ? 'sim-tick-1s' : 'no-ticks-yet'
+          const dataSource = live ? 'iq-quotes' : ticks.length ? 'sim-tick-1s' : 'no-ticks-yet'
           const cadenceMs = medianTickGapMs(ticks)
           // each compute* function's own `ok` already means "this pair's
           // read is warm, not a request-failure flag" - the panels key off

@@ -15,3 +15,12 @@ test('tick history survives a restart: the archive is loaded before live ticks',
   expect(svc.ticksFor('EURUSD').length).toBe(501)
   expect(svc.archiveQueue.length).toBe(1)
 })
+test('collect list: opened pairs are remembered, capped, droppable', () => {
+  const svc: any = new OtcFootprintService()
+  svc.collectPath = '/tmp/__collect_test.json'
+  for (let i = 0; i < 20; i++) svc.noteCollect('P' + i)
+  expect(svc.collectList().length).toBe(16)
+  expect(svc.collectList()[0].asset).toBe('P19')
+  expect(svc.dropCollect('P19')).toBe(true)
+  expect(svc.collectList().some((x: any) => x.asset === 'P19')).toBe(false)
+})

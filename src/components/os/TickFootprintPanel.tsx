@@ -24,6 +24,7 @@ interface TickFootprintPanelProps {
 }
 
 const BUCKET_OPTIONS = [
+  { v: 10, label: '10s' },
   { v: 15, label: '15s' },
   { v: 30, label: '30s' },
   { v: 60, label: '1m' },
@@ -34,6 +35,11 @@ const BUCKET_OPTIONS = [
 function fmtClock(t: number): string {
   const d = new Date(t * 1000)
   return `${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}:${String(d.getSeconds()).padStart(2, '0')}`
+}
+
+function fmtSpan(ms: number): string {
+  const m = Math.round(ms / 60000)
+  return m < 90 ? `${m}m` : m < 2880 ? `${(m / 60).toFixed(1)}h` : `${(m / 1440).toFixed(1)}d`
 }
 
 function DeltaBadge({ delta }: { delta: number }) {
@@ -57,6 +63,11 @@ function ClusterCard({ c, asset }: { c: TickFootprintCandle; asset: string }) {
           O {fmtPrice(c.open, asset)} · C {fmtPrice(c.close, asset)}
         </span>
         <DeltaBadge delta={c.delta} />
+        {c.cumDelta !== undefined && (
+          <span className={`font-mono text-[9px] ${c.cumDelta > 0 ? 'text-emerald-300/80' : c.cumDelta < 0 ? 'text-rose-300/80' : 'text-[#4b5a72]'}`} title="running delta from the first bucket shown (up - down prints)">
+            Σ {c.cumDelta >= 0 ? '+' : ''}{c.cumDelta}
+          </span>
+        )}
         <span className="font-mono text-[9px] text-[#7c8aa5]" title="measured up/down prints in the bucket">
           {c.upTicks}u/{c.dnTicks}d
         </span>
@@ -110,11 +121,12 @@ export default function TickFootprintPanel({ asset, onClose, onOpenTickSmc, onOp
   const [error, setError] = useState<string | null>(null)
   const [busy, setBusy] = useState(false)
   const [bucketSec, setBucketSec] = useState(60)
+  const [shown, setShown] = useState(40) // cards shown, newest first (history is kept - ask for more)
 
   const load = useCallback(
     (opts?: { quiet?: boolean }) => {
       if (!opts?.quiet) setBusy(true)
-      getTickFootprint(asset, { bucketSec, bins: 12, candles: 12 })
+      getTickFootprint(asset, { bucketSec, bins: 12, candles: Math.min(240, shown + 20) })
         .then((d) => {
           setData(d)
           setError(null)
@@ -122,7 +134,7 @@ export default function TickFootprintPanel({ asset, onClose, onOpenTickSmc, onOp
         .catch((e: Error) => setError(e.message.slice(0, 180)))
         .finally(() => setBusy(false))
     },
-    [asset, bucketSec],
+    [asset, bucketSec, shown],
   )
 
   useEffect(() => {
@@ -132,7 +144,7 @@ export default function TickFootprintPanel({ asset, onClose, onOpenTickSmc, onOp
   }, [load])
 
   const cold = data?.dataSource === 'no-ticks-yet' || !data || data.candles.length === 0
-  const buckets = (data?.candles ?? []).filter((c) => c.ticks > 0).slice(-12).reverse()
+  const buckets = (data?.candles ?? []).filter((c) => c.ticks > 0).slice(-shown).reverse()
   const s = data?.summary
 
   return (
@@ -164,6 +176,11 @@ export default function TickFootprintPanel({ asset, onClose, onOpenTickSmc, onOp
               {data.dataSource}
               {data.cadenceMs !== null ? ` · ${data.cadenceMs}ms` : ''} · {data.ticks} prints
             </span>
+            {data.fromTs && data.toTs && (
+              <span className="font-mono text-[9px] text-[#7c8aa5]" title="how far back the collected tick history reaches (survives restarts)">
+                history {fmtSpan(data.toTs - data.fromTs)}{data.step ? ` · row ${fmtPrice(data.step, asset)}` : ''}
+              </span>
+            )}
           </>
         )}
         <div className="ml-auto flex items-center gap-1">
@@ -243,9 +260,16 @@ export default function TickFootprintPanel({ asset, onClose, onOpenTickSmc, onOp
             ))}
           </div>
         )}
+        {!cold && buckets.length >= shown && shown < 240 && (
+          <div className="mt-2 text-center">
+            <button type="button" onClick={() => setShown((n) => Math.min(240, n + 40))} className="rounded border border-[#1c2739] px-3 py-1 font-mono text-[9px] uppercase text-[#7c8aa5] hover:text-cyan-300">
+              older buckets
+            </button>
+          </div>
+        )}
         {data && data.candles.length > 0 && (
           <p className="mt-2 px-1 text-[9px] leading-relaxed text-[#4b5a72]">
-            Cluster ladder per tick candle: left cell = down prints at that price bin (count · avg ms between prints), right = up prints. ★ marks each
+            Cluster ladder per tick candle on one fixed price grid (every bucket uses the same rows): left cell = down prints at that price (count · avg ms between prints), right = up prints; Σ is the running delta. ★ marks each
             bucket&apos;s POC; tinted rows carry a ≥{data.imbRatio}:1 measured-print imbalance. <span className="text-[#aab6cc]">Prints are not
             contracts</span> - there is no bid/ask feed, so nothing here is called volume; the same ladder renders on the price chart via the
             <span className="text-[#aab6cc]"> Tick FP</span> chart type.
