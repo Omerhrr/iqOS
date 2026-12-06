@@ -8,7 +8,7 @@ import { setMoodResolver, type MslSeriesCtx } from '../analytics/strategylang'
 import { activeFullCandles } from '../analytics/mslindicator'
 
 const SWEEP_MS = 10_000
-const PULL_CAP = 10
+const PULL_CAP = 120 // pairs sampled per sweep (ONE batched request, so a wide watchlist stays fresh instead of only the first few)
 const HIST_MAX = 20_000
 const MIN_GAP_S = 20
 const WATCH_MS = 10 * 60_000
@@ -114,7 +114,25 @@ export class MoodService {
     for (const name of ['metaTrader', 'omniTrader', 'mode', 'autopilot']) {
       try { for (const a of this.ctx.use<{ pinnedAssets?: () => string[] }>(name)?.pinnedAssets?.() ?? []) assets.add(a.toUpperCase()) } catch { /* engine not loaded */ }
     }
-    for (const a of [...assets].slice(0, PULL_CAP)) await this.pull(a)
+    const list = [...assets].slice(0, PULL_CAP)
+    if (!(await this.pullBatch(list))) for (const a of list.slice(0, 10)) await this.pull(a) // old sidecar without /mood_batch: fall back to one request per pair
+  }
+
+  /** every watched pair in one sidecar request; false when the sidecar can not do it */
+  private async pullBatch(list: string[]): Promise<boolean> {
+    if (!list.length) return true
+    try {
+      const res = await fetch(`${this.market.liveUrl.replace(/\/$/, '')}/mood_batch?assets=${encodeURIComponent(list.join(','))}`, { signal: AbortSignal.timeout(6_000) })
+      if (!res.ok) return false
+      const d = (await res.json()) as { ok?: boolean; data?: { moods?: Record<string, { call?: number | null; ts?: number | null; history?: [number, number][] }> }; moods?: Record<string, { call?: number | null; ts?: number | null; history?: [number, number][] }> }
+      const moods = d?.data?.moods ?? d?.moods
+      if (!moods) return false
+      for (const [asset, m] of Object.entries(moods)) {
+        for (const [t, v] of m.history ?? []) if (Number.isFinite(t) && Number.isFinite(v)) this.record(asset, v, t)
+        if (m.call != null && Number.isFinite(m.call)) this.record(asset, m.call, m.ts ?? Date.now() / 1000)
+      }
+      return true
+    } catch { return false }
   }
 
   private resolve(asset: string | undefined, s: MslSeriesCtx): { call: number[]; put: number[]; ageSec: number; samples: number } | undefined {

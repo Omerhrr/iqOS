@@ -1820,6 +1820,21 @@ class Handler(BaseHTTPRequestHandler):
                 raw = {ins: {"value": _mood_raw[(aid, ins)][0], "ageSec": round(time.time() - _mood_raw[(aid, ins)][1], 1), "msg": _mood_raw[(aid, ins)][2]} for ins in MOOD_INSTRUMENTS if (aid, ins) in _mood_raw}
             return self._send(_ok({"asset": asset, "activeId": aid, "raw": raw, "subscribed": [i for i in MOOD_INSTRUMENTS if (id(_client), aid, i) in _mood_subbed], "valueIs": MOOD_VALUE_IS, "forced": MOOD_INSTRUMENT}))
 
+        if path == "/mood_batch":
+            # many pairs in ONE call (the kernel's sweep): subscribes each pair once, returns its latest reading + a short history. Does not arm price streaming (cheap).
+            out = {}
+            for asset in [a.strip() for a in params.get("assets", "").split(",") if a.strip()][:120]:
+                canon = _canonical_ticker(asset) or asset
+                if OP_code is None or canon not in OP_code.ACTIVES:
+                    continue
+                v = _mood_record(canon)
+                with _mood_lock:
+                    hist = list(_mood_hist.get(_norm_key(canon), []))[-20:]
+                if v is None and hist:
+                    v = hist[-1][1]
+                out[asset] = {"call": None if v is None else round(v * 100, 2), "ts": hist[-1][0] if hist else None, "history": [[round(ts, 1), round(x * 100, 2)] for ts, x in hist]}
+            return self._send(_ok({"moods": out, "valueIs": MOOD_VALUE_IS}))
+
         if path == "/mood":
             # IQ Option "traders mood": share of traders on CALL vs PUT for the asset, latest + short history
             asset = params.get("asset", "EURUSD")
