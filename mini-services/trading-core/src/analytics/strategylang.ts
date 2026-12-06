@@ -2238,7 +2238,7 @@ function tickMethod(name: string, args: MslValue[], ticks: readonly { ts: number
  * that distinguishes "no live tick feed wired in" from the equivalent
  * `requireSeries()` messages for `ind.*`/`ohlc()`. */
 function requireTicks(ctx: EvalEnv): readonly { ts: number; price: number }[] {
-  if (!ctx.liveTicks) throw new MslRuntimeError('tick.*() needs a live tick feed, which is not available in this evaluation context (only the omni-trader wires one in)')
+  if (!ctx.liveTicks) throw new MslRuntimeError('tick.*() needs live ticks for this pair, and none are buffered yet: live traders and panels read the tick collector, which only keeps ~16 pairs warm (the charted pair, trader watchlists, pairs pinned by a tick strategy) - chart the pair or add it to a trader watchlist and give it a minute. Backtests and replays have no tick feed')
   return ctx.liveTicks
 }
 
