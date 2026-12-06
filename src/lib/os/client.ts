@@ -5853,6 +5853,8 @@ export interface MetaTraderConfig {
   globalCooldownSec: number
   /** use the strategy script's own `expiry = <minutes>` for each order instead of the fixed expiry (off by default) */
   useScriptExpiry?: boolean
+  /** trade whenever the strategy signals, not only on a fresh edge (for strategies whose signal stays on) */
+  levelTrigger?: boolean
   /** null = explicitly Fixed (clears a saved compounding plan); omitted = unchanged */
   stakePlan?: MetaStakePlan | null
   /** explicit watchlist override - undefined/empty = the same liquid-first

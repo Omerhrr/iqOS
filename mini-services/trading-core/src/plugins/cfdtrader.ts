@@ -223,12 +223,17 @@ export class CfdTraderService {
       const plan = p.plan
       const skip = (reason: string) => { const d: Decision = { ts: this.now(), asset, action: 'skipped', reason, plan: { direction: plan.direction, rr: plan.rr, prob: plan.prob, ev: plan.ev, strength: plan.strength } }; if (plan.direction !== 'none') this.note(d); return d }
       if (!plan.ok || plan.direction === 'none') continue
-      if (plan.strength < cfg.minStrength) { out.push(skip(`strength ${plan.strength.toFixed(0)} < ${cfg.minStrength}`)); continue }
-      if (plan.rr < cfg.minRR) { out.push(skip(`RR ${plan.rr.toFixed(2)} < ${cfg.minRR}`)); continue }
-      if (plan.ev < cfg.minEv) { out.push(skip(`EV ${plan.ev.toFixed(2)}R < ${cfg.minEv}`)); continue }
+      if (!(plan.strength >= cfg.minStrength)) { out.push(skip(`strength ${plan.strength.toFixed(0)} < ${cfg.minStrength}`)); continue }
+      if (!(plan.rr >= cfg.minRR)) { out.push(skip(`RR ${plan.rr.toFixed(2)} < ${cfg.minRR}`)); continue }
+      if (!(plan.ev >= cfg.minEv)) { out.push(skip(`EV ${plan.ev.toFixed(2)}R < ${cfg.minEv}`)); continue }
       const d = await this.place(asset, plan, p.source)
       out.push(d); this.note(d)
       if (d.action === 'opened') open = this.openMine()
+      else if (d.action === 'rejected') {
+        // a refused order must not be retried on every scan (it hammered the broker with the identical rejection): park the pair for a while, and stop the whole pass on an account-level refusal
+        this.cooldownUntil.set(asset, this.now() + 30)
+        if (/kill switch|insufficient balance|live balance unknown|live broker not connected|execution service unavailable/i.test(d.reason)) break
+      }
     }
     return out
   }

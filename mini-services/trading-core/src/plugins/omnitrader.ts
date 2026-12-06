@@ -527,7 +527,6 @@ export class OmniTraderService {
       const bar = this.liveBar(asset)
       if (!bar) continue // market closed / no forming candle right now - nothing live to feed
       const ticks = this.liveTicks(asset)
-      evaluated.add(asset)
       const firstLook = !this.seen.has(asset) // an asset's first evaluation, qualifying or not, is its baseline look
       this.seen.add(asset)
       let result: { result: { direction: 'call' | 'put' | 'none'; confidence: number; notes: string; expiryMin?: number } }
@@ -535,10 +534,12 @@ export class OmniTraderService {
         result = metaStrategy.evaluateLive(this.config.metaStrategyId, asset, this.config.tf, { bar, ticks, nowMs }, { slot: 'omni' })
       } catch (err) {
         this.ctx.log('omni-trader', `evaluateLive(${asset}) threw: ${err instanceof Error ? err.message : String(err)}`)
-        continue
+        continue // a throw is not an observation: the pair stays out of `evaluated`, so its held mark survives
       }
       const { direction, confidence, notes } = result.result
-      if (direction === 'none' || confidence < this.config.minConfidence) continue
+      // a script ERROR (no ticks / no sentiment yet, thin history) is not an observation that the signal lapsed either - otherwise its held mark is erased and the same standing signal trades as "fresh" once the error clears
+      if (!String(notes ?? '').startsWith('script error')) evaluated.add(asset)
+      if (direction === 'none' || !Number.isFinite(confidence) || confidence < this.config.minConfidence) continue
       if (this.config.direction !== 'both' && direction !== this.config.direction) continue
       const key = SweepEdgeMemory.key(asset, direction)
       qualifying.add(key)

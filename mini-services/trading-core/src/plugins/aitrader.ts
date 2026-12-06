@@ -3064,7 +3064,7 @@ export class AiTraderService {
         calibrationNote = ` [calibration haircut: claimed ${parsed.confidence.toFixed(0)}% -> ${effectiveConfidence.toFixed(0)}% - this trader's own ${direction.toUpperCase()} calls at that confidence have realized ${cal.realized?.toFixed(0)}% over ${cal.sample} graded trades]`
       }
     }
-    if (direction !== 'skip' && effectiveConfidence < this.config.minConfidence) {
+    if (direction !== 'skip' && !(effectiveConfidence >= this.config.minConfidence)) { // `!(x >= min)` also rejects a NaN confidence
       direction = 'skip'
     }
 

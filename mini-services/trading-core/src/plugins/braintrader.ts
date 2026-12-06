@@ -765,7 +765,7 @@ export class BrainTraderService {
       }
       const sig = ev.result
       this.rt.lastReason = `${asset}: ${sig.direction === 'none' ? 'no signal' : `${sig.direction} @ ${sig.confidence}`}`
-      if (sig.direction === 'none' || sig.confidence < this.config.minConfidence) continue
+      if (sig.direction === 'none' || !Number.isFinite(sig.confidence) || sig.confidence < this.config.minConfidence) continue
       if (this.config.direction !== 'both' && sig.direction !== this.config.direction) continue
       if ((this.assetCooldownUntil.get(asset) ?? 0) > this.now()) continue
       // a script that stays true for several bars would re-fire every bar: one signal per asset+direction per SIGNAL_HOLD_BARS bars (stamped when it is REVIEWED)
@@ -822,7 +822,7 @@ export class BrainTraderService {
       try {
         const ev = this.metaStrategy().evaluate(this.config.metaStrategyId, c.asset, this.config.tf)
         const s = ev.result
-        if (s.direction !== c.direction || s.confidence < this.config.minConfidence) {
+        if (s.direction !== c.direction || !Number.isFinite(s.confidence) || s.confidence < this.config.minConfidence) {
           this.rt.expiredCandidates = (this.rt.expiredCandidates ?? 0) + 1
           return
         }

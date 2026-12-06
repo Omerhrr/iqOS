@@ -282,6 +282,8 @@ export interface MetaTraderConfig {
   setupMinQuality?: number
   /** when true, an order uses the expiry the STRATEGY asked for (`expiry = <minutes>` in its script) instead of the fixed expiry below; a signal whose script set none falls back to the fixed one. Off by default. */
   useScriptExpiry: boolean
+  /** false (default) = trade only a FRESH edge (a signal that just turned on); true = trade whenever the strategy signals (level trigger), still limited by cooldowns, maxOpen and the duplicate-exposure guard - for strategies whose signal STAYS on */
+  levelTrigger: boolean
   /** optional compounding plan - undefined (default) = fixed `stake` every trade. */
   stakePlan?: MetaStakePlan
   /** Explicit watchlist override - undefined/empty (default) = the same
@@ -340,6 +342,7 @@ const DEFAULT_META_TRADER: MetaTraderConfig = {
   setupScanSec: 30,
   setupMinQuality: 0,
   useScriptExpiry: false,
+  levelTrigger: false,
 }
 
 /** The fixed note prefix every Meta Trader position is tagged with -
@@ -467,6 +470,7 @@ export class MetaTraderService {
         setupScanSec: Math.min(600, Math.max(5, Math.round(num((saved as { setupScanSec?: unknown }).setupScanSec, 30)))),
         setupMinQuality: Math.min(100, Math.max(0, Math.round(num((saved as { setupMinQuality?: unknown }).setupMinQuality, 0)))),
         useScriptExpiry: saved.useScriptExpiry === true,
+        levelTrigger: saved.levelTrigger === true,
         stakePlan: MetaTraderService.sanitizeStakePlan(saved.stakePlan),
         assets: Array.isArray(saved.assets)
           ? (saved.assets as unknown[]).map((a) => String(a).trim().toUpperCase()).filter((a) => a.length > 0)
@@ -842,6 +846,7 @@ export class MetaTraderService {
     if (patch.cooldownSec !== undefined) this.config.cooldownSec = Math.max(0, Math.round(num(patch.cooldownSec, this.config.cooldownSec)))
     if (patch.globalCooldownSec !== undefined) this.config.globalCooldownSec = Math.max(0, Math.round(num(patch.globalCooldownSec, this.config.globalCooldownSec)))
     if (patch.useScriptExpiry !== undefined) this.config.useScriptExpiry = patch.useScriptExpiry === true
+    if (patch.levelTrigger !== undefined) this.config.levelTrigger = patch.levelTrigger === true
     if (patch.scanBatch !== undefined) this.config.scanBatch = Math.min(150, Math.max(10, Math.round(num(patch.scanBatch, this.config.scanBatch ?? MAX_TICK_CANDIDATES))))
     if (patch.correlationGuard !== undefined) this.config.correlationGuard = patch.correlationGuard !== false
     if (patch.poolMode !== undefined) { this.config.poolMode = patch.poolMode === 'setups' ? 'setups' : patch.poolMode === 'best' ? 'best' : 'all'; this.setups.invalidate() }
@@ -1128,13 +1133,16 @@ export class MetaTraderService {
       this.attemptedThisTick.add(asset)
       try {
         const { result, price } = meta.evaluate(id, asset, this.config.tf, { slot: 'meta' })
-        if (result.direction === 'none' || !(price > 0)) continue
+        // a script ERROR (no live ticks yet, no sentiment yet, thin history) or a glitched price is NOT an observation that the signal lapsed: leaving the pair "attempted" would erase its held mark and
+        // the same still-standing signal would then trade as a "fresh" edge the moment the error clears (a duplicate entry)
+        if (!(price > 0) || String(result.notes ?? '').startsWith('script error')) { this.attemptedThisTick.delete(asset); continue }
+        if (result.direction === 'none') continue
         if (this.config.direction !== 'both' && result.direction !== this.config.direction) continue
         if (!finGte(result.confidence, this.config.minConfidence)) continue
         const row = this.rowFrom(asset, result.direction, result.confidence, price, `meta-strategy "${id}": ${result.notes}`)
         if (row) out.push(result.expiryMin !== undefined ? { ...row, expiryMin: result.expiryMin } : row)
       } catch {
-        /* thin history for this pair - try the next */
+        this.attemptedThisTick.delete(asset) // an exception is not an observation (see above)
       }
     }
     return this.rankRows(out)
@@ -1411,7 +1419,7 @@ export class MetaTraderService {
    * `continue`) as `evaluated` instead, so a real lapse is now observable
    * and gets pruned the very next tick. */
   private gateByFreshEdge(rows: MetaTraderRow[]): MetaTraderRow[] {
-    if (!EDGE_GATED_SOURCES.has(this.config.signalSource)) return rows
+    if (this.config.levelTrigger || !EDGE_GATED_SOURCES.has(this.config.signalSource)) return rows
     this.sweepEdge.beginSweep(this.config.signalSource)
     const evaluated = new Set(this.attemptedThisTick)
     const qualifying = new Set<string>()
