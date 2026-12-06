@@ -1365,7 +1365,7 @@ export class MarketDataService {
   async getTickSeries(asset: string): Promise<{ points: { time: number; price: number }[]; dataSource: 'tick' | 'candle' }> {
     if (this.mode === 'live') {
       try {
-        const url = `${this.liveUrl.replace(/\/$/, '')}/tick_stats?asset=${encodeURIComponent(asset)}`
+        const url = `${this.liveUrl.replace(/\/$/, '')}/tick_stats?asset=${encodeURIComponent(asset)}&limit=3000`
         const res = await fetch(url, { signal: AbortSignal.timeout(8_000) })
         const data = (await res.json()) as { ok?: boolean; points?: { time: number; price: number }[] }
         if (data?.ok && Array.isArray(data.points) && data.points.length >= 20) {

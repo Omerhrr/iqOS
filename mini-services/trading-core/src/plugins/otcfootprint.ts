@@ -104,7 +104,7 @@ export class OtcFootprintService {
    * considers real) is also queued for durable archiving, so the archive is
    * never a second, possibly-divergent sample of "what a tick was" from what
    * every tick-aware strategy/indicator reads live. */
-  private record(asset: string, ticks: TickPoint[]): void {
+  private record(asset: string, ticks: TickPoint[], archive = true): void {
     if (!ticks.length) return
     let buf = this.buffers.get(asset)
     if (!buf) {
@@ -118,7 +118,7 @@ export class OtcFootprintService {
       if (last && t.ts <= last.ts) continue // monotonic guard (double events, clock jitter)
       if (last && t.price === last.price) continue // no direction -> not a tick
       buf.push({ ts: t.ts, price: t.price })
-      if (this.store) this.archiveQueue.push({ asset, ts: t.ts, price: t.price })
+      if (this.store && archive) this.archiveQueue.push({ asset, ts: t.ts, price: t.price })
     }
     if (buf.length > OTF_MAX_TICKS) buf.splice(0, buf.length - OTF_MAX_TICKS)
   }
@@ -148,6 +148,16 @@ export class OtcFootprintService {
   private backfill(asset: string): void {
     if (this.backfilled.has(asset)) return
     this.backfilled.add(asset)
+    // durable history first: the sqlite tick archive survives restarts, so a tick chart (and every tick tool) opens with what already happened, not just what arrived since boot
+    if (this.store) {
+      try {
+        const rows = this.store.getTicksArchive(asset, OTF_MAX_TICKS)
+        if (rows.length) {
+          this.record(asset, rows.map((r) => ({ ts: r.ts, price: r.price })), false)
+          this.watermark.set(asset, Math.max(this.watermark.get(asset) ?? 0, rows[rows.length - 1].ts))
+        }
+      } catch { /* archive unreadable - start from live data */ }
+    }
     try {
       const raw = this.market.recentTicks(asset, OTF_MAX_TICKS)
       const now = Date.now()

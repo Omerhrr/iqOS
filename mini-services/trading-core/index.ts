@@ -1667,7 +1667,13 @@ const httpServer = createServer(async (req, res) => {
       if (path === '/ticks') {
         const asset = q.get('asset') ?? market.activeAsset
         const perRaw = Number(q.get('per'))
-        const { points, dataSource } = await market.getTickSeries(asset)
+        // HISTORY: the footprint collector merges the sqlite tick archive (survives restarts) with everything captured since, up to 60k ticks - the same way candles show what already happened.
+        // The sidecar's own buffer only holds the last few thousand, so it stays the fallback for pairs with no collected history yet.
+        let { points, dataSource } = await market.getTickSeries(asset)
+        try {
+          const hist = (await kernel.context().use<OtcFootprintService>('otcFootprint').ensure(asset)).map((x) => ({ time: x.ts / 1000, price: x.price }))
+          if (hist.length >= 20 && (hist.length > points.length || dataSource !== 'tick')) { points = hist; dataSource = 'tick' }
+        } catch { /* collector not loaded - sidecar buffer only */ }
         const r = tickBars(points, { per: Number.isFinite(perRaw) && perRaw >= 2 ? perRaw : undefined, dataSource })
         return json(200, {
           ok: true,
@@ -1679,7 +1685,7 @@ const httpServer = createServer(async (req, res) => {
           timeRule: r.timeRule,
           points: points.length,
           count: r.bars.length,
-          bars: r.bars.slice(-160),
+          bars: r.bars.slice(-(Number(q.get('bars')) > 0 ? Math.min(5000, Number(q.get('bars'))) : 2000)),
           note: r.dataSource === 'candle' ? 'pseudo-ticks = 5s candle closes (no raw tick buffer available) - NOT raw tick data' : 'real broker price changes from the 100ms capture buffer (coalescing bounded by poll rate)',
         })
       }

@@ -290,6 +290,8 @@ export default function OSPage() {
   const [bootLine, setBootLine] = useState(0)
   const [connected, setConnected] = useState(false)
   const [chartType, setChartType] = useState<ChartType>('renko')
+  // every pick the user (or Copilot / a Studio button) makes is remembered, so a refresh reopens the chart type they were on
+  const pickChartType = (c: ChartType) => { setChartType(c); try { localStorage.setItem('iqos.chartType', c) } catch { /* private mode */ } }
   const [pickerOpen, setPickerOpen] = useState(false)
   const [drawPickerOpen, setDrawPickerOpen] = useState(false)
   useEffect(() => { const o = () => setDrawPickerOpen(true); window.addEventListener('msl-open-drawing-library', o); return () => window.removeEventListener('msl-open-drawing-library', o) }, [])
@@ -361,7 +363,7 @@ export default function OSPage() {
       if (d.pane === 'overlay') setActiveOverlays((prev) => [...prev.filter((o) => o.id !== d.id), { id: d.id }])
       else setActiveSubs((prev) => (prev.some((o) => o.id === d.id) ? prev : [...prev, { id: d.id }]))
     }
-    const ct = (e: Event) => { const d = (e as CustomEvent).detail as { id: string }; if (d?.id) setChartType(d.id as ChartType) }
+    const ct = (e: Event) => { const d = (e as CustomEvent).detail as { id: string }; if (d?.id) pickChartType(d.id as ChartType) }
     window.addEventListener('msl-indicators-changed', reloadReg)
     window.addEventListener('msl-add-indicator', add)
     window.addEventListener('msl-set-chart-type', ct)
@@ -1520,7 +1522,8 @@ export default function OSPage() {
       const savedAsset = localStorage.getItem('iqos.asset')
       const savedTf = localStorage.getItem('iqos.tf.v2') as Timeframe | null
       // Settings > Chart: the chart type to open with (a custom MSL type only if it still exists in the kernel)
-      const dct = localStorage.getItem('iqos.defaultChartType')
+      // the last chart type picked wins; Settings > Chart's default is only the very first open
+      const dct = localStorage.getItem('iqos.chartType') || localStorage.getItem('iqos.defaultChartType')
       if (dct) {
         if (dct.startsWith('mslc_')) void osGet<{ ok: boolean; chartTypes: { id: string }[] }>('/msl_chart_types').then((d) => { if (d.ok && d.chartTypes.some((c) => c.id === dct)) setChartType(dct as ChartType) }).catch(() => {})
         else if (CHART_TYPES.some((c) => c.id === dct)) setChartType(dct as ChartType)
@@ -1606,7 +1609,7 @@ export default function OSPage() {
           // normalize + whitelist: the copilot can send aliases ('heikin-ashi',
           // 'p&f', 'point-and-figure'...) and an unknown id would otherwise
           // fall through ChartPanel's branches into the baseline chart
-          if (typeof args?.chartType === 'string' && /^mslc_[a-z0-9_]{1,40}$/.test(args.chartType)) { setChartType(args.chartType as ChartType); break }
+          if (typeof args?.chartType === 'string' && /^mslc_[a-z0-9_]{1,40}$/.test(args.chartType)) { pickChartType(args.chartType as ChartType); break }
           if (typeof args?.chartType === 'string') {
             const raw = args.chartType.toLowerCase().replace(/[^a-z0-9]/g, '')
             const map: Record<string, ChartType> = {
@@ -1648,7 +1651,7 @@ export default function OSPage() {
               expiryradar: 'expiryRadar', expiryhorizonradar: 'expiryRadar',
               expirysurface: 'expirySurface', expiryprobabilitysurface: 'expirySurface',
             }
-            setChartType(map[raw] ?? 'candles')
+            pickChartType(map[raw] ?? 'candles')
           }
           break
         }
@@ -1824,7 +1827,7 @@ export default function OSPage() {
         mode={osMode}
         onSelectAsset={handleSelectAsset}
         onSelectTf={setTf}
-        onChartTypeChange={setChartType}
+        onChartTypeChange={pickChartType}
         onOpenPicker={() => setPickerOpen(true)}
         onOpenDrawingPicker={() => setDrawPickerOpen(true)}
         onModeChanged={(m) => {

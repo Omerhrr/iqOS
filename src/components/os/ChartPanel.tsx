@@ -25,7 +25,7 @@ import {
   type UTCTimestamp,
 } from 'lightweight-charts'
 import type { AnalysisResult, Candle, ChartType, ExpirySurfaceResponse, IndicatorSeries, IvHvResponse, NextExpiryPrediction, OtcFootprintResult, OutcomeMemoryResponse, Position, PulseBarRow, PulseBarsResponse, TickBarRow, TickFootprintResult, TicksResponse, Timeframe } from '@/lib/os/client'
-import { registerSyncChart } from '@/lib/os/chartSync'
+import { registerSyncChart, syncNow } from '@/lib/os/chartSync'
 import { ANCHOR_PRESETS, computeAnchorDiff, type AnchorBar } from '@/lib/os/anchordiff'
 import DrawingLayer from './DrawingLayer'
 import PlanOverlay, { type PlanResp } from './PlanOverlay'
@@ -1702,6 +1702,15 @@ export default function ChartPanel({
     applyBaseValue()
     vol.setData(displayCandles.map(volBarFor))
     renderStateRef.current = { len: displayCandles.length, lastTime: last.time }
+    // first paint of this chart / chart-type / asset switch: park the newest bar at the SHIFT line (never against the price axis), whatever the chart type. Later refreshes never touch the window.
+    if (!prev) {
+      try {
+        const ts = chartRef.current?.timeScale()
+        ts?.applyOptions({ rightOffset: CHART_SHIFT_BARS })
+        ts?.scrollToRealTime()
+        if (chartRef.current) syncNow(chartRef.current)
+      } catch { /* chart is being torn down */ }
+    }
   }, [displayCandles, chartType])
 
   // ---------- yesterday-echo click-through ----------
@@ -3336,6 +3345,7 @@ export default function ChartPanel({
     chartRef.current?.timeScale().fitContent()
     chartRef.current?.timeScale().applyOptions({ rightOffset: CHART_SHIFT_BARS })
     chartRef.current?.timeScale().scrollToRealTime()
+    if (chartRef.current) syncNow(chartRef.current)
   }
 
   return (
