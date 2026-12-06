@@ -1192,6 +1192,9 @@ export default function ChartPanel({
   const [expirySurfaceState, setExpirySurfaceState] = useState<ExpirySurfaceResponse | null>(null)
   const [liveExpiryState, setLiveExpiryState] = useState<NextExpiryPrediction | null>(null)
   const customCanvasRef = useRef<HTMLCanvasElement | null>(null)
+  // footprint-family canvases: columns scrolled back from the newest bar (wheel / drag pans the history)
+  const [footPan, setFootPan] = useState(0)
+  const footPanMax = useRef(0)
   // IV/HV pane line series (created only when chartType === 'ivhv')
   const hvLineRef = useRef<ISeriesApi<'Line'> | null>(null)
   const springBaselineRef = useRef<ISeriesApi<'Line'> | null>(null)
@@ -1777,6 +1780,13 @@ export default function ChartPanel({
     const parent = canvas.parentElement
     if (!parent) return
 
+    // newest-anchored window of `n` columns, scrolled back by footPan (clamped so the oldest column is the limit)
+    const panCols = <T,>(arr: T[], n: number): T[] => {
+      const maxPan = Math.max(0, arr.length - n)
+      footPanMax.current = maxPan
+      const end = arr.length - Math.min(footPan, maxPan)
+      return arr.slice(Math.max(0, end - n), end)
+    }
     const draw = () => {
       const dpr = window.devicePixelRatio || 1
       const W = parent.clientWidth
@@ -1793,7 +1803,7 @@ export default function ChartPanel({
       ctx.font = '10px var(--font-geist-mono), monospace'
 
       if (chartType === 'footprint') {
-        const clusters = footprintClusters(candles.slice(-160)).slice(-Math.max(6, Math.floor((W - 70) / 58)))
+        const clusters = panCols(footprintClusters(candles.slice(-400)), Math.max(6, Math.floor((W - 70) / 58)))
         if (!clusters.length) return
         const lows = clusters.map((c) => c.low)
         const highs = clusters.map((c) => c.high)
@@ -1854,7 +1864,7 @@ export default function ChartPanel({
         }
         const colW = 64
         const maxCols = Math.max(3, Math.floor((W - 24) / colW))
-        const vis = buckets.slice(-maxCols)
+        const vis = panCols(buckets, maxCols)
         const allRows = vis.flatMap((b) => b.rows)
         const pLo = allRows.length ? Math.min(...allRows.map((r) => r.price)) : Math.min(...vis.map((b) => b.low))
         const pHi = allRows.length ? Math.max(...allRows.map((r) => r.price)) : Math.max(...vis.map((b) => b.high))
@@ -1958,7 +1968,7 @@ export default function ChartPanel({
         }
         const colW = 64
         const maxCols = Math.max(3, Math.floor((W - 24) / colW))
-        const vis = visible.slice(-maxCols)
+        const vis = panCols(visible, maxCols)
         const allRows = vis.flatMap((c) => c.rows)
         const pLo = Math.min(...allRows.map((r) => r.priceLow), ...vis.map((c) => c.low))
         const pHi = Math.max(...allRows.map((r) => r.priceHigh), ...vis.map((c) => c.high))
@@ -2166,7 +2176,7 @@ export default function ChartPanel({
         }
         const colW = 26
         const maxCols = Math.max(4, Math.floor((W - 16) / colW))
-        const vis = bars.slice(-maxCols)
+        const vis = panCols(bars, maxCols)
         const maxDisp = Math.max(...vis.map((b) => Math.abs(b.displacement)), 1e-9)
         const maxTicks = Math.max(...vis.map((b) => b.tickCount), 1)
         const midY = H / 2
@@ -2440,7 +2450,8 @@ export default function ChartPanel({
     // keyed on closedBarSignature, not raw `candles` (see its own doc
     // comment above) - `candles` is still read fresh via closure when this
     // DOES run, just not used to decide whether it reruns.
-  }, [chartType, closedBarSignature, digitsTicker, otcState, tickFpState, pulseState, tf, expirySurfaceState, liveExpiryState])
+  }, [chartType, closedBarSignature, digitsTicker, otcState, tickFpState, pulseState, tf, expirySurfaceState, liveExpiryState, footPan])
+  useEffect(() => { setFootPan(0) }, [chartType, digitsTicker, tf])
 
   // live precision sync: asset switch or a quote crossing a magnitude band
   useEffect(() => {
@@ -3846,7 +3857,32 @@ export default function ChartPanel({
       <PlanOverlay open={showPlan} chartRef={chartRef} seriesRef={priceSeriesRef} host={hostEl} bars={candles} asset={digitsTicker} tf={tf ?? '5m'} tfSeconds={TIMEFRAME_SECONDS[tf ?? '1m'] ?? 60} onPlan={setPlanData} />
       <DrawingLayer open={showDraw} chartRef={chartRef} seriesRef={priceSeriesRef} host={hostEl} bars={candles} asset={digitsTicker} tfSeconds={TIMEFRAME_SECONDS[tf ?? '1m'] ?? 60} armTool={armTool} />
       {(chartType === 'footprint' || chartType === 'tpo' || chartType === 'otcfootprint' || chartType === 'tickfootprint' || chartType === 'volumeprofile' || chartType === 'deltaprofile' || chartType === 'pulse' || chartType === 'expiryRadar' || chartType === 'expirySurface') && (
-        <div className="absolute inset-x-0 bottom-[30px] top-0 z-[5] bg-[#0b111c]">
+        <div
+          className={`absolute inset-x-0 bottom-[30px] top-0 z-[5] bg-[#0b111c] ${chartType === 'footprint' || chartType === 'otcfootprint' || chartType === 'tickfootprint' || chartType === 'pulse' ? 'cursor-grab touch-none' : ''}`}
+          onWheel={(e) => {
+            if (!(chartType === 'footprint' || chartType === 'otcfootprint' || chartType === 'tickfootprint' || chartType === 'pulse')) return
+            const d = Math.abs(e.deltaX) > Math.abs(e.deltaY) ? e.deltaX : e.deltaY
+            const step = Math.max(1, Math.round(Math.abs(d) / 40))
+            setFootPan((p) => Math.max(0, Math.min(footPanMax.current, p + (d > 0 ? -step : step))))
+          }}
+          onPointerDown={(e) => {
+            if (!(chartType === 'footprint' || chartType === 'otcfootprint' || chartType === 'tickfootprint' || chartType === 'pulse')) return
+            const el = e.currentTarget
+            try { el.setPointerCapture(e.pointerId) } catch { /* capture is best-effort */ }
+            let lastX = e.clientX
+            let acc = 0
+            const colPx = chartType === 'pulse' ? 26 : 64
+            const move = (ev: PointerEvent) => {
+              acc += ev.clientX - lastX
+              lastX = ev.clientX
+              const cols = Math.trunc(acc / colPx)
+              if (cols) { acc -= cols * colPx; setFootPan((p) => Math.max(0, Math.min(footPanMax.current, p + cols))) }
+            }
+            const up = () => { el.removeEventListener('pointermove', move); el.removeEventListener('pointerup', up); el.removeEventListener('pointercancel', up) }
+            el.addEventListener('pointermove', move); el.addEventListener('pointerup', up); el.addEventListener('pointercancel', up)
+          }}
+          onDoubleClick={() => setFootPan(0)}
+        >
           <canvas ref={customCanvasRef} className="block h-full w-full" />
         </div>
       )}
