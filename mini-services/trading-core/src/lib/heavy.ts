@@ -79,4 +79,30 @@ export async function runHeavy<T>(o: { label: string; fn: string; args: unknown[
     try { return o.inline() } finally { clearBudget() }
   })
 }
-export function heavyStats() { return { inline: mainGate.stats, workers: workerGate.stats, spawned: slots.length, mainBudgetMs: MAIN_BUDGET_MS, workerBudgetMs: WORKER_BUDGET_MS } }
+// ---------------- scan worker: ONE dedicated thread for the screener sweeps (kept apart from the backtest pool so a long optimisation never starves the scans, and a 566-pair sweep never freezes the kernel)
+let scanSlot: Slot | null = null
+const scanGate = new Gate(1, 2, 'scan worker')
+function scanSlotGet(): Slot {
+  if (scanSlot) return scanSlot
+  const s = spawn()
+  slots.splice(slots.indexOf(s), 1) // not part of the backtest pool
+  scanSlot = s
+  const prevErr = s.w.onerror
+  s.w.onerror = (e: ErrorEvent) => { scanSlot = null; try { (prevErr as any)?.call(s.w, e) } catch { /* retired */ } }
+  return s
+}
+/** run a pure scoring job (`scanSnapshots` / `confluenceBatch`) on the scan worker. Rejects BusyError when two batches are already waiting (caller requeues), other errors -> caller scores inline. */
+export function runScan<T>(fn: string, args: unknown[], budgetMs = 20_000): Promise<T> {
+  return scanGate.run(async () => {
+    const slot = scanSlotGet()
+    const id = ++seq
+    try {
+      return await new Promise<T>((resolve, reject) => {
+        const timer = setTimeout(() => { if (scanSlot === slot) scanSlot = null; retire(slot, new BudgetError('scan worker timed out')) }, budgetMs + 8_000)
+        slot.pending.set(id, { resolve: resolve as (v: unknown) => void, reject, timer })
+        slot.w.postMessage({ id, fn, args, budgetMs })
+      })
+    } catch (err) { if (!slot.w || !slots.includes(slot)) scanSlot = scanSlot === slot ? null : scanSlot; throw err }
+  })
+}
+export function heavyStats() { return { scan: scanGate.stats, inline: mainGate.stats, workers: workerGate.stats, spawned: slots.length, mainBudgetMs: MAIN_BUDGET_MS, workerBudgetMs: WORKER_BUDGET_MS } }

@@ -36,6 +36,7 @@
 // codebase. Best-effort: a store write failure must never break the live
 // feed (same reasoning market-data.ts's flushArchive() states for candles).
 
+import { dbWriterFor, type DbWriter } from '../lib/dbwriter'
 import type { KernelContext, Plugin } from '../kernel'
 import { mkdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
@@ -44,9 +45,11 @@ import type { Store } from '../store'
 import { buildFootprint, registerTickProvider, type FootprintResult, type TickPoint } from '../analytics/otcfootprint'
 
 const OTF_MAX_TICKS = 60_000 // per asset (~16h at the sim engine's 1s cadence)
+const RECENT_TICKS = 6_000 // what ticksFor() hands to the live consumers (omni loop, tick.*, pulse bars, desks): they run every second, so they get a bounded window; historyFor() has the rest
+const ARCHIVE_LOAD = 20_000 // ticks reloaded from the sqlite archive the first time a pair is touched (read on the db worker)
 const LIVE_PULL_MS = 8_000 // sidecar /tick_stats merge cadence
 const LIVE_PULL_MIN_MS = 5_000 // on-demand throttle (footprint() awaits a fresh pull)
-const PULL_ASSETS_CAP = 24 // active + collect list + enabled-bot watchlist assets per sweep
+const PULL_ASSETS_CAP = 20 // active + collect list + enabled-bot watchlist assets per sweep
 const COLLECT_KEEP_MS = 14 * 86_400_000 // a pair stays on the always-collect list this long after it was last opened
 const COLLECT_MAX = 16
 const TICK_ARCHIVE_FLUSH_MS = 5_000 // batched write cadence (matches market-data.ts's ARCHIVE_FLUSH_MS)
@@ -59,6 +62,8 @@ export class OtcFootprintService {
   private store: Store | null = null
   private buffers = new Map<string, TickPoint[]>()
   private backfilled = new Set<string>()
+  private archiveLoads = new Map<string, Promise<void>>()
+  private dbw: DbWriter | null = null
   private watermark = new Map<string, number>() // live-pull ts (ms) per asset
   private lastPull = new Map<string, number>()
   private pulling = new Set<string>()
@@ -109,6 +114,7 @@ export class OtcFootprintService {
     this.archiveTimer = null
     this.saveCollect()
     this.flushTickArchive() // final write-back, same reasoning market-data.ts's stop() states for candles
+    this.dbw?.drain(2000).catch(() => {})
   }
 
   /** Append ticks, capped, order-preserving. Consecutive same-price prints
@@ -138,18 +144,34 @@ export class OtcFootprintService {
 
   /** Write-behind: flush queued real ticks to the sqlite archive (batched),
    * same shape as market-data.ts's flushArchive() for candles. */
+  private dbwOf(): DbWriter | null {
+    if (!this.store) return null
+    if (!this.dbw || !this.dbw.alive) this.dbw = dbWriterFor(this.store.path)
+    return this.dbw
+  }
+
+  /** merge archived rows UNDER whatever live ticks are already buffered */
+  private mergeArchive(asset: string, rows: { ts: number; price: number }[]): void {
+    if (!rows.length) return
+    const cur = this.buffers.get(asset) ?? []
+    const firstCur = cur.length ? cur[0].ts : Infinity
+    const older = rows.filter((r) => Number.isFinite(r.ts) && Number.isFinite(r.price) && r.ts < firstCur).map((r) => ({ ts: r.ts, price: r.price }))
+    if (older.length) this.buffers.set(asset, older.concat(cur))
+    this.watermark.set(asset, Math.max(this.watermark.get(asset) ?? 0, rows[rows.length - 1].ts))
+  }
+
   private flushTickArchive(): void {
     if (!this.store || !this.archiveQueue.length) return
     const batch = this.archiveQueue.splice(0, this.archiveQueue.length)
     try {
-      this.store.saveTicks(batch)
+      if (!this.dbwOf()?.saveTicks(batch)) this.store.saveTicks(batch)
     } catch {
       // archive write failure must never break the live tick feed
     }
     this.archiveFlushCount += 1
     if (this.archiveFlushCount % TICK_ARCHIVE_PRUNE_FLUSHES === 0) {
       try {
-        this.store.pruneTicksArchive(TICK_ARCHIVE_CAP)
+        if (!this.dbwOf()?.pruneTicks(TICK_ARCHIVE_CAP)) this.store.pruneTicksArchive(TICK_ARCHIVE_CAP)
       } catch {
         // pruning is best-effort
       }
@@ -163,13 +185,16 @@ export class OtcFootprintService {
     this.backfilled.add(asset)
     // durable history first: the sqlite tick archive survives restarts, so a tick chart (and every tick tool) opens with what already happened, not just what arrived since boot
     if (this.store) {
-      try {
-        const rows = this.store.getTicksArchive(asset, OTF_MAX_TICKS)
-        if (rows.length) {
-          this.record(asset, rows.map((r) => ({ ts: r.ts, price: r.price })), false)
-          this.watermark.set(asset, Math.max(this.watermark.get(asset) ?? 0, rows[rows.length - 1].ts))
-        }
-      } catch { /* archive unreadable - start from live data */ }
+      const w = this.dbwOf()
+      if (w) {
+        // worker thread: the history arrives a moment later and is merged UNDER the live ticks (never blocks the main loop)
+        const store = this.store
+        this.archiveLoads.set(asset, w.getTicks(asset, ARCHIVE_LOAD).then((rows) => this.mergeArchive(asset, rows)).catch(() => {
+          try { this.mergeArchive(asset, store.getTicksArchive(asset, ARCHIVE_LOAD)) } catch { /* archive unreadable */ }
+        }).finally(() => { this.archiveLoads.delete(asset) }))
+      } else {
+        try { this.mergeArchive(asset, this.store.getTicksArchive(asset, ARCHIVE_LOAD)) } catch { /* archive unreadable - start from live data */ }
+      }
     }
     try {
       const raw = this.market.recentTicks(asset, OTF_MAX_TICKS)
@@ -187,7 +212,15 @@ export class OtcFootprintService {
   /** Sync provider target (builtin strategies, lab otcv* series). */
   ticksFor(asset: string): TickPoint[] {
     this.backfill(asset)
-    return this.buffers.get(asset) ?? []
+    const b = this.buffers.get(asset) ?? []
+    return b.length > RECENT_TICKS ? b.slice(-RECENT_TICKS) : b
+  }
+
+  /** the long history (archive + everything since): only for surfaces that draw it (tick chart, tick footprint) - never for per-second consumers */
+  historyFor(asset: string, n = OTF_MAX_TICKS): TickPoint[] {
+    this.backfill(asset)
+    const b = this.buffers.get(asset) ?? []
+    return b.length > n ? b.slice(-n) : b
   }
 
   /** Merge the sidecar's latest 100ms-captured prints for one asset. Ignores
@@ -315,12 +348,13 @@ export class OtcFootprintService {
   }
 
   /** IQ Option tab: keep this asset's ticks flowing for the next 2 minutes (sweeps skip it otherwise) and, live, merge once now so the tab is not stale. */
-  async ensure(asset: string): Promise<TickPoint[]> {
+  async ensure(asset: string, full = false): Promise<TickPoint[]> {
     const a = String(asset ?? '').toUpperCase() || this.market.activeAsset
     this.tabWatch.set(a, Date.now() + 120_000)
     this.noteCollect(a)
     if (this.market.mode === 'live' && Date.now() - (this.lastPull.get(a) ?? 0) > 1500) await this.pullLive(a)
-    return this.ticksFor(a)
+    if (full) { this.backfill(a); await this.archiveLoads.get(a) }
+    return full ? this.historyFor(a) : this.ticksFor(a)
   }
   coverage(asset: string): { from: number; losses: { from: number; to: number }[] } {
     return { from: this.coverFrom.get(asset) ?? Date.now(), losses: this.losses.get(asset) ?? [] }

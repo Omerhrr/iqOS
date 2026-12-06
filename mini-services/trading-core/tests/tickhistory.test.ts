@@ -24,3 +24,16 @@ test('collect list: opened pairs are remembered, capped, droppable', () => {
   expect(svc.dropCollect('P19')).toBe(true)
   expect(svc.collectList().some((x: any) => x.asset === 'P19')).toBe(false)
 })
+test('live consumers get a bounded window; history is merged under live ticks, not dropped', () => {
+  const svc: any = new OtcFootprintService()
+  const T0 = 1_700_000_000_000
+  const rows = Array.from({ length: 15000 }, (_, i) => ({ ts: T0 + i * 1000, price: 1 + (i % 7) * 1e-5 + i * 1e-8 }))
+  svc.market = { mode: 'live', activeAsset: 'EURUSD', recentTicks: () => [] }
+  svc.store = { getTicksArchive: (a: string, n: number) => rows.slice(-n) }
+  svc.ctx = { log() {} }
+  // a live tick lands BEFORE anyone asked for the history (the sweep does this)
+  svc.record('EURUSD', [{ ts: T0 + 20_000_000, price: 3 }])
+  expect(svc.ticksFor('EURUSD').length).toBe(6000)
+  expect(svc.historyFor('EURUSD').length).toBe(15001)
+  expect(svc.historyFor('EURUSD')[15000].price).toBe(3)
+})

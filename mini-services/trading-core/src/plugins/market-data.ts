@@ -15,6 +15,7 @@ import type { Plugin } from '../kernel'
 import { gaussLike } from './random'
 import { UNIVERSE, getInstrument, isInstrumentOpen, registerDynamicInstrument } from '../universe'
 import type { Store } from '../store'
+import { dbWriterFor, type DbWriter } from '../lib/dbwriter'
 import { decimalsOf, realDecimals, simTimes } from '../analytics/simfilter'
 
 const HISTORY_CANDLES = 760
@@ -128,6 +129,7 @@ export class MarketDataService {
   private glitchDrops = 0
   private lastGlitchLogTs = 0
   private store: Store | null = null
+  private dbw: DbWriter | null = null
   private archiveQueue: { asset: string; tf: string; time: number; open: number; high: number; low: number; close: number; volume: number }[] = []
   private flushCount = 0
   activeAsset = 'EURUSD'
@@ -571,6 +573,14 @@ export class MarketDataService {
     if (this.liveTimer) clearInterval(this.liveTimer)
     if (this.flushTimer) clearInterval(this.flushTimer)
     this.flushArchive() // final write-back
+    this.dbw?.drain(2000).catch(() => {})
+  }
+
+  /** the archive worker (own thread + connection) when available; null -> inline writes on the main thread */
+  private dbwOf(): DbWriter | null {
+    if (!this.store) return null
+    if (!this.dbw || !this.dbw.alive) this.dbw = dbWriterFor(this.store.path)
+    return this.dbw
   }
 
   /** Write-behind: flush queued closed candles to the sqlite archive (batched). */
@@ -578,14 +588,14 @@ export class MarketDataService {
     if (!this.store || !this.archiveQueue.length) return
     const batch = this.archiveQueue.splice(0, this.archiveQueue.length)
     try {
-      this.store.saveCandles(batch)
+      if (!this.dbwOf()?.saveCandles(batch)) this.store.saveCandles(batch)
     } catch {
       // archive write failure must never break the feed
     }
     this.flushCount += 1
     if (this.flushCount % ARCHIVE_PRUNE_FLUSHES === 0) {
       try {
-        this.store.pruneArchive(ARCHIVE_CAP)
+        if (!this.dbwOf()?.pruneCandles(ARCHIVE_CAP)) this.store.pruneArchive(ARCHIVE_CAP)
       } catch {
         // pruning is best-effort
       }
@@ -1365,7 +1375,7 @@ export class MarketDataService {
   async getTickSeries(asset: string): Promise<{ points: { time: number; price: number }[]; dataSource: 'tick' | 'candle' }> {
     if (this.mode === 'live') {
       try {
-        const url = `${this.liveUrl.replace(/\/$/, '')}/tick_stats?asset=${encodeURIComponent(asset)}&limit=3000`
+        const url = `${this.liveUrl.replace(/\/$/, '')}/tick_stats?asset=${encodeURIComponent(asset)}`
         const res = await fetch(url, { signal: AbortSignal.timeout(8_000) })
         const data = (await res.json()) as { ok?: boolean; points?: { time: number; price: number }[] }
         if (data?.ok && Array.isArray(data.points) && data.points.length >= 20) {

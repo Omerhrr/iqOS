@@ -17,6 +17,7 @@ import type { KernelContext, Plugin } from '../kernel'
 import type { MarketDataService } from './market-data'
 import { confluenceSignalOnly } from '../analytics/engine'
 import { searchInstruments } from '../universe'
+import { runScan, BusyError } from '../lib/heavy'
 
 /** One pair's full Confluence Signal read - everything the single-asset panel
  * shows (meter + factor votes), plus the metadata needed to list/sort/click it. */
@@ -148,9 +149,11 @@ export class Screener2Service {
     this.timer = setTimeout(() => {
       const t = Date.now()
       const lag = Number((globalThis as { __kernelLagMs?: number }).__kernelLagMs ?? 0)
-      if (lag < 400) { try { this.pump() } catch { /* pump never throws out of the loop */ } }
-      const work = Date.now() - t
-      this.scheduleNext(Math.min(30_000, Math.max(1_200, work * 3, lag > 400 ? 4_000 : 0)))
+      const done = () => {
+        const work = Date.now() - t
+        this.scheduleNext(Math.min(30_000, Math.max(1_200, work * 3, lag > 400 ? 4_000 : 0)))
+      }
+      if (lag < 400) void this.pump().catch(() => { /* pump never throws out of the loop */ }).finally(done); else done()
     }, delayMs)
   }
 
@@ -169,7 +172,7 @@ export class Screener2Service {
     this.sweeping = true
   }
 
-  private pump(): void {
+  private async pump(): Promise<void> {
     if (this.sweeping && this.queue.length === 0) {
       this.sweeping = false
       this.ctx.log('screener2', `sweep complete - ${this.rows.size} pairs scored (queue drain ${this.lastSweepMs}ms)`)
@@ -180,23 +183,44 @@ export class Screener2Service {
       return
     }
     const batch = this.queue.splice(0, this.config.batch)
+    // candles are read here (cheap, needs live services); the heavy indicator maths runs on the scan worker thread, so the kernel keeps answering sockets during a sweep
+    const items: { asset: string; tf: Timeframe; candles: ReturnType<MarketDataService['getCandles']> }[] = []
     for (const { asset, tf } of batch) {
       try {
-        this.scorePair(asset, tf)
+        const candles = this.market.getCandlesDeep(asset, tf, DEEP_CANDLES, true)
+        if (candles.length >= this.config.minCandles) items.push({ asset, tf, candles })
+      } catch {
+        // closed market / unknown pair - dropped, next sweep retries
+      }
+    }
+    if (!items.length) return
+    let out: ({ snap?: unknown; error?: string })[] | null = null
+    try {
+      out = await runScan<({ snap?: unknown; error?: string })[]>('confluenceBatch', [items])
+    } catch (err) {
+      if (err instanceof BusyError) { this.queue.unshift(...items.map((i) => ({ asset: i.asset, tf: i.tf }))); return } // worker busy: try these again next tick
+      out = null // worker unavailable -> score inline below (never stop scanning)
+    }
+    for (let i = 0; i < items.length; i++) {
+      try {
+        const r = out?.[i]
+        if (r && r.error) continue // thin / garbage pair - next sweep retries
+        this.scorePair(items[i].asset, items[i].tf, r?.snap ? { candles: items[i].candles, snap: r.snap } : undefined)
       } catch {
         // thin history / closed market - drop silently, next sweep retries
       }
+      if (!out && i % 4 === 3) await new Promise<void>((res) => setImmediate(res)) // inline fallback: yield between pairs
     }
   }
 
   /** Score one pair with confluenceSignalOnly on the panel's own deep candle
    * read - the row IS the panel's CompositeSignal, nothing derived/renamed. */
-  private scorePair(asset: string, tf: Timeframe): ConfluenceRow {
+  private scorePair(asset: string, tf: Timeframe, pre?: { candles: unknown[]; snap: unknown }): ConfluenceRow {
     // Task 59 (P1): closedOnly - same forming-bar fix as AnalyticsService;
     // the panel's rows must equal what the backtest engine would score.
-    const candles = this.market.getCandlesDeep(asset, tf, DEEP_CANDLES, true)
+    const candles = pre ? (pre.candles as ReturnType<MarketDataService['getCandlesDeep']>) : this.market.getCandlesDeep(asset, tf, DEEP_CANDLES, true)
     if (candles.length < this.config.minCandles) throw new Error(`thin history ${asset} ${tf}`)
-    const sig = confluenceSignalOnly(candles, asset, tf)
+    const sig = pre ? (pre.snap as ReturnType<typeof confluenceSignalOnly>) : confluenceSignalOnly(candles, asset, tf)
     // Layer-2 NaN hardening (see screener.ts scorePair): the deep read rescues
     // the indicator arrays but a glitched tail candle still leaves sig.price
     // (and anything derived from it) non-finite while score/confidence stay

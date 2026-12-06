@@ -1678,7 +1678,7 @@ const httpServer = createServer(async (req, res) => {
         // The sidecar's own buffer only holds the last few thousand, so it stays the fallback for pairs with no collected history yet.
         let { points, dataSource } = await market.getTickSeries(asset)
         try {
-          const hist = (await kernel.context().use<OtcFootprintService>('otcFootprint').ensure(asset)).map((x) => ({ time: x.ts / 1000, price: x.price }))
+          const hist = (await kernel.context().use<OtcFootprintService>('otcFootprint').ensure(asset, true)).map((x) => ({ time: x.ts / 1000, price: x.price }))
           if (hist.length >= 20 && (hist.length > points.length || dataSource !== 'tick')) { points = hist; dataSource = 'tick' }
         } catch { /* collector not loaded - sidecar buffer only */ }
         const r = tickBars(points, { per: Number.isFinite(perRaw) && perRaw >= 2 ? perRaw : undefined, dataSource })
@@ -3185,7 +3185,13 @@ const httpServer = createServer(async (req, res) => {
         try {
           const fp = kernel.context().use<OtcFootprintService>('otcFootprint')
           const asset = String(q.get('asset') ?? market.activeAsset)
-          const ticks = await fp.ensure(asset)
+          // the footprint draws history: only the ticks of the window being drawn are handed to the engine (bounded work, whatever the archive holds)
+          const winBuckets = Math.max(2, Math.min(240, Math.round(Number(q.get('maxBuckets')) || 30)))
+          const winSec = Math.max(1, Math.min(3600, Math.round(Number(q.get('bucketSec')) || 60)))
+          const wantFull = path === '/tick_footprint'
+          const allTicks = await fp.ensure(asset, wantFull)
+          const cut = Date.now() - (winBuckets + 2) * winSec * 1000
+          const ticks = wantFull ? allTicks.filter((x) => x.ts >= cut) : allTicks
           const live = market.mode === 'live'
           const dataSource = live ? 'iq-quotes' : ticks.length ? 'sim-tick-1s' : 'no-ticks-yet'
           const cadenceMs = medianTickGapMs(ticks)

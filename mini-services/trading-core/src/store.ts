@@ -9,10 +9,15 @@ import type { AlertRule } from './plugins/alert-rules'
 
 export class Store {
   private db: Database
+  /** the sqlite file (the archive worker opens its own connection to it) */
+  readonly path: string
 
   constructor(path: string) {
+    this.path = path
     this.db = new Database(path, { create: true })
     this.db.run('PRAGMA journal_mode = WAL;')
+    // the archive worker writes through its own connection: wait (briefly) for its short write locks instead of failing with SQLITE_BUSY
+    this.db.run('PRAGMA busy_timeout = 5000;')
     this.migrate()
     this.seedAccount()
   }

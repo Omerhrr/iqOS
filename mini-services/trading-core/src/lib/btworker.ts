@@ -1,5 +1,6 @@
 // IQAIR//OS - worker thread that runs the pure research engines off the kernel's main thread (see heavy.ts).
 import { gridSearch, walkForward, sweepAssets } from '../strategies/optimize'
+import { scanSnapshot, confluenceSignalOnly } from '../analytics/engine'
 import { backtestMslScript } from '../analytics/mslbacktest'
 import { setBudget, clearBudget, BudgetError } from './budget'
 
@@ -13,7 +14,11 @@ ctx.onmessage = (e: MessageEvent) => {
     if (fn === 'gridSearch') result = (gridSearch as any)(...args)
     else if (fn === 'walkForward') result = (walkForward as any)(...args)
     else if (fn === 'mslBacktest') result = (backtestMslScript as any)(...args)
-    else if (fn === 'sweepAssets') {
+    else if (fn === 'scanSnapshots' || fn === 'confluenceBatch') {
+      // screener batches: [{asset, tf, candles}] -> [{snap} | {error}] per item (one bad pair never fails the batch)
+      const f = fn === 'scanSnapshots' ? scanSnapshot : confluenceSignalOnly
+      result = (args[0] as { asset: string; tf: any; candles: any[] }[]).map((it) => { try { return { snap: (f as any)(it.candles, it.asset, it.tf) } } catch (e) { return { error: e instanceof Error ? e.message : String(e) } } })
+    } else if (fn === 'sweepAssets') {
       // callbacks can not cross the thread boundary: the main thread sends the candles / provenance already looked up
       const [pool, candlesBy, tf, opts, provBy] = args
       result = sweepAssets(pool, (a: string) => { const c = candlesBy[a]; if (!c) throw new Error('no candles for ' + a); return c }, tf, { ...opts, provenance: provBy ? (t: string) => provBy[t] ?? null : undefined })

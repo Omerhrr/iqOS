@@ -11,6 +11,7 @@ import type { KernelContext, Plugin } from '../kernel'
 import type { MarketDataService } from './market-data'
 import { scanSnapshot } from '../analytics/engine'
 import { searchInstruments } from '../universe'
+import { runScan, BusyError } from '../lib/heavy'
 
 export interface ScreenRow {
   asset: string
@@ -149,9 +150,11 @@ export class ScreenerService {
     this.timer = setTimeout(() => {
       const t = Date.now()
       const lag = Number((globalThis as { __kernelLagMs?: number }).__kernelLagMs ?? 0)
-      if (lag < 400) { try { this.pump() } catch { /* pump never throws out of the loop */ } }
-      const work = Date.now() - t
-      this.scheduleNext(Math.min(30_000, Math.max(1_200, work * 3, lag > 400 ? 4_000 : 0)))
+      const done = () => {
+        const work = Date.now() - t
+        this.scheduleNext(Math.min(30_000, Math.max(1_200, work * 3, lag > 400 ? 4_000 : 0)))
+      }
+      if (lag < 400) void this.pump().catch(() => { /* pump never throws out of the loop */ }).finally(done); else done()
     }, delayMs)
   }
 
@@ -171,7 +174,7 @@ export class ScreenerService {
     this.sweeping = true
   }
 
-  private pump(): void {
+  private async pump(): Promise<void> {
     if (this.sweeping && this.queue.length === 0) {
       this.sweeping = false
       this.ctx.log('screener', `sweep complete - ${this.rows.size} pairs scored (queue drain ${this.lastSweepMs}ms)`)
@@ -182,17 +185,38 @@ export class ScreenerService {
       return
     }
     const batch = this.queue.splice(0, this.config.batch)
+    // candles are read here (cheap, needs live services); the heavy indicator maths runs on the scan worker thread, so the kernel keeps answering sockets during a sweep
+    const items: { asset: string; tf: Timeframe; candles: ReturnType<MarketDataService['getCandles']> }[] = []
     for (const { asset, tf } of batch) {
       try {
-        this.scorePair(asset, tf)
+        const candles = this.market.getCandles(asset, tf, Math.min(700, Math.max(300, this.config.minCandles)), true)
+        if (candles.length >= this.config.minCandles) items.push({ asset, tf, candles })
+      } catch {
+        // closed market / unknown pair - dropped, next sweep retries
+      }
+    }
+    if (!items.length) return
+    let out: ({ snap?: unknown; error?: string })[] | null = null
+    try {
+      out = await runScan<({ snap?: unknown; error?: string })[]>('scanSnapshots', [items])
+    } catch (err) {
+      if (err instanceof BusyError) { this.queue.unshift(...items.map((i) => ({ asset: i.asset, tf: i.tf }))); return } // worker busy: try these again next tick
+      out = null // worker unavailable -> score inline below (never stop scanning)
+    }
+    for (let i = 0; i < items.length; i++) {
+      try {
+        const r = out?.[i]
+        if (r && r.error) continue // thin / garbage pair - next sweep retries
+        this.scorePair(items[i].asset, items[i].tf, r?.snap ? { candles: items[i].candles, snap: r.snap } : undefined)
       } catch {
         // thin history / closed market - drop silently, next sweep retries
       }
+      if (!out && i % 4 === 3) await new Promise<void>((res) => setImmediate(res)) // inline fallback: yield between pairs
     }
   }
 
   /** Score one pair and store the row. Throws when history is too thin. */
-  private scorePair(asset: string, tf: Timeframe): ScreenRow {
+  private scorePair(asset: string, tf: Timeframe, pre?: { candles: unknown[]; snap: unknown }): ScreenRow {
     // AUDIT FIX (Task 58, P1): the fetch was hardwired at 300 while configure
     // accepted minCandles up to 700 - any config in (300, 700] silently
     // bricked the screener ({ok:true} back, sweep "completes", rows empty
@@ -200,9 +224,9 @@ export class ScreenerService {
     const need = Math.min(700, Math.max(300, this.config.minCandles))
     // Task 59 (P1): closedOnly - the screener fed the just-opened forming bar
     // into every snapshot (mid-bar anchor), diverging from backtests and bots.
-    const candles = this.market.getCandles(asset, tf, need, true)
+    const candles = pre ? (pre.candles as ReturnType<MarketDataService['getCandles']>) : this.market.getCandles(asset, tf, need, true)
     if (candles.length < this.config.minCandles) throw new Error(`thin history ${asset} ${tf}`)
-    const snap = scanSnapshot(candles, asset, tf)
+    const snap = pre ? (pre.snap as ReturnType<typeof scanSnapshot>) : scanSnapshot(candles, asset, tf)
     // Layer-2 NaN hardening (layer 1 = finGte gates in os-mode.ts, 312a459):
     // a feed glitch on the FRESHEST candle (NaN/Inf close) leaves the indicator
     // arrays rescuable (last() walks back to finite readings) but poisons the
