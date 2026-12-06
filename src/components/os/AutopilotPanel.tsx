@@ -3371,6 +3371,7 @@ const DEFAULT_OMNI_TRADER_UI: OmniTraderConfig = {
   cooldownSec: 0,
   globalCooldownSec: 0,
   useScriptExpiry: false,
+  levelTrigger: false,
   intervalMs: 2000,
 }
 
@@ -3601,6 +3602,7 @@ function OmniTraderDialog({
           {tab === 'trade' && (
             <>
           <label className="col-span-2 flex items-center gap-2 text-[10px] text-[#8a99b3]"><input type="checkbox" checked={d.useScriptExpiry === true} onChange={(e) => p({ useScriptExpiry: e.target.checked })} />Use the strategy's own expiry (script <span className="font-mono">expiry = N</span> minutes)</label>
+          <label className="col-span-2 flex items-center gap-2 text-[10px] text-[#8a99b3]"><input type="checkbox" checked={d.levelTrigger === true} onChange={(e) => p({ levelTrigger: e.target.checked })} />Trade whenever the strategy signals, not only on a fresh signal (for strategies whose signal stays on, e.g. Kagi "lead")</label>
 
           {(d.kind ?? 'binary') === 'binary' || (d.kind ?? 'binary') === 'turbo' ? (
             <div>

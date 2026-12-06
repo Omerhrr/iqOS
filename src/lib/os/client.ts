@@ -5923,6 +5923,8 @@ export interface OmniTraderConfig {
   globalCooldownSec: number
   /** use the strategy script's own `expiry = <minutes>` for each order instead of the fixed expiry (off by default) */
   useScriptExpiry?: boolean
+  /** trade whenever the strategy signals, not only on a fresh edge (for strategies whose signal stays on) */
+  levelTrigger?: boolean
   /** wall-clock poll interval in ms, 1000-10000 (default 2000) - THIS,
    * not candle closes, paces the whole engine. */
   intervalMs: number

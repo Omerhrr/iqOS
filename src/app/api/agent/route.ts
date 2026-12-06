@@ -1553,6 +1553,7 @@ const TOOLS: ToolSpec[] = [
         ...(a.cooldownSec !== undefined ? { cooldownSec: Number(a.cooldownSec) } : {}),
         ...(a.globalCooldownSec !== undefined ? { globalCooldownSec: Number(a.globalCooldownSec) } : {}),
         ...(a.useScriptExpiry !== undefined ? { useScriptExpiry: Boolean(a.useScriptExpiry) } : {}),
+        ...(a.levelTrigger !== undefined ? { levelTrigger: Boolean(a.levelTrigger) } : {}),
         ...(a.intervalMs !== undefined ? { intervalMs: Number(a.intervalMs) } : {}),
         ...(a.assets !== undefined ? { assets: a.assets === null ? null : a.assets } : {}),
       }),

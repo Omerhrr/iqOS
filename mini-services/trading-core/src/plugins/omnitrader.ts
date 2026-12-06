@@ -100,6 +100,8 @@ export interface OmniTraderConfig {
   globalCooldownSec: number
   /** when true, an order uses the expiry the STRATEGY asked for (`expiry = <minutes>` in its script) instead of the fixed expiry below; a signal whose script set none falls back to the fixed one. Off by default. */
   useScriptExpiry: boolean
+  /** false (default) = trade only a FRESH edge (a signal that just turned on; a pair already signalling when first seen is only baselined). true = trade whenever the strategy signals (level trigger), still limited by cooldowns, maxOpen and the duplicate-exposure guard - use it for a strategy whose signal STAYS on (e.g. `lead` modes) */
+  levelTrigger: boolean
   /** wall-clock poll interval in ms - clamped to [MIN_INTERVAL_MS,
    * MAX_INTERVAL_MS]. This, not candle closes, paces the whole engine. */
   intervalMs: number
@@ -156,6 +158,7 @@ const DEFAULT_OMNI_TRADER: OmniTraderConfig = {
   setupScanSec: 30,
   setupMinQuality: 0,
   useScriptExpiry: false,
+  levelTrigger: false,
   intervalMs: DEFAULT_INTERVAL_MS,
 }
 
@@ -235,6 +238,7 @@ export class OmniTraderService {
         setupScanSec: Math.min(600, Math.max(5, Math.round(num(saved.setupScanSec, 30)))),
         setupMinQuality: Math.min(100, Math.max(0, Math.round(num(saved.setupMinQuality, 0)))),
         useScriptExpiry: saved.useScriptExpiry === true,
+        levelTrigger: saved.levelTrigger === true,
         intervalMs: this.clampInterval(num(saved.intervalMs, DEFAULT_OMNI_TRADER.intervalMs)),
         assets: Array.isArray(saved.assets) ? saved.assets.filter((a): a is string => typeof a === 'string') : undefined,
       }
@@ -304,6 +308,7 @@ export class OmniTraderService {
     this.config.cooldownSec = Math.max(0, Math.round(Number(this.config.cooldownSec) || 0))
     this.config.globalCooldownSec = Math.max(0, Math.round(Number(this.config.globalCooldownSec) || 0))
     this.config.useScriptExpiry = this.config.useScriptExpiry === true
+    this.config.levelTrigger = this.config.levelTrigger === true
     this.config.expiryMin = (([1, 2, 3, 4, 5, 15, 30, 45, 60]).includes(Number(this.config.expiryMin)) ? Number(this.config.expiryMin) : undefined)
     this.config.scanBatch = Math.min(150, Math.max(6, Math.round(Number(this.config.scanBatch) || MAX_TICK_ASSETS)))
     this.config.correlationGuard = this.config.correlationGuard !== false
@@ -537,8 +542,8 @@ export class OmniTraderService {
       if (this.config.direction !== 'both' && direction !== this.config.direction) continue
       const key = SweepEdgeMemory.key(asset, direction)
       qualifying.add(key)
-      if (this.config.poolMode !== 'setups' && this.config.poolMode !== 'best' && firstLook && !this.sweepEdge.armedCold) { this.sweepEdge.backfill(key, this.now()); continue } // first look at a rotated-in asset: a signal already standing predates us
-      if (this.sweepEdge.gate(key) !== 'trade') continue // cold sweep or already-held - not a fresh edge
+      if (!this.config.levelTrigger && this.config.poolMode !== 'setups' && this.config.poolMode !== 'best' && firstLook && !this.sweepEdge.armedCold) { this.sweepEdge.backfill(key, this.now()); continue } // first look at a rotated-in asset: a signal already standing predates us
+      if (!this.config.levelTrigger && this.sweepEdge.gate(key) !== 'trade') continue // cold sweep or already-held - not a fresh edge (level trigger skips this)
       rows.push({ asset, direction, confidence, note: notes, ...(result.result.expiryMin !== undefined ? { expiryMin: result.result.expiryMin } : {}) })
     }
 
