@@ -231,7 +231,7 @@ import { computeTpo } from './tpo'
 import { computeVolumeProfile } from './volumeprofile'
 import { computeDeltaProfile } from './deltaprofile'
 import { lineBreak } from './linebreak'
-import { kagi } from './kagi'
+import { kagi, kagiOverlay } from './kagi'
 import { computeSwing } from './swing'
 import { tickBars, type TickPoint } from './tickbars'
 import { computeBaseline } from './baseline'
@@ -5506,6 +5506,20 @@ function kagiMethod(name: string, args: MslValue[], ctx: EvalEnv, tf: string | u
     reversalAtrMult: cfgNumLang(ctx, 'kagi.reversalAtrMult', undefined),
   })
   const num = (v: number | null): number => (v === null ? NaN : v)
+  if (name === 'line' || name === 'lineDir' || name === 'lineFlip' || name === 'lineSince' || name === 'lineDist' || name === 'lineLead') {
+    // the Kagi Overlay ribbon (green/red line on the 'kagiOverlay' chart)
+    const o = kagiOverlay(candles, {
+      reversal: cfgNumLang(ctx, 'kagi.reversal', undefined),
+      atrPeriod: cfgNumLang(ctx, 'kagi.atrPeriod', undefined),
+      reversalAtrMult: cfgNumLang(ctx, 'kagi.reversalAtrMult', undefined),
+    })
+    if (name === 'line') return o.price
+    if (name === 'lineDir') return o.dir
+    if (name === 'lineFlip') return o.flipped
+    if (name === 'lineSince') return o.since
+    if (name === 'lineLead') return o.dir === 1 ? 'green' : o.dir === -1 ? 'red' : 'none' // which colour is in front (its leg is the current one)
+    return Number.isFinite(o.price) && candles.length ? (candles[candles.length - 1].close - o.price) / o.reversal : NaN // signed distance of price from the ribbon, in reversal units
+  }
   switch (name) {
     case 'direction':
       return r.direction
@@ -5524,7 +5538,7 @@ function kagiMethod(name: string, args: MslValue[], ctx: EvalEnv, tf: string | u
     case 'legs':
       return r.legsInWindow
     default:
-      throw new MslRuntimeError(`unknown kagi method "kagi.${name}(...)" - use direction()/thick()/reversal()/shoulder()/waist()/regime()/structure()/legs()`)
+      throw new MslRuntimeError(`unknown kagi method "kagi.${name}(...)" - use direction()/thick()/reversal()/shoulder()/waist()/regime()/structure()/legs() or the overlay ribbon: line()/lineDir()/lineLead()/lineFlip()/lineSince()/lineDist()`)
   }
 }
 

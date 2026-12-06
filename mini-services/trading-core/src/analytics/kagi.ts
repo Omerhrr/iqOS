@@ -205,3 +205,43 @@ export function kagi(
   const { structure, legsInWindow, regime } = classifyRegime(lines, candles, shoulder, waist, regimeLookback)
   return { reversal, lines, events, direction: dir, thick, shoulder, waist, structure, legsInWindow, regime, regimeLookback }
 }
+
+export interface KagiOverlayResult {
+  /** the ribbon's value on the newest bar (the running Kagi extreme) - NaN when there is not enough history */
+  price: number
+  /** +1 green / -1 red (0 = not enough history) */
+  dir: 0 | 1 | -1
+  /** true when the newest bar flipped the ribbon's colour */
+  flipped: boolean
+  /** bars the current colour has lasted (1 = it just flipped) */
+  since: number
+  /** the ATR-based reversal size used */
+  reversal: number
+}
+
+/** The time-anchored Kagi Overlay ('kagiOverlay' chart type): a per-candle walk of the running Kagi extreme over the last 300 bars, coloured by leg direction. Same state machine as the chart's own
+ * computeKagiOverlaySeries; the one difference is the reversal size - the chart fixes it from the ATR of its whole window, here it is the ATR at the newest bar (so a backtest never sees the future). */
+export function kagiOverlay(candles: Candle[], opts: { reversal?: number; atrPeriod?: number; reversalAtrMult?: number } = {}): KagiOverlayResult {
+  const none: KagiOverlayResult = { price: NaN, dir: 0, flipped: false, since: 0, reversal: NaN }
+  if (candles.length < 10) return none
+  const w = candles.slice(-300)
+  const atrPeriod = Math.max(2, Math.round(opts.atrPeriod ?? 14))
+  const mult = Math.max(0.1, opts.reversalAtrMult ?? 1)
+  const reversal = Math.max(opts.reversal ?? atrFrom(w, atrPeriod) * mult, 1e-9)
+  if (!Number.isFinite(reversal)) return none
+  let dir: 1 | -1 = 1
+  let extreme = w[0].close
+  let since = 1
+  let flipped = false
+  for (let i = 1; i < w.length; i++) {
+    const c = w[i].close
+    flipped = false
+    if (dir === 1) {
+      if (c >= extreme) extreme = c
+      else if (extreme - c >= reversal) { dir = -1; extreme = c; flipped = true }
+    } else if (c <= extreme) extreme = c
+    else if (c - extreme >= reversal) { dir = 1; extreme = c; flipped = true }
+    since = flipped ? 1 : since + 1
+  }
+  return { price: extreme, dir, flipped, since, reversal }
+}

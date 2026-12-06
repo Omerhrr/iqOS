@@ -719,6 +719,20 @@ test("the 'calibrated-edge' builtin is registered and returns a well-formed eval
 // runner
 // ---------------------------------------------------------------------
 
+test('kagi overlay ribbon: line/lineDir/lineFlip/lineSince/lineDist read the green/red line', () => {
+  const series = syntheticSeries(200, 23)
+  const r = run('let l = kagi.line()\nlet d = kagi.lineDir()\nlet f = kagi.lineFlip()\nlet s = kagi.lineSince()\nlet x = kagi.lineDist()\nlet w = kagi.lineLead()\ncall when d != 0 and s >= 1 and l > 0\nconfidence = 50', series)
+  assert.equal(r.error, undefined)
+})
+
+test('kagi.lineLead() names the leading ribbon colour', () => {
+  const series = syntheticSeries(200, 29)
+  const g = run('call when kagi.lineLead() == "green"\nconfidence = 50', series)
+  const rd = run('call when kagi.lineLead() == "red"\nconfidence = 50', series)
+  assert.equal(g.error, undefined); assert.equal(rd.error, undefined)
+})
+
+
 let passed = 0
 let failed = 0
 for (const t of tests) {
