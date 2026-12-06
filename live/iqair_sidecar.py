@@ -472,6 +472,85 @@ def _tick_capture_loop():
 threading.Thread(target=_tick_capture_loop, daemon=True).start()
 
 
+
+# ---------------- true quote ticks (every IQ quote, with IQ's own timestamp) ----------------
+# The 100 ms sampler above reads the candle table and keeps price CHANGES, so bursts faster than 100 ms are merged and the clock is this host's, not IQ's.
+# Every `candle-generated` push IS one quote (value/close + bid/ask + `at` server time), so we also keep each of them untouched. /tick_stats serves these
+# first (source "quotes") and falls back to the sampled buffer until enough have arrived.
+RAW_TICK_MAX = 6000
+_raw_ticks = {}   # active_id -> [(ms, price, bid, ask)]
+_raw_lock = threading.Lock()
+
+
+def _at_ms(v):
+    try:
+        v = float(v)
+    except Exception:  # noqa: BLE001
+        return None
+    if v > 1e17:
+        return v / 1e6     # nanoseconds
+    if v > 1e14:
+        return v / 1e3     # microseconds
+    if v > 1e11:
+        return v           # milliseconds
+    if v > 1e8:
+        return v * 1000.0  # seconds
+    return None
+
+
+def _raw_tick(m):
+    aid = m.get("active_id")
+    px = m.get("close")
+    if px is None:
+        px = m.get("value")
+    if aid is None or px is None:
+        return
+    try:
+        px = float(px)
+    except Exception:  # noqa: BLE001
+        return
+    if not px > 0:
+        return
+    ms = _at_ms(m.get("at"))
+    if ms is None:
+        ms = time.time() * 1000.0
+    bid = m.get("bid")
+    ask = m.get("ask")
+    with _raw_lock:
+        buf = _raw_ticks.setdefault(aid, [])
+        if buf:
+            last = buf[-1]
+            if ms < last[0]:
+                ms = last[0]
+            if ms == last[0] and px == last[1]:
+                return  # the same quote delivered for another candle size
+        buf.append((ms, px, bid, ask))
+        if len(buf) > RAW_TICK_MAX:
+            del buf[: len(buf) - RAW_TICK_MAX]
+
+
+def _raw_points(asset, since=None, limit=1000):
+    """True quote ticks for an asset as [{time (s), price, bid, ask}], oldest first; [] while fewer than 20 have arrived."""
+    aid = _mood_active_id(asset)
+    if aid is None:
+        return []
+    with _raw_lock:
+        buf = list(_raw_ticks.get(aid, []))
+    if len(buf) < 20:
+        return []
+    if since:
+        buf = [b for b in buf if b[0] / 1000.0 > since]
+    buf = buf[-limit:]
+    out = []
+    for ms, px, bid, ask in buf:
+        p = {"time": ms / 1000.0, "price": px}
+        if bid is not None:
+            p["bid"] = bid
+        if ask is not None:
+            p["ask"] = ask
+        out.append(p)
+    return out
+
 # ---------------- traders mood (IQ Option's buy/sell "sentiment" bar) ----------------
 # IQ's websocket pushes `traders-mood-changed` per asset (instrument turbo-option): the share of traders currently on CALL. The iqair lib stores the
 # latest value in api.traders_mood[active_id]; this loop subscribes each streamed asset once, samples that value and keeps a short history so the kernel
@@ -495,6 +574,8 @@ try:
 
     def _publish_with_mood(self, message):
         try:
+            if isinstance(message, dict) and message.get("name") == "candle-generated":
+                _raw_tick(message.get("msg") or {})
             if isinstance(message, dict) and message.get("name") == "traders-mood-changed":
                 m = message.get("msg") or {}
                 aid = m.get("asset_id")
@@ -1711,8 +1792,20 @@ class Handler(BaseHTTPRequestHandler):
             if OP_code is not None and canon not in OP_code.ACTIVES:
                 return self._send(_err(f"unknown asset {asset}"), 400)
             _touch_watch(canon)  # ensure the stream (and capture loop) is running
-            points = _tick_series_for(asset)
-            return self._send(_ok({"asset": asset, "points": points, "pollSec": TICK_POLL_SEC}))
+            try:
+                lim = max(50, min(5000, int(float(params.get("limit", 1000)))))
+            except Exception:  # noqa: BLE001
+                lim = 1000
+            try:
+                since = float(params.get("since", 0)) or None
+            except Exception:  # noqa: BLE001
+                since = None
+            points = _raw_points(canon, since, lim)
+            source = "quotes"
+            if not points:
+                points = _tick_series_for(asset)
+                source = "sampled"
+            return self._send(_ok({"asset": asset, "points": points, "pollSec": TICK_POLL_SEC, "source": source}))
 
         if path == "/mood_raw":
             # debug: every raw traders-mood value IQ pushed for this asset, per instrument - compare with the website bar
