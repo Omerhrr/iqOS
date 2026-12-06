@@ -1195,6 +1195,7 @@ export default function ChartPanel({
   // footprint-family canvases: columns scrolled back from the newest bar (wheel / drag pans the history)
   const [footPan, setFootPan] = useState(0)
   const footPanMax = useRef(0)
+  const footPanMin = useRef(0) // negative: columns of empty space allowed to the right of the newest bar
   // IV/HV pane line series (created only when chartType === 'ivhv')
   const hvLineRef = useRef<ISeriesApi<'Line'> | null>(null)
   const springBaselineRef = useRef<ISeriesApi<'Line'> | null>(null)
@@ -1784,6 +1785,8 @@ export default function ChartPanel({
     const panCols = <T,>(arr: T[], n: number): T[] => {
       const maxPan = Math.max(0, arr.length - n)
       footPanMax.current = maxPan
+      footPanMin.current = -Math.max(1, Math.floor(n * 0.6))
+      if (footPan < 0) return arr.slice(-Math.max(1, n + Math.max(footPan, footPanMin.current))) // pushed left: the newest bar moves left, blank space opens on the right
       const end = arr.length - Math.min(footPan, maxPan)
       return arr.slice(Math.max(0, end - n), end)
     }
@@ -3863,7 +3866,7 @@ export default function ChartPanel({
             if (!(chartType === 'footprint' || chartType === 'otcfootprint' || chartType === 'tickfootprint' || chartType === 'pulse')) return
             const d = Math.abs(e.deltaX) > Math.abs(e.deltaY) ? e.deltaX : e.deltaY
             const step = Math.max(1, Math.round(Math.abs(d) / 40))
-            setFootPan((p) => Math.max(0, Math.min(footPanMax.current, p + (d > 0 ? -step : step))))
+            setFootPan((p) => Math.max(footPanMin.current, Math.min(footPanMax.current, p + (d > 0 ? -step : step))))
           }}
           onPointerDown={(e) => {
             if (!(chartType === 'footprint' || chartType === 'otcfootprint' || chartType === 'tickfootprint' || chartType === 'pulse')) return
@@ -3876,7 +3879,7 @@ export default function ChartPanel({
               acc += ev.clientX - lastX
               lastX = ev.clientX
               const cols = Math.trunc(acc / colPx)
-              if (cols) { acc -= cols * colPx; setFootPan((p) => Math.max(0, Math.min(footPanMax.current, p + cols))) }
+              if (cols) { acc -= cols * colPx; setFootPan((p) => Math.max(footPanMin.current, Math.min(footPanMax.current, p + cols))) }
             }
             const up = () => { el.removeEventListener('pointermove', move); el.removeEventListener('pointerup', up); el.removeEventListener('pointercancel', up) }
             el.addEventListener('pointermove', move); el.addEventListener('pointerup', up); el.addEventListener('pointercancel', up)
