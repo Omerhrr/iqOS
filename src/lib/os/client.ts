@@ -6320,3 +6320,99 @@ export function fmtClock(ts: number): string {
   const d = new Date(ts * 1000)
   return `${String(d.getUTCHours()).padStart(2, '0')}:${String(d.getUTCMinutes()).padStart(2, '0')}:${String(d.getUTCSeconds()).padStart(2, '0')} UTC`
 }
+
+// ---- Fuzz Lab (kernel plugins/fuzzlab.ts, analytics/fuzzlab.ts): search many setups on archived candles, rank them on unseen data ----
+export type FuzzVerdict = 'survives' | 'borderline' | 'does-not-survive'
+export interface FuzzStatBlock { trades: number; winRate: number | null; low95: number | null }
+export interface FuzzHoldout extends FuzzStatBlock { lowDeflated: number | null; folds: (number | null)[] }
+export interface FuzzHour { hour: number; trades: number; winRate: number }
+export interface FuzzLuck { trials: number; expectedBestWinRate: number; note: string }
+export interface FuzzSetup {
+  rank: number
+  title: string
+  parts: { label: string; family: string; params: Record<string, number | string>; mode: string }[]
+  window: number
+  expiryBars: number
+  expiryMin: number
+  verdict: FuzzVerdict
+  verdictWhy: string
+  train: FuzzStatBlock
+  holdout: FuzzHoldout
+  all: { trades: number; wins: number; winRate: number | null; expectancy: number | null; netPnlPer1: number | null }
+  calls: { trades: number; winRate: number | null }
+  puts: { trades: number; winRate: number | null }
+  maxLosingStreak: number
+  tradesPerDay: number | null
+  bestHourUtc: FuzzHour | null
+  worstHourUtc: FuzzHour | null
+  luckBaseline: FuzzLuck
+  breakeven: number
+  msl: string
+  verifiedWithMsl: { mslTrades: number; nativeTrades: number; match: boolean } | null
+  entryNote: string
+}
+export interface FuzzBuiltinResult {
+  ok: boolean; error?: string; bars: number; trainBars: number; holdoutBars: number; trialsTrain: number; trialsHoldout: number
+  zDeflated: number; breakeven: number; components: number; combos: number; top: FuzzSetup[]; note: string
+}
+export interface FuzzMslSetup {
+  rank: number
+  inputs: Record<string, number | boolean | string>
+  changedFromDefault: Record<string, number | boolean | string>
+  expiryBars: number
+  expiryMin: number
+  verdict: FuzzVerdict
+  verdictWhy: string
+  train: FuzzStatBlock
+  holdout: FuzzHoldout
+  all: FuzzSetup['all']
+  calls: FuzzSetup['calls']
+  puts: FuzzSetup['puts']
+  maxLosingStreak: number
+  bestHourUtc: FuzzHour | null
+  worstHourUtc: FuzzHour | null
+  luckBaseline: FuzzLuck
+  breakeven: number
+}
+export interface FuzzMslResult {
+  ok: boolean; error?: string; sweepable: string[]; trialsRun: number; trialsPlanned: number; stoppedEarly: boolean
+  zDeflated: number; breakeven: number; baseline: { trades: number; winRate: number | null; holdoutWinRate: number | null } | null
+  top: FuzzMslSetup[]; note: string
+}
+export interface FuzzPairResult { asset: string; otc: boolean; bars: number; builtin?: FuzzBuiltinResult; msl?: FuzzMslResult; error?: string; ms: number }
+export interface FuzzState {
+  ok: boolean
+  status: 'idle' | 'running' | 'done' | 'error'
+  mode: 'builtin' | 'msl'
+  startedAt: number | null
+  finishedAt: number | null
+  progress: { done: number; total: number; current: string | null; phase: string; phaseDone: number; phaseTotal: number }
+  opts: Record<string, unknown>
+  results: FuzzPairResult[]
+  skipped: { asset: string; reason: string }[]
+  note: string
+  error?: string
+}
+export interface FuzzStartInput {
+  mode: 'builtin' | 'msl'
+  assets: string[]
+  tf: string
+  bars: number
+  expiryBars: number[]
+  payout: number
+  families?: string[]
+  thin?: number
+  top?: number
+  script?: string
+  trials?: number
+  budgetSec?: number
+}
+export async function getFuzz(): Promise<FuzzState> {
+  return osGet('/fuzz')
+}
+export async function startFuzz(input: FuzzStartInput): Promise<{ ok: boolean; total?: number; error?: string }> {
+  return osPost('/fuzz_start', input)
+}
+export async function cancelFuzz(): Promise<{ ok: boolean; cancelled: boolean }> {
+  return osPost('/fuzz_cancel', {})
+}
