@@ -85,6 +85,7 @@ import { BUILTIN_CHART_SOURCES, ENGINE_CHART_NOTE } from './src/analytics/builti
 import { computeMslIndicator, computeMslChartType, readMslIndicatorMeta } from './src/analytics/mslindicator'
 import { pvScanPlugin, PvScanService } from './src/plugins/pvscan'
 import { rangeMapPlugin, RangeMapService } from './src/plugins/rangemap'
+import { fuzzLabPlugin, FuzzLabService } from './src/plugins/fuzzlab'
 import { smtScanPlugin, SmtScanService } from './src/plugins/smtscan'
 import { otcWatchPlugin, OtcWatchService } from './src/plugins/otcwatch'
 import { dayLevels } from './src/analytics/daylevels'
@@ -376,6 +377,7 @@ kernel.register(mslCustomPlugin)
 kernel.register(moodPlugin) // IQ Option traders mood recorder + ind.mood() in MSL
 kernel.register(pvScanPlugin)
 kernel.register(rangeMapPlugin)
+kernel.register(fuzzLabPlugin)
 kernel.register(smtScanPlugin)
 kernel.register(otcWatchPlugin)
 kernel.register(signalPlugin)
@@ -2557,6 +2559,18 @@ const httpServer = createServer(async (req, res) => {
       if (path === '/range_map') {
         try {
           return json(200, { ok: true, ...kernel.context().use<RangeMapService>('rangemap').status() })
+        } catch (err) {
+          return json(400, { ok: false, error: String(err instanceof Error ? err.message : err) })
+        }
+      }
+
+      // ---------- Fuzz Lab (search many setups, rank on unseen data) ----------
+      // POST /fuzz_start {mode:'builtin'|'msl', assets[] or scope+limit, tf, bars, expiryBars[], payout, families[], thin, top, script+trials+budgetSec (msl mode)}
+      // starts a background search on archived candles (plugins/fuzzlab.ts, analytics/fuzzlab.ts). GET /fuzz returns progress and per-pair top setups, each with
+      // train/holdout stats, a luck baseline and a ready-to-paste MSL script (builtin) or the input values (msl). POST /fuzz_cancel stops it.
+      if (path === '/fuzz') {
+        try {
+          return json(200, { ok: true, ...kernel.context().use<FuzzLabService>('fuzzlab').status() })
         } catch (err) {
           return json(400, { ok: false, error: String(err instanceof Error ? err.message : err) })
         }
@@ -5848,6 +5862,21 @@ const httpServer = createServer(async (req, res) => {
         try {
           const out = kernel.context().use<RangeMapService>('rangemap').begin(body as Record<string, never>)
           return json(out.ok ? 200 : 400, out)
+        } catch (err) {
+          return json(400, { ok: false, error: String(err instanceof Error ? err.message : err) })
+        }
+      }
+      if (path === '/fuzz_start') {
+        try {
+          const out = kernel.context().use<FuzzLabService>('fuzzlab').begin(body as Record<string, never>)
+          return json(out.ok ? 200 : 400, out)
+        } catch (err) {
+          return json(400, { ok: false, error: String(err instanceof Error ? err.message : err) })
+        }
+      }
+      if (path === '/fuzz_cancel') {
+        try {
+          return json(200, { ok: true, cancelled: kernel.context().use<FuzzLabService>('fuzzlab').cancel() })
         } catch (err) {
           return json(400, { ok: false, error: String(err instanceof Error ? err.message : err) })
         }

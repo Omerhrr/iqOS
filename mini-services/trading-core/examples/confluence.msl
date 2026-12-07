@@ -1,0 +1,80 @@
+# Confluence - the Triple Confluence strategy
+#   BUY : the fast EMA (7) crosses ABOVE the slow EMA (14) AND RSI(14) is above 50 on that candle
+#   SELL: the fast EMA crosses BELOW the slow EMA AND RSI(14) is below 50
+#   + a default (Williams, 2 each side) FRACTAL near the cross: a fractal LOW for a buy, a fractal HIGH for a sell, formed in the last few
+#     candles and still close to price. Optional: a recent LIQUIDITY SWEEP in the same direction (a wick past the prior 8-candle extreme that
+#     closed back inside) - it raises confidence, or you can make it a requirement.
+# It reads CLOSED candles, so a signal appears when the cross candle closes: enter at once, waiting many candles after the cross removes the edge.
+# Expiry hint: 5 minutes is the standard window, 3 minutes when the cross is sharp (RSI 10+ points from the level and a cross candle of 1 ATR or more).
+# This is the strategy as taught - whether it wins is unproven; run it through the Backtest Lab before trading it.
+
+input fastP = 7 min 2 max 50 "Fast EMA period"
+input slowP = 14 min 3 max 100 "Slow EMA period"
+input rsiP = 14 min 2 max 50 "RSI period"
+input rsiLevel = 50 min 30 max 70 "RSI level (buy above, sell below)"
+input useFractal = true "Require a fractal near the cross"
+input fracBars = 10 min 3 max 40 "Fractal must be within the last (candles)"
+input fracDist = 2 min 0.5 max 6 "...and within this distance of price (x ATR)"
+input anyFractal = false "Accept either fractal type for both directions"
+input requireSweep = false "Require a recent liquidity sweep"
+input sweepBars = 6 min 2 max 20 "Sweep must be within the last (candles)"
+input expiryMode = "Auto" options "Auto", "5 min", "3 min" "Expiry hint"
+
+let fast = ind.ema(fastP)
+let slow = ind.ema(slowP)
+let rsi = ind.rsi(rsiP)[-1]
+let atr = ind.atr(14)[-1]
+let px = ohlc(-1).c
+
+let crossUp = fast[-1] > slow[-1] and fast[-2] <= slow[-2]
+let crossDn = fast[-1] < slow[-1] and fast[-2] >= slow[-2]
+
+# fractals: a candle lower (higher) than the two candles on each side; the newest one that can exist is 3 candles back (two later candles must have closed)
+var fracLow = false
+var fracHigh = false
+fracLow = false
+fracHigh = false
+for b = 3 to fracBars
+  if ohlc(-b).l < ohlc(-b-1).l and ohlc(-b).l < ohlc(-b-2).l and ohlc(-b).l < ohlc(-b+1).l and ohlc(-b).l < ohlc(-b+2).l and abs(px - ohlc(-b).l) <= fracDist * atr
+    fracLow = true
+  end
+  if ohlc(-b).h > ohlc(-b-1).h and ohlc(-b).h > ohlc(-b-2).h and ohlc(-b).h > ohlc(-b+1).h and ohlc(-b).h > ohlc(-b+2).h and abs(px - ohlc(-b).h) <= fracDist * atr
+    fracHigh = true
+  end
+end
+
+# liquidity sweep: within the last sweepBars candles a wick went past the lowest low (highest high) of the 8 candles before it and the candle closed back inside
+var sweptBuy = false
+var sweptSell = false
+var lo = 0
+var hi = 0
+sweptBuy = false
+sweptSell = false
+for m = 1 to sweepBars
+  lo = ohlc(-m-1).l
+  hi = ohlc(-m-1).h
+  for k = m + 2 to m + 8
+    lo = min(lo, ohlc(-k).l)
+    hi = max(hi, ohlc(-k).h)
+  end
+  if ohlc(-m).l < lo and ohlc(-m).c > lo
+    sweptBuy = true
+  end
+  if ohlc(-m).h > hi and ohlc(-m).c < hi
+    sweptSell = true
+  end
+end
+
+let fracBuyOk = fracLow or (anyFractal and fracHigh)
+let fracSellOk = fracHigh or (anyFractal and fracLow)
+let buySig = crossUp and rsi > rsiLevel and ((not useFractal) or fracBuyOk) and ((not requireSweep) or sweptBuy)
+let sellSig = crossDn and rsi < rsiLevel and ((not useFractal) or fracSellOk) and ((not requireSweep) or sweptSell)
+
+let bodyAtr = abs(ohlc(-1).c - ohlc(-1).o) / atr
+let sharp = (buySig and rsi >= rsiLevel + 10 and bodyAtr >= 1) or (sellSig and rsi <= rsiLevel - 10 and bodyAtr >= 1)
+let swept = (buySig and sweptBuy) or (sellSig and sweptSell)
+
+call when buySig
+put when sellSig
+confidence = clamp(62 + if(swept, 10, 0) + if(sharp, 6, 0), 0, 100)
+expiry = if(expiryMode == "3 min", 3, if(expiryMode == "5 min", 5, if(sharp, 3, 5)))

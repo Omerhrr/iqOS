@@ -1,0 +1,772 @@
+// IQAIR//OS - Fuzz Lab engine
+//
+// Searches a LARGE space of indicator setups (moving-average types / periods / crosses, RSI, Stochastic, Bollinger, MACD, fractals, and
+// COMBINATIONS of them, each with a range of expiries) on archived candles, and reports the top setups honestly.
+//
+// Why it is built the way it is:
+//  * NATIVE evaluator for the search (millions of bar-checks in seconds): every indicator comes from the SAME functions MSL uses
+//    (analytics/indicators.ts, mamix.ts), so a native result and the MSL script exported for it agree - `verifyWithMsl()` proves it.
+//  * Signals fire on the CLOSE of bar i and use only bars <= i (no look-ahead); a trade settles at the close of bar i+expiry.
+//    Flat = loss (same convention as backtestMslScript). One trade at a time is the default (a signal inside an open trade is skipped).
+//  * ANTI-OVERFITTING: setups are RANKED on a TRAIN slice; the best K go to a HOLDOUT the search never saw; the final score is the
+//    holdout 95%-style lower bound with the z-value widened for the K candidates carried forward (Bonferroni-style). A setup "survives"
+//    only if that deflated bound is above breakeven. The report also prints the win rate pure chance would give the BEST of all trials,
+//    so a flattering train number is read against what luck alone produces.
+//  * Near-duplicate setups (same trades, e.g. EMA 9/21 vs 10/21) are collapsed so the top 10 are different ideas.
+import type { Candle } from '../types'
+import { rsi as rsiFn, stochastic as stochFn, bollinger as bbFn, macd as macdFn, kama as kamaFn } from './indicators'
+import { maSeries } from './mamix'
+import { backtestMslScript } from './mslbacktest'
+
+// ---------------------------------------------------------------- math helpers
+export function wilsonLowZ(wins: number, n: number, z: number): number | null {
+  if (n <= 0) return null
+  const p = wins / n
+  const d = 1 + (z * z) / n
+  const c = p + (z * z) / (2 * n)
+  const m = z * Math.sqrt((p * (1 - p)) / n + (z * z) / (4 * n * n))
+  return (c - m) / d
+}
+/** inverse normal CDF (Acklam) */
+export function normInv(p: number): number {
+  if (p <= 0) return -Infinity
+  if (p >= 1) return Infinity
+  const a = [-3.969683028665376e1, 2.209460984245205e2, -2.759285104469687e2, 1.38357751867269e2, -3.066479806614716e1, 2.506628277459239]
+  const b = [-5.447609879822406e1, 1.615858368580409e2, -1.556989798598866e2, 6.680131188771972e1, -1.328068155288572e1]
+  const c = [-7.784894002430293e-3, -3.223964580411365e-1, -2.400758277161838, -2.549732539343734, 4.374664141464968, 2.938163982698783]
+  const d = [7.784695709041462e-3, 3.224671290700398e-1, 2.445134137142996, 3.754408661907416]
+  const pl = 0.02425
+  if (p < pl) { const q = Math.sqrt(-2 * Math.log(p)); return (((((c[0] * q + c[1]) * q + c[2]) * q + c[3]) * q + c[4]) * q + c[5]) / ((((d[0] * q + d[1]) * q + d[2]) * q + d[3]) * q + 1) }
+  if (p > 1 - pl) { const q = Math.sqrt(-2 * Math.log(1 - p)); return -(((((c[0] * q + c[1]) * q + c[2]) * q + c[3]) * q + c[4]) * q + c[5]) / ((((d[0] * q + d[1]) * q + d[2]) * q + d[3]) * q + 1) }
+  const q = p - 0.5, r = q * q
+  return ((((((a[0] * r + a[1]) * r + a[2]) * r + a[3]) * r + a[4]) * r + a[5]) * q) / (((((b[0] * r + b[1]) * r + b[2]) * r + b[3]) * r + b[4]) * r + 1)
+}
+
+// ---------------------------------------------------------------- components (one indicator idea with fixed parameters)
+export type FuzzFamily = 'macross' | 'pricema' | 'rsi' | 'stoch' | 'bb' | 'macd' | 'fractal'
+export const ALL_FAMILIES: FuzzFamily[] = ['macross', 'pricema', 'rsi', 'stoch', 'bb', 'macd', 'fractal']
+export const MA_FUZZ_TYPES = ['ema', 'sma', 'wma', 'hma', 'dema', 'kama'] as const
+
+export interface Component {
+  id: string
+  family: FuzzFamily
+  label: string
+  params: Record<string, number | string>
+  /** 'follow' trades the indicator's own direction, 'fade' the opposite */
+  mode: 'follow' | 'fade'
+}
+
+interface Computed {
+  /** per-bar direction at that bar's close: +1 call, -1 put, 0 none */
+  dir: Int8Array
+}
+
+interface Ctx {
+  n: number
+  open: number[]; high: number[]; low: number[]; close: number[]; volume: number[]
+  maCache: Map<string, number[]>
+  rsiCache: Map<number, number[]>
+}
+function mkCtx(c: Candle[]): Ctx {
+  return {
+    n: c.length,
+    open: c.map((x) => x.open), high: c.map((x) => x.high), low: c.map((x) => x.low), close: c.map((x) => x.close), volume: c.map((x) => x.volume),
+    maCache: new Map(), rsiCache: new Map(),
+  }
+}
+const maOf = (cx: Ctx, type: string, len: number): number[] => {
+  const k = `${type}:${len}`
+  let v = cx.maCache.get(k)
+  if (!v) { v = type === 'kama' ? kamaFn(cx.close, len) : maSeries(type, cx, len); cx.maCache.set(k, v) } // MSL's ind.ma special-cases kama the same way
+  return v
+}
+const rsiOf = (cx: Ctx, p: number): number[] => {
+  let v = cx.rsiCache.get(p)
+  if (!v) { v = rsiFn(cx.close, p); cx.rsiCache.set(p, v) }
+  return v
+}
+const fin = Number.isFinite
+
+/** the raw (follow) direction array of a component */
+function computeDir(cx: Ctx, comp: Component): Int8Array {
+  const n = cx.n
+  const dir = new Int8Array(n)
+  const p = comp.params
+  switch (comp.family) {
+    case 'macross': {
+      const f = maOf(cx, String(p.type), Number(p.fast)), s = maOf(cx, String(p.type), Number(p.slow))
+      for (let i = 1; i < n; i++) {
+        if (!fin(f[i]) || !fin(s[i]) || !fin(f[i - 1]) || !fin(s[i - 1])) continue
+        if (f[i] > s[i] && f[i - 1] <= s[i - 1]) dir[i] = 1
+        else if (f[i] < s[i] && f[i - 1] >= s[i - 1]) dir[i] = -1
+      }
+      break
+    }
+    case 'pricema': {
+      const m = maOf(cx, String(p.type), Number(p.len))
+      for (let i = 1; i < n; i++) {
+        if (!fin(m[i]) || !fin(m[i - 1])) continue
+        if (cx.close[i] > m[i] && cx.close[i - 1] <= m[i - 1]) dir[i] = 1
+        else if (cx.close[i] < m[i] && cx.close[i - 1] >= m[i - 1]) dir[i] = -1
+      }
+      break
+    }
+    case 'rsi': {
+      const r = rsiOf(cx, Number(p.period)), os = Number(p.os), ob = 100 - os, how = String(p.how)
+      for (let i = 1; i < n; i++) {
+        if (!fin(r[i]) || !fin(r[i - 1])) continue
+        if (how === 'reentry') { if (r[i] > os && r[i - 1] <= os) dir[i] = 1; else if (r[i] < ob && r[i - 1] >= ob) dir[i] = -1 }
+        else if (how === 'touch') { if (r[i] < os && r[i - 1] >= os) dir[i] = 1; else if (r[i] > ob && r[i - 1] <= ob) dir[i] = -1 }
+        else { if (r[i] > 50 && r[i - 1] <= 50) dir[i] = 1; else if (r[i] < 50 && r[i - 1] >= 50) dir[i] = -1 } // mid cross
+      }
+      break
+    }
+    case 'stoch': {
+      const st = stochFn(cx.high, cx.low, cx.close, Number(p.k), 3, 3), os = Number(p.os), ob = 100 - os
+      for (let i = 1; i < n; i++) {
+        if (!fin(st.k[i]) || !fin(st.d[i]) || !fin(st.k[i - 1]) || !fin(st.d[i - 1])) continue
+        if (st.k[i] > st.d[i] && st.k[i - 1] <= st.d[i - 1] && st.k[i] < os + 20) dir[i] = 1
+        else if (st.k[i] < st.d[i] && st.k[i - 1] >= st.d[i - 1] && st.k[i] > ob - 20) dir[i] = -1
+      }
+      break
+    }
+    case 'bb': {
+      const b = bbFn(cx.close, Number(p.period), Number(p.mult)), how = String(p.how)
+      for (let i = 1; i < n; i++) {
+        if (!fin(b.upper[i]) || !fin(b.upper[i - 1])) continue
+        if (how === 'reentry') { if (cx.close[i] > b.lower[i] && cx.close[i - 1] <= b.lower[i - 1]) dir[i] = 1; else if (cx.close[i] < b.upper[i] && cx.close[i - 1] >= b.upper[i - 1]) dir[i] = -1 }
+        else { if (cx.close[i] > b.upper[i] && cx.close[i - 1] <= b.upper[i - 1]) dir[i] = 1; else if (cx.close[i] < b.lower[i] && cx.close[i - 1] >= b.lower[i - 1]) dir[i] = -1 } // break
+      }
+      break
+    }
+    case 'macd': {
+      const m = macdFn(cx.close, Number(p.fast), Number(p.slow), Number(p.signal))
+      for (let i = 1; i < n; i++) {
+        if (!fin(m.macd[i]) || !fin(m.signal[i]) || !fin(m.macd[i - 1]) || !fin(m.signal[i - 1])) continue
+        if (m.macd[i] > m.signal[i] && m.macd[i - 1] <= m.signal[i - 1]) dir[i] = 1
+        else if (m.macd[i] < m.signal[i] && m.macd[i - 1] >= m.signal[i - 1]) dir[i] = -1
+      }
+      break
+    }
+    case 'fractal': {
+      // Williams fractal of length L at bar j is CONFIRMED L bars later (at bar j+L), so the signal sits on bar i = j+L: no look-ahead.
+      const L = Number(p.len), how = String(p.how)
+      let lastHigh = NaN, lastLow = NaN
+      for (let i = 2 * L; i < n; i++) {
+        const j = i - L
+        let isLow = true, isHigh = true
+        for (let k = 1; k <= L; k++) {
+          if (!(cx.low[j] < cx.low[j - k] && cx.low[j] < cx.low[j + k])) isLow = false
+          if (!(cx.high[j] > cx.high[j - k] && cx.high[j] > cx.high[j + k])) isHigh = false
+        }
+        if (how === 'reversal') { if (isLow && !isHigh) dir[i] = 1; else if (isHigh && !isLow) dir[i] = -1 }
+        else {
+          // break: close pushes beyond the latest confirmed fractal level
+          if (isLow) lastLow = cx.low[j]
+          if (isHigh) lastHigh = cx.high[j]
+          if (fin(lastHigh) && cx.close[i] > lastHigh && cx.close[i - 1] <= lastHigh) { dir[i] = 1 }
+          else if (fin(lastLow) && cx.close[i] < lastLow && cx.close[i - 1] >= lastLow) { dir[i] = -1 }
+        }
+      }
+      break
+    }
+  }
+  if (comp.mode === 'fade') for (let i = 0; i < n; i++) dir[i] = -dir[i] as -1 | 0 | 1
+  return dir
+}
+
+// ---------------------------------------------------------------- search space
+export interface SpaceOpts {
+  families: FuzzFamily[]
+  /** thin the grid (1 = full, 2 = every 2nd value ...) */
+  thin?: number
+}
+const FAST = [3, 5, 7, 9, 12, 14, 21]
+const SLOW = [10, 14, 21, 30, 50, 100]
+const PMA = [9, 14, 21, 50, 100]
+export function generateComponents(o: SpaceOpts): Component[] {
+  const out: Component[] = []
+  const add = (family: FuzzFamily, label: string, params: Record<string, number | string>, mode: 'follow' | 'fade') => out.push({ id: `${family}|${JSON.stringify(params)}|${mode}`, family, label: `${label}${mode === 'fade' ? ' (fade)' : ''}`, params, mode })
+  const thin = Math.max(1, Math.round(o.thin ?? 1))
+  const pick = <T,>(a: T[]): T[] => (thin === 1 ? a : a.filter((_, i) => i % thin === 0))
+  for (const fam of o.families) {
+    for (const mode of ['follow', 'fade'] as const) {
+      if (fam === 'macross') for (const type of MA_FUZZ_TYPES) for (const f of pick(FAST)) for (const s of pick(SLOW)) { if (f < s) add(fam, `${type.toUpperCase()} ${f}/${s} cross`, { type, fast: f, slow: s }, mode) }
+      if (fam === 'pricema') for (const type of MA_FUZZ_TYPES) for (const l of pick(PMA)) add(fam, `price x ${type.toUpperCase()} ${l}`, { type, len: l }, mode)
+      if (fam === 'rsi') for (const period of pick([5, 7, 9, 14, 21])) for (const os of [20, 25, 30, 35]) for (const how of ['reentry', 'touch']) add(fam, `RSI ${period} ${how} ${os}/${100 - os}`, { period, os, how }, mode)
+      if (fam === 'rsi') for (const period of pick([5, 7, 9, 14, 21])) add(fam, `RSI ${period} cross 50`, { period, os: 30, how: 'mid' }, mode)
+      if (fam === 'stoch') for (const k of pick([5, 9, 14, 21])) for (const os of [15, 20, 25]) add(fam, `Stoch ${k} cross <${os}/>${100 - os}`, { k, os }, mode)
+      if (fam === 'bb') for (const period of pick([10, 14, 20, 30])) for (const mult of [1.5, 2, 2.5]) for (const how of ['reentry', 'break']) add(fam, `BB ${period},${mult} ${how}`, { period, mult, how }, mode)
+      if (fam === 'macd') for (const [fast, slow, signal] of [[12, 26, 9], [8, 17, 9], [5, 13, 5], [6, 19, 6], [19, 39, 9]]) add(fam, `MACD ${fast},${slow},${signal} cross`, { fast, slow, signal }, mode)
+      if (fam === 'fractal') for (const len of [2, 3, 4]) for (const how of ['reversal', 'break']) add(fam, `Fractal ${len} ${how}`, { len, how }, mode)
+    }
+  }
+  return out
+}
+
+// ---------------------------------------------------------------- scoring
+export interface FuzzOpts {
+  /** minutes per bar of the candles (for reporting expiry in minutes) */
+  barMinutes: number
+  expiryBars: number[]
+  payout: number
+  trainFrac: number
+  /** setups carried from train into the holdout */
+  keep: number
+  top: number
+  minTrainTrades: number
+  minHoldoutTrades: number
+  /** components used to build combinations (best by train score) and the "recent" window in bars */
+  comboFrom: number
+  comboWindows: number[]
+  maxCombos: number
+  warmup: number
+}
+export const DEFAULT_FUZZ: FuzzOpts = {
+  barMinutes: 1, expiryBars: [1, 2, 3, 5], payout: 0.85, trainFrac: 0.6, keep: 150, top: 10,
+  minTrainTrades: 30, minHoldoutTrades: 20, comboFrom: 18, comboWindows: [1, 3, 6], maxCombos: 1500, warmup: 120,
+}
+
+export interface SetupDef {
+  /** one component = single idea; 2-3 = combination (first is the trigger, the rest must have fired the SAME way within `window` bars) */
+  parts: Component[]
+  window: number
+  expiryBars: number
+}
+interface Stat { trades: number; wins: number }
+interface Eval { idx: number[]; dirs: Int8Array | number[]; train: Stat; test: Stat }
+
+/** trade list of a direction array: skip signals while a trade is open (one at a time) */
+function pickTrades(dir: ArrayLike<number>, lo: number, hi: number, expiry: number): number[] {
+  const idx: number[] = []
+  let busyUntil = -1
+  for (let i = lo; i < hi; i++) {
+    if (dir[i] === 0 || i <= busyUntil) continue
+    idx.push(i)
+    busyUntil = i + expiry - 1 // the trade is open through bar i+expiry-1 and settles at the close of i+expiry
+  }
+  return idx
+}
+function settleIdx(cx: Ctx, dir: ArrayLike<number>, idx: number[], expiry: number): boolean[] {
+  return idx.map((i) => (cx.close[i + expiry] - cx.close[i]) * dir[i] > 0)
+}
+
+export function combineDir(parts: Computed[], window: number): Int8Array {
+  const n = parts[0].dir.length
+  if (parts.length === 1) return parts[0].dir
+  const out = new Int8Array(n)
+  for (let i = 0; i < n; i++) {
+    const d = parts[0].dir[i]
+    if (d === 0) continue
+    let ok = true
+    for (let k = 1; k < parts.length && ok; k++) {
+      let hit = false
+      for (let b = 0; b < window && i - b >= 0; b++) if (parts[k].dir[i - b] === d) { hit = true; break }
+      if (!hit) ok = false
+    }
+    if (ok) out[i] = d
+  }
+  return out
+}
+
+// ---------------------------------------------------------------- report
+export interface SetupReport {
+  rank: number
+  title: string
+  parts: { label: string; family: string; params: Record<string, number | string>; mode: string }[]
+  window: number
+  expiryBars: number
+  expiryMin: number
+  verdict: 'survives' | 'borderline' | 'does-not-survive'
+  verdictWhy: string
+  train: { trades: number; winRate: number | null; low95: number | null }
+  holdout: { trades: number; winRate: number | null; low95: number | null; lowDeflated: number | null; folds: (number | null)[] }
+  all: { trades: number; wins: number; winRate: number | null; expectancy: number | null; netPnlPer1: number | null }
+  calls: { trades: number; winRate: number | null }
+  puts: { trades: number; winRate: number | null }
+  maxLosingStreak: number
+  tradesPerDay: number | null
+  bestHourUtc: { hour: number; trades: number; winRate: number } | null
+  worstHourUtc: { hour: number; trades: number; winRate: number } | null
+  luckBaseline: { trials: number; expectedBestWinRate: number; note: string }
+  breakeven: number
+  msl: string
+  verifiedWithMsl: { mslTrades: number; nativeTrades: number; mslWinRate: number | null; nativeWinRate: number | null; match: boolean } | null
+  entryNote: string
+}
+export interface FuzzResult {
+  ok: boolean
+  error?: string
+  bars: number
+  trainBars: number
+  holdoutBars: number
+  trialsTrain: number
+  trialsHoldout: number
+  zDeflated: number
+  breakeven: number
+  components: number
+  combos: number
+  top: SetupReport[]
+  note: string
+}
+
+// ---------------------------------------------------------------- MSL export (so a result can be pasted straight into MSL)
+function sma0(x: string): string { return x }
+/** MSL boolean expression: the component's CALL / PUT event on the bar `off` bars before the latest closed bar */
+export function mslEvent(comp: Component, off: number): { call: string; put: string } {
+  const a = (name: string, o: number) => `${name}[-${1 + off + o}]`
+  const p = comp.params
+  let call = 'false', put = 'false'
+  switch (comp.family) {
+    case 'macross': {
+      const f = `ind.ma("${p.type}", ${p.fast})`, s = `ind.ma("${p.type}", ${p.slow})`
+      call = `${f}[-${1 + off}] > ${s}[-${1 + off}] and ${f}[-${2 + off}] <= ${s}[-${2 + off}]`
+      put = `${f}[-${1 + off}] < ${s}[-${1 + off}] and ${f}[-${2 + off}] >= ${s}[-${2 + off}]`
+      break
+    }
+    case 'pricema': {
+      const m = `ind.ma("${p.type}", ${p.len})`
+      call = `ohlc(-${1 + off}).c > ${m}[-${1 + off}] and ohlc(-${2 + off}).c <= ${m}[-${2 + off}]`
+      put = `ohlc(-${1 + off}).c < ${m}[-${1 + off}] and ohlc(-${2 + off}).c >= ${m}[-${2 + off}]`
+      break
+    }
+    case 'rsi': {
+      const r = `ind.rsi(${p.period})`, os = Number(p.os), ob = 100 - os, r0 = `${r}[-${1 + off}]`, r1 = `${r}[-${2 + off}]`
+      if (p.how === 'reentry') { call = `${r0} > ${os} and ${r1} <= ${os}`; put = `${r0} < ${ob} and ${r1} >= ${ob}` }
+      else if (p.how === 'touch') { call = `${r0} < ${os} and ${r1} >= ${os}`; put = `${r0} > ${ob} and ${r1} <= ${ob}` }
+      else { call = `${r0} > 50 and ${r1} <= 50`; put = `${r0} < 50 and ${r1} >= 50` }
+      break
+    }
+    case 'stoch': {
+      const st = `ind.stoch(${p.k}, 3, 3)`, os = Number(p.os), ob = 100 - os
+      call = `${st}.k[-${1 + off}] > ${st}.d[-${1 + off}] and ${st}.k[-${2 + off}] <= ${st}.d[-${2 + off}] and ${st}.k[-${1 + off}] < ${os + 20}`
+      put = `${st}.k[-${1 + off}] < ${st}.d[-${1 + off}] and ${st}.k[-${2 + off}] >= ${st}.d[-${2 + off}] and ${st}.k[-${1 + off}] > ${ob - 20}`
+      break
+    }
+    case 'bb': {
+      const b = `ind.bb(${p.period}, ${p.mult})`, c0 = `ohlc(-${1 + off}).c`, c1 = `ohlc(-${2 + off}).c`
+      if (p.how === 'reentry') { call = `${c0} > ${b}.lower[-${1 + off}] and ${c1} <= ${b}.lower[-${2 + off}]`; put = `${c0} < ${b}.upper[-${1 + off}] and ${c1} >= ${b}.upper[-${2 + off}]` }
+      else { call = `${c0} > ${b}.upper[-${1 + off}] and ${c1} <= ${b}.upper[-${2 + off}]`; put = `${c0} < ${b}.lower[-${1 + off}] and ${c1} >= ${b}.lower[-${2 + off}]` }
+      break
+    }
+    case 'macd': {
+      const m = `ind.macd(${p.fast}, ${p.slow}, ${p.signal})`
+      call = `${m}.macd[-${1 + off}] > ${m}.signal[-${1 + off}] and ${m}.macd[-${2 + off}] <= ${m}.signal[-${2 + off}]`
+      put = `${m}.macd[-${1 + off}] < ${m}.signal[-${1 + off}] and ${m}.macd[-${2 + off}] >= ${m}.signal[-${2 + off}]`
+      break
+    }
+    case 'fractal': {
+      // only the reversal form has a compact closed expression; 'break' needs the running last-fractal level (not exportable as one line)
+      const L = Number(p.len), j = L + off // the pivot bar is L bars before the signal bar
+      const lowAt = (k: number) => `ohlc(-${1 + k}).l`, highAt = (k: number) => `ohlc(-${1 + k}).h`
+      const lows: string[] = [], highs: string[] = []
+      for (let k = 1; k <= L; k++) {
+        lows.push(`${lowAt(j)} < ${lowAt(j + k)} and ${lowAt(j)} < ${lowAt(j - k)}`)
+        highs.push(`${highAt(j)} > ${highAt(j + k)} and ${highAt(j)} > ${highAt(j - k)}`)
+      }
+      if (p.how === 'reversal') { call = `(${lows.join(' and ')}) and not (${highs.join(' and ')})`; put = `(${highs.join(' and ')}) and not (${lows.join(' and ')})` }
+      else { call = 'false'; put = 'false' }
+      break
+    }
+  }
+  void a; void sma0
+  if (comp.mode === 'fade') return { call: put, put: call }
+  return { call, put }
+}
+export function exportMsl(setup: SetupDef, title: string, barMinutes = 1): string {
+  const [first, ...rest] = setup.parts
+  const ev0 = mslEvent(first, 0)
+  const within = (c: Component, side: 'call' | 'put') => {
+    const terms: string[] = []
+    for (let b = 0; b < setup.window; b++) terms.push(`(${mslEvent(c, b)[side]})`)
+    return terms.join(' or ')
+  }
+  const callTerms = [`(${ev0.call})`, ...rest.map((c) => `(${within(c, 'call')})`)]
+  const putTerms = [`(${ev0.put})`, ...rest.map((c) => `(${within(c, 'put')})`)]
+  return [
+    `# Fuzz Lab setup: ${title}`,
+    `# expiry ${setup.expiryBars} bar(s) = ${setup.expiryBars * barMinutes} min (set by the expiry line below)`,
+    `call when ${callTerms.join(' and ')}`,
+    `put when ${putTerms.join(' and ')}`,
+    'confidence = 60',
+    `expiry = ${Math.max(1, Math.round(setup.expiryBars * barMinutes))}`,
+  ].join('\n')
+}
+
+// ---------------------------------------------------------------- the search
+const pct = (x: number | null) => (x === null ? 'n/a' : `${(x * 100).toFixed(1)}%`)
+function winStat(cx: Ctx, dir: ArrayLike<number>, lo: number, hi: number, e: number): { idx: number[]; st: Stat } {
+  const idx = pickTrades(dir, lo, hi, e)
+  let wins = 0
+  for (const i of idx) if ((cx.close[i + e] - cx.close[i]) * dir[i] > 0) wins++
+  return { idx, st: { trades: idx.length, wins } }
+}
+const jaccard = (a: number[], b: number[]): number => {
+  if (!a.length || !b.length) return 0
+  const sb = new Set(b); let inter = 0
+  for (const x of a) if (sb.has(x)) inter++
+  return inter / (a.length + b.length - inter)
+}
+
+export interface FuzzProgress { phase: string; done: number; total: number }
+
+export async function runFuzz(
+  candles: Candle[],
+  o: Partial<FuzzOpts> & { families?: FuzzFamily[]; thin?: number; verify?: boolean },
+  hooks: { yieldNow?: () => Promise<void>; cancelled?: () => boolean; progress?: (p: FuzzProgress) => void } = {},
+): Promise<FuzzResult> {
+  const opt: FuzzOpts = { ...DEFAULT_FUZZ, ...o }
+  const families = o.families?.length ? o.families : ALL_FAMILIES
+  const n = candles.length
+  const maxE = Math.max(...opt.expiryBars)
+  const be = 1 / (1 + opt.payout)
+  const empty = (error: string): FuzzResult => ({ ok: false, error, bars: n, trainBars: 0, holdoutBars: 0, trialsTrain: 0, trialsHoldout: 0, zDeflated: 0, breakeven: be, components: 0, combos: 0, top: [], note: '' })
+  if (n < opt.warmup + maxE + 300) return empty(`need at least ${opt.warmup + maxE + 300} closed bars for a meaningful train/holdout split, got ${n}`)
+  const yieldNow = hooks.yieldNow ?? (async () => {})
+  const cancelled = hooks.cancelled ?? (() => false)
+  const prog = hooks.progress ?? (() => {})
+
+  const cx = mkCtx(candles)
+  const lo = opt.warmup, hi = n - maxE, split = lo + Math.floor((hi - lo) * opt.trainFrac)
+  const comps = generateComponents({ families, thin: o.thin })
+  const dirs = new Map<string, Int8Array>()
+  const trainStat = (dir: ArrayLike<number>, e: number) => winStat(cx, dir, lo, split, e)
+
+  interface Cand { def: SetupDef; dir: ArrayLike<number>; train: Stat; low: number }
+  const cands: Cand[] = []
+  let trialsTrain = 0
+  const consider = (def: SetupDef, dir: ArrayLike<number>) => {
+    const { st } = trainStat(dir, def.expiryBars)
+    trialsTrain++
+    if (st.trades < opt.minTrainTrades) return
+    cands.push({ def, dir, train: st, low: wilsonLowZ(st.wins, st.trades, 1.96) ?? -1 })
+  }
+
+  prog({ phase: 'single indicators', done: 0, total: comps.length })
+  for (let ci = 0; ci < comps.length; ci++) {
+    if (cancelled()) return empty('cancelled')
+    const c = comps[ci]
+    const d = computeDir(cx, c)
+    dirs.set(c.id, d)
+    for (const e of opt.expiryBars) consider({ parts: [c], window: 1, expiryBars: e }, d)
+    if (ci % 25 === 0) { prog({ phase: 'single indicators', done: ci, total: comps.length }); await yieldNow() }
+  }
+
+  // combination search: seed from the best single components (one per component, its best expiry)
+  const bestPerComp = new Map<string, Cand>()
+  for (const c of cands) if (c.def.parts.length === 1) { const id = c.def.parts[0].id; const b = bestPerComp.get(id); if (!b || c.low > b.low) bestPerComp.set(id, c) }
+  const seeds = [...bestPerComp.values()].sort((a, b) => b.low - a.low).slice(0, opt.comboFrom).map((c) => c.def.parts[0])
+  const comboDefs: { parts: Component[]; w: number }[] = []
+  for (const a of seeds) for (const b of seeds) {
+    if (a.id === b.id) continue
+    for (const w of opt.comboWindows) comboDefs.push({ parts: [a, b], w })
+  }
+  const tri = seeds.slice(0, 8)
+  for (const a of tri) for (const b of tri) for (const c of tri) {
+    if (a.id === b.id || a.id === c.id || b.id >= c.id) continue
+    for (const w of opt.comboWindows) comboDefs.push({ parts: [a, b, c], w })
+  }
+  // spread the cap evenly instead of cutting the tail
+  const stride = Math.max(1, Math.ceil(comboDefs.length / opt.maxCombos))
+  const chosen = comboDefs.filter((_, i) => i % stride === 0).slice(0, opt.maxCombos)
+  prog({ phase: 'combinations', done: 0, total: chosen.length })
+  let combos = 0
+  for (let i = 0; i < chosen.length; i++) {
+    if (cancelled()) return empty('cancelled')
+    const { parts, w } = chosen[i]
+    const d = combineDir(parts.map((p) => ({ dir: dirs.get(p.id)! })), w)
+    combos++
+    for (const e of opt.expiryBars) consider({ parts, window: w, expiryBars: e }, d)
+    if (i % 40 === 0) { prog({ phase: 'combinations', done: i, total: chosen.length }); await yieldNow() }
+  }
+  if (!cands.length) return empty('no setup produced enough trades on the training slice - try a longer history or a lower timeframe')
+
+  // carry the best K of the TRAIN ranking into the holdout
+  cands.sort((a, b) => b.low - a.low || b.train.trades - a.train.trades)
+  const K = Math.min(opt.keep, cands.length)
+  const carried = cands.slice(0, K)
+  const zDef = normInv(1 - 0.05 / Math.max(1, K))
+  prog({ phase: 'holdout', done: 0, total: K })
+  interface Scored { c: Cand; hold: Stat; folds: (number | null)[]; score: number; fullIdx: number[] }
+  const scored: Scored[] = []
+  const mid = split + Math.floor((hi - split) / 2)
+  for (const c of carried) {
+    const h = winStat(cx, c.dir, split, hi, c.def.expiryBars)
+    const f1 = winStat(cx, c.dir, split, mid, c.def.expiryBars).st
+    const f2 = winStat(cx, c.dir, mid, hi, c.def.expiryBars).st
+    const fr = (s: Stat) => (s.trades >= 5 ? s.wins / s.trades : null)
+    const low = h.st.trades >= opt.minHoldoutTrades ? wilsonLowZ(h.st.wins, h.st.trades, zDef) ?? -1 : -1
+    scored.push({ c, hold: h.st, folds: [fr(f1), fr(f2)], score: low, fullIdx: pickTrades(c.dir, lo, hi, c.def.expiryBars) })
+  }
+  await yieldNow()
+  scored.sort((a, b) => b.score - a.score || (b.hold.wins / Math.max(1, b.hold.trades)) - (a.hold.wins / Math.max(1, a.hold.trades)))
+
+  // collapse near-duplicates, keep the top N distinct ideas
+  const picked: Scored[] = []
+  for (const s of scored) {
+    if (picked.length >= opt.top) break
+    if (picked.some((p) => p.c.def.expiryBars === s.c.def.expiryBars && jaccard(p.fullIdx, s.fullIdx) >= 0.6)) continue
+    picked.push(s)
+  }
+
+  const meanTrainTrades = cands.reduce((a, c) => a + c.train.trades, 0) / cands.length
+  const luckBest = 0.5 + normInv(1 - 1 / Math.max(2, trialsTrain)) * Math.sqrt(0.25 / Math.max(1, meanTrainTrades))
+  const spanDays = ((candles[hi].time - candles[lo].time) / 86400) || null
+
+  const top: SetupReport[] = []
+  for (let r = 0; r < picked.length; r++) {
+    const s = picked[r]
+    const def = s.c.def
+    const e = def.expiryBars
+    const idx = s.fullIdx
+    const res = idx.map((i) => (cx.close[i + e] - cx.close[i]) * (s.c.dir[i] as number) > 0)
+    const wins = res.filter(Boolean).length
+    const wr = idx.length ? wins / idx.length : null
+    const calls = idx.filter((i) => s.c.dir[i] === 1), puts = idx.filter((i) => s.c.dir[i] === -1)
+    const side = (a: number[]) => ({ trades: a.length, winRate: a.length ? a.filter((i) => (cx.close[i + e] - cx.close[i]) * (s.c.dir[i] as number) > 0).length / a.length : null })
+    let streak = 0, maxStreak = 0
+    for (const w of res) { if (w) streak = 0; else { streak++; maxStreak = Math.max(maxStreak, streak) } }
+    const byHour = new Map<number, { t: number; w: number }>()
+    idx.forEach((i, k) => { const h = new Date(candles[i].time * 1000).getUTCHours(); const b = byHour.get(h) ?? { t: 0, w: 0 }; b.t++; if (res[k]) b.w++; byHour.set(h, b) })
+    const hours = [...byHour.entries()].filter(([, b]) => b.t >= 10).map(([hour, b]) => ({ hour, trades: b.t, winRate: b.w / b.t }))
+    const best = hours.length ? hours.reduce((a, b) => (b.winRate > a.winRate ? b : a)) : null
+    const worst = hours.length ? hours.reduce((a, b) => (b.winRate < a.winRate ? b : a)) : null
+    const hw = s.hold.trades ? s.hold.wins / s.hold.trades : null
+    const low95h = wilsonLowZ(s.hold.wins, s.hold.trades, 1.96)
+    const lowDef = s.score >= 0 || s.hold.trades >= opt.minHoldoutTrades ? wilsonLowZ(s.hold.wins, s.hold.trades, zDef) : null
+    const foldsOk = s.folds.every((f) => f === null || f >= be)
+    const foldsSeen = s.folds.some((f) => f !== null)
+    let verdict: SetupReport['verdict'] = 'does-not-survive'
+    let why = ''
+    if (s.hold.trades < opt.minHoldoutTrades) why = `only ${s.hold.trades} holdout trades (need ${opt.minHoldoutTrades})`
+    else if (lowDef !== null && lowDef > be && foldsOk && foldsSeen) { verdict = 'survives'; why = `holdout lower bound ${pct(lowDef)} (widened for ${K} candidates) clears breakeven ${pct(be)} and both holdout halves held` }
+    else if (low95h !== null && low95h > be) { verdict = 'borderline'; why = `holdout clears breakeven at plain 95% (${pct(low95h)}) but not once ${K} candidates are accounted for (${pct(lowDef)})` }
+    else why = `holdout win rate ${pct(hw)} on ${s.hold.trades} trades; lower bound ${pct(low95h)} does not clear breakeven ${pct(be)}`
+    const title = def.parts.map((p) => p.label).join(def.parts.length > 1 ? ` + (within ${def.window} bars) ` : '')
+    const msl = exportMsl(def, title, opt.barMinutes)
+    const exportable = !def.parts.some((p) => p.family === 'fractal' && p.params.how === 'break')
+    let verified: SetupReport['verifiedWithMsl'] = null
+    if (o.verify !== false && exportable) {
+      await yieldNow()
+      try {
+        // checked on the most recent 1200 bars only: the MSL engine is much slower than the native one and this runs inside the kernel
+        const v = verifyWithMsl(candles.slice(-1200), def, opt.warmup, opt.barMinutes)
+        verified = v.error ? null : { mslTrades: v.mslTrades, nativeTrades: v.nativeTrades, mslWinRate: null, nativeWinRate: null, match: v.match }
+      } catch { verified = null }
+    }
+    const pnl = idx.length ? (wins * opt.payout - (idx.length - wins)) : null
+    top.push({
+      rank: r + 1, title, parts: def.parts.map((p) => ({ label: p.label, family: p.family, params: p.params, mode: p.mode })), window: def.window,
+      expiryBars: e, expiryMin: e * opt.barMinutes, verdict, verdictWhy: why,
+      train: { trades: s.c.train.trades, winRate: s.c.train.trades ? s.c.train.wins / s.c.train.trades : null, low95: wilsonLowZ(s.c.train.wins, s.c.train.trades, 1.96) },
+      holdout: { trades: s.hold.trades, winRate: hw, low95: low95h, lowDeflated: lowDef, folds: s.folds },
+      all: { trades: idx.length, wins, winRate: wr, expectancy: idx.length ? pnl! / idx.length : null, netPnlPer1: pnl },
+      calls: side(calls), puts: side(puts), maxLosingStreak: maxStreak,
+      tradesPerDay: spanDays ? idx.length / spanDays : null, bestHourUtc: best, worstHourUtc: worst,
+      luckBaseline: { trials: trialsTrain, expectedBestWinRate: luckBest, note: `with ${trialsTrain} setups tried, pure chance alone gives the best one about ${pct(luckBest)} on the training slice` },
+      breakeven: be, msl, verifiedWithMsl: verified,
+      entryNote: `${e} bar(s) = ${(e * opt.barMinutes).toFixed(opt.barMinutes < 1 ? 2 : 0)} min nominal expiry. The broker sets the real expiry from ITS clock (a 1-min order can become 1:30), so enter right after a bar opens and check the planned expiry before trusting the numbers.`,
+    })
+  }
+  prog({ phase: 'done', done: 1, total: 1 })
+  return {
+    ok: true, bars: n, trainBars: split - lo, holdoutBars: hi - split, trialsTrain, trialsHoldout: K, zDeflated: zDef, breakeven: be,
+    components: comps.length, combos, top,
+    note: `Ranked on the first ${Math.round(opt.trainFrac * 100)}% of the history, then the best ${K} were scored on the unseen remainder with a lower bound widened for ${K} candidates (z=${zDef.toFixed(2)}). Archived history only; a setup that survives is a candidate to shadow-trade, not a promise.`,
+  }
+}
+
+/** native vs MSL for ONE setup (every fire, same window) - the proof the exported script trades what the search measured */
+export function verifyWithMsl(candles: Candle[], def: SetupDef, warmup = 120, barMinutes = 1): { mslTrades: number; nativeTrades: number; match: boolean; error?: string } {
+  const cx = mkCtx(candles)
+  const dir = combineDir(def.parts.map((p) => ({ dir: computeDir(cx, p) })), def.window)
+  const e = def.expiryBars
+  let nt = 0, nw = 0
+  for (let i = warmup; i <= candles.length - 1 - e; i++) { const d = dir[i]; if (d === 0) continue; nt++; if ((cx.close[i + e] - cx.close[i]) * d > 0) nw++ }
+  const bt = backtestMslScript(candles, exportMsl(def, def.parts.map((p) => p.label).join(' + '), barMinutes), { expiryBars: e, warmupBars: warmup, runId: `fuzz:v:${Date.now()}:${Math.random()}` })
+  if (!bt.ok) return { mslTrades: 0, nativeTrades: nt, match: false, error: bt.error }
+  return { mslTrades: bt.trades.length, nativeTrades: nt, match: bt.trades.length === nt && bt.wins === nw }
+}
+
+// ---------------------------------------------------------------- fuzz YOUR OWN MSL strategy (sweep its `input`s)
+import { listScriptInputs } from './strategylang'
+import type { MslInputValue, MslInputDecl } from './strategylang'
+
+export interface MslFuzzOpts {
+  script: string
+  asset?: string
+  barMinutes: number
+  expiryBars: number[]
+  payout: number
+  trainFrac: number
+  /** random samples of the input space (the script's own defaults are always trial 0) */
+  trials: number
+  keep: number
+  top: number
+  minTrainTrades: number
+  minHoldoutTrades: number
+  warmup: number
+  /** stop sampling after this many ms and report what was tried */
+  budgetMs: number
+  seed: number
+}
+export const DEFAULT_MSL_FUZZ: Omit<MslFuzzOpts, 'script'> = {
+  barMinutes: 1, expiryBars: [3], payout: 0.85, trainFrac: 0.6, trials: 200, keep: 40, top: 10, minTrainTrades: 25, minHoldoutTrades: 15, warmup: 130, budgetMs: 120_000, seed: 12345,
+}
+export interface MslFuzzReport {
+  rank: number
+  inputs: Record<string, MslInputValue>
+  changedFromDefault: Record<string, MslInputValue>
+  expiryBars: number
+  expiryMin: number
+  verdict: SetupReport['verdict']
+  verdictWhy: string
+  train: SetupReport['train']
+  holdout: SetupReport['holdout']
+  all: SetupReport['all']
+  calls: SetupReport['calls']
+  puts: SetupReport['puts']
+  maxLosingStreak: number
+  bestHourUtc: SetupReport['bestHourUtc']
+  worstHourUtc: SetupReport['worstHourUtc']
+  luckBaseline: SetupReport['luckBaseline']
+  breakeven: number
+}
+export interface MslFuzzResult {
+  ok: boolean; error?: string
+  inputs: MslInputDecl[]
+  sweepable: string[]
+  trialsRun: number
+  trialsPlanned: number
+  stoppedEarly: boolean
+  zDeflated: number
+  breakeven: number
+  baseline: { trades: number; winRate: number | null; holdoutWinRate: number | null } | null
+  top: MslFuzzReport[]
+  note: string
+}
+
+function seededRng(seed: number) { let s = seed >>> 0 || 1; return () => ((s = (Math.imul(s, 1664525) + 1013904223) >>> 0) / 4294967296) }
+
+export async function runMslFuzz(
+  candles: Candle[],
+  o: Partial<MslFuzzOpts> & { script: string },
+  hooks: { yieldNow?: () => Promise<void>; cancelled?: () => boolean; progress?: (p: FuzzProgress) => void } = {},
+): Promise<MslFuzzResult> {
+  const opt: MslFuzzOpts = { ...DEFAULT_MSL_FUZZ, ...o }
+  const be = 1 / (1 + opt.payout)
+  const fail = (error: string, inputs: MslInputDecl[] = []): MslFuzzResult => ({ ok: false, error, inputs, sweepable: [], trialsRun: 0, trialsPlanned: 0, stoppedEarly: false, zDeflated: 0, breakeven: be, baseline: null, top: [], note: '' })
+  const li = listScriptInputs(opt.script)
+  if (!li.ok) return fail(`script error: ${li.error}`)
+  const decls = li.inputs
+  // only inputs with a usable range are swept: numbers need min AND max, strings need options, booleans toggle
+  const sweepable = decls.filter((d) => (d.type === 'number' && d.min !== undefined && d.max !== undefined && d.max > d.min) || d.type === 'boolean' || (d.type === 'string' && (d.options?.length ?? 0) > 1))
+  if (!sweepable.length) return fail('this script declares no sweepable inputs - give numeric inputs a `min` and `max` (input len = 14 min 5 max 50), or booleans / `options`', decls)
+  const maxE = Math.max(...opt.expiryBars)
+  const n = candles.length
+  if (n < opt.warmup + maxE + 300) return fail(`need at least ${opt.warmup + maxE + 300} closed bars, got ${n}`, decls)
+  const lo = opt.warmup, hi = n - maxE, split = lo + Math.floor((hi - lo) * opt.trainFrac), mid = split + Math.floor((hi - split) / 2)
+  const rnd = seededRng(opt.seed)
+  const yieldNow = hooks.yieldNow ?? (async () => {})
+  const cancelled = hooks.cancelled ?? (() => false)
+  const prog = hooks.progress ?? (() => {})
+
+  const sample = (): Record<string, MslInputValue> => {
+    const v: Record<string, MslInputValue> = {}
+    for (const d of sweepable) {
+      if (d.type === 'number') {
+        const lo2 = d.min!, hi2 = d.max!
+        const integral = Number.isInteger(lo2) && Number.isInteger(hi2) && Number.isInteger(Number(d.def))
+        const x = lo2 + rnd() * (hi2 - lo2)
+        v[d.name] = integral ? Math.round(x) : Math.round(x * 100) / 100
+      } else if (d.type === 'boolean') v[d.name] = rnd() < 0.5
+      else v[d.name] = d.options![Math.floor(rnd() * d.options!.length)]
+    }
+    return v
+  }
+  const defaults: Record<string, MslInputValue> = {}
+  for (const d of sweepable) defaults[d.name] = d.def
+
+  interface Row { inputs: Record<string, MslInputValue>; e: number; trades: { index: number; win: boolean; dir: 'call' | 'put' }[] }
+  const rows: Row[] = []
+  const t0 = Date.now()
+  const planned = opt.trials + 1
+  let run = 0
+  let stoppedEarly = false
+  for (let t = 0; t < planned; t++) {
+    if (cancelled()) return fail('cancelled', decls)
+    if (Date.now() - t0 > opt.budgetMs) { stoppedEarly = true; break }
+    const inputs = t === 0 ? { ...defaults } : sample()
+    for (const e of opt.expiryBars) {
+      const bt = backtestMslScript(candles, opt.script, { asset: opt.asset, expiryBars: e, warmupBars: opt.warmup, inputs, runId: `fuzzmsl:${opt.seed}:${t}:${e}` })
+      if (!bt.ok) { if (t === 0) return fail(`the script does not run on this data: ${bt.error}`, decls); continue }
+      rows.push({ inputs, e, trades: bt.trades.filter((x) => x.index < hi).map((x) => ({ index: x.index, win: x.win, dir: x.direction })) })
+    }
+    run++
+    if (t % 3 === 0) { prog({ phase: 'sampling inputs', done: t, total: planned }); await yieldNow() }
+  }
+  // one-at-a-time rule (same as the built-in search): drop a signal that fires while a trade of the same row is still open
+  const thinTrades = (r: Row) => { const out: Row['trades'] = []; let busy = -1; for (const x of r.trades) { if (x.index <= busy) continue; out.push(x); busy = x.index + r.e - 1 } return out }
+  const st = (a: Row['trades'], a0: number, a1: number): Stat => { const s = a.filter((x) => x.index >= a0 && x.index < a1); return { trades: s.length, wins: s.filter((x) => x.win).length } }
+  interface R2 { r: Row; tr: Row['trades']; train: Stat; low: number }
+  const scored: R2[] = rows.map((r) => { const tr = thinTrades(r); const train = st(tr, lo, split); return { r, tr, train, low: train.trades >= opt.minTrainTrades ? wilsonLowZ(train.wins, train.trades, 1.96) ?? -1 : -1 } })
+  const base = scored.find((s) => s.r.inputs === rows[0].inputs)
+  const eligible = scored.filter((s) => s.low >= 0).sort((a, b) => b.low - a.low)
+  if (!eligible.length) return { ...fail('no input combination produced enough trades on the training slice (lower minTrainTrades or use a longer history)', decls), sweepable: sweepable.map((d) => d.name), trialsRun: run, trialsPlanned: planned, stoppedEarly }
+  const K = Math.min(opt.keep, eligible.length)
+  const carried = eligible.slice(0, K)
+  const zDef = normInv(1 - 0.05 / Math.max(1, K))
+  const final = carried.map((c) => {
+    const hold = st(c.tr, split, hi), f1 = st(c.tr, split, mid), f2 = st(c.tr, mid, hi)
+    const fr = (s: Stat) => (s.trades >= 5 ? s.wins / s.trades : null)
+    return { c, hold, folds: [fr(f1), fr(f2)] as (number | null)[], score: hold.trades >= opt.minHoldoutTrades ? wilsonLowZ(hold.wins, hold.trades, zDef) ?? -1 : -1 }
+  }).sort((a, b) => b.score - a.score || (b.hold.wins / Math.max(1, b.hold.trades)) - (a.hold.wins / Math.max(1, a.hold.trades)))
+  const picked: typeof final = []
+  for (const s of final) {
+    if (picked.length >= opt.top) break
+    const idx = s.c.tr.map((x) => x.index)
+    if (picked.some((p) => p.c.r.e === s.c.r.e && jaccard(p.c.tr.map((x) => x.index), idx) >= 0.6)) continue
+    picked.push(s)
+  }
+  const meanTrain = eligible.reduce((a, c) => a + c.train.trades, 0) / eligible.length
+  const luckBest = 0.5 + normInv(1 - 1 / Math.max(2, rows.length)) * Math.sqrt(0.25 / Math.max(1, meanTrain))
+  const spanDays = ((candles[hi].time - candles[lo].time) / 86400) || null
+  void spanDays
+  const top: MslFuzzReport[] = picked.map((s, i) => {
+    const tr = s.c.tr, wins = tr.filter((x) => x.win).length
+    const side = (d: 'call' | 'put') => { const a = tr.filter((x) => x.dir === d); return { trades: a.length, winRate: a.length ? a.filter((x) => x.win).length / a.length : null } }
+    let streak = 0, maxStreak = 0
+    for (const x of tr) { if (x.win) streak = 0; else { streak++; maxStreak = Math.max(maxStreak, streak) } }
+    const byHour = new Map<number, { t: number; w: number }>()
+    for (const x of tr) { const h = new Date(candles[x.index].time * 1000).getUTCHours(); const b = byHour.get(h) ?? { t: 0, w: 0 }; b.t++; if (x.win) b.w++; byHour.set(h, b) }
+    const hrs = [...byHour.entries()].filter(([, b]) => b.t >= 10).map(([hour, b]) => ({ hour, trades: b.t, winRate: b.w / b.t }))
+    const hw = s.hold.trades ? s.hold.wins / s.hold.trades : null
+    const low95 = wilsonLowZ(s.hold.wins, s.hold.trades, 1.96)
+    const lowDef = s.hold.trades >= opt.minHoldoutTrades ? wilsonLowZ(s.hold.wins, s.hold.trades, zDef) : null
+    const foldsOk = s.folds.every((f) => f === null || f >= be), foldsSeen = s.folds.some((f) => f !== null)
+    let verdict: SetupReport['verdict'] = 'does-not-survive', why: string
+    if (s.hold.trades < opt.minHoldoutTrades) why = `only ${s.hold.trades} holdout trades (need ${opt.minHoldoutTrades})`
+    else if (lowDef !== null && lowDef > be && foldsOk && foldsSeen) { verdict = 'survives'; why = `holdout lower bound ${pct(lowDef)} (widened for ${K} candidates) clears breakeven ${pct(be)} and both holdout halves held` }
+    else if (low95 !== null && low95 > be) { verdict = 'borderline'; why = `clears breakeven at plain 95% (${pct(low95)}) but not once ${K} candidates are accounted for (${pct(lowDef)})` }
+    else why = `holdout win rate ${pct(hw)} on ${s.hold.trades} trades; lower bound ${pct(low95)} does not clear breakeven ${pct(be)}`
+    const changed: Record<string, MslInputValue> = {}
+    for (const [k, v] of Object.entries(s.c.r.inputs)) if (v !== defaults[k]) changed[k] = v
+    const pnl = tr.length ? wins * opt.payout - (tr.length - wins) : null
+    return {
+      rank: i + 1, inputs: s.c.r.inputs, changedFromDefault: changed, expiryBars: s.c.r.e, expiryMin: s.c.r.e * opt.barMinutes, verdict, verdictWhy: why,
+      train: { trades: s.c.train.trades, winRate: s.c.train.trades ? s.c.train.wins / s.c.train.trades : null, low95: wilsonLowZ(s.c.train.wins, s.c.train.trades, 1.96) },
+      holdout: { trades: s.hold.trades, winRate: hw, low95, lowDeflated: lowDef, folds: s.folds },
+      all: { trades: tr.length, wins, winRate: tr.length ? wins / tr.length : null, expectancy: tr.length ? pnl! / tr.length : null, netPnlPer1: pnl },
+      calls: side('call'), puts: side('put'), maxLosingStreak: maxStreak,
+      bestHourUtc: hrs.length ? hrs.reduce((a, b) => (b.winRate > a.winRate ? b : a)) : null,
+      worstHourUtc: hrs.length ? hrs.reduce((a, b) => (b.winRate < a.winRate ? b : a)) : null,
+      luckBaseline: { trials: rows.length, expectedBestWinRate: luckBest, note: `with ${rows.length} input sets tried, pure chance alone gives the best about ${pct(luckBest)} on the training slice` },
+      breakeven: be,
+    }
+  })
+  const bt0 = base ? { trades: base.tr.length, winRate: base.tr.length ? base.tr.filter((x) => x.win).length / base.tr.length : null, holdoutWinRate: (() => { const h = st(base.tr, split, hi); return h.trades ? h.wins / h.trades : null })() } : null
+  return {
+    ok: true, inputs: decls, sweepable: sweepable.map((d) => d.name), trialsRun: run, trialsPlanned: planned, stoppedEarly, zDeflated: zDef, breakeven: be, baseline: bt0, top,
+    note: `Your script's own defaults are the baseline. Input sets were ranked on the first ${Math.round(opt.trainFrac * 100)}% of history, the best ${K} then scored on the unseen rest with a lower bound widened for ${K} candidates. Apply a winner by pasting its inputs into the trader slot's inputs.`,
+  }
+}

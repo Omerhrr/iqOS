@@ -1,0 +1,88 @@
+# iqOS PRODUCTION instance - the frozen, validated copy. Run it NEXT TO the dev stack (docker-compose.yml) on the same server:
+# every name, volume and port below is different, so the two never touch each other's data, IQ session or Caddy alias.
+#   start / update : ./deploy/prod/deploy-prod.sh <git-tag>
+#   by hand        : docker compose -f docker-compose.prod.yml --env-file .env.prod up -d --build
+name: iqos-prod
+
+services:
+  iqos-prod-web:
+    build:
+      context: .
+      dockerfile: Dockerfile
+      args:
+        # both are baked into the Next build (see the Dockerfile): the kernel's address and the kernel token
+        KERNEL_URL: http://iqos-prod-kernel:47312
+        KERNEL_TOKEN: ${KERNEL_TOKEN:?set KERNEL_TOKEN in .env.prod (openssl rand -hex 24)}
+    container_name: iqos-prod-web
+    restart: unless-stopped
+    environment:
+      - PORT=47311
+      - HOSTNAME=0.0.0.0
+      - KERNEL_URL=http://iqos-prod-kernel:47312
+      - KERNEL_MANAGED=false
+      - KERNEL_TOKEN=${KERNEL_TOKEN}
+      - USE_ZAI=${USE_ZAI:-false}
+      - ZAI_API_KEY=${ZAI_API_KEY:-}
+      - USE_DEEPSEEK=${USE_DEEPSEEK:-false}
+      - DEEPSEEK_API_KEY=${DEEPSEEK_API_KEY:-}
+      - USE_ANTHROPIC=${USE_ANTHROPIC:-false}
+      - ANTHROPIC_API_KEY=${ANTHROPIC_API_KEY:-}
+      - USE_OPENAI=${USE_OPENAI:-false}
+      - OPENAI_API_KEY=${OPENAI_API_KEY:-}
+      - USE_GEMINI=${USE_GEMINI:-false}
+      - GEMINI_API_KEY=${GEMINI_API_KEY:-}
+    depends_on:
+      - iqos-prod-kernel
+    networks:
+      iqos-prod-internal: {}
+      caddy:
+        # a UNIQUE alias on the shared Caddy network: dev's service is already called iqos-web there
+        aliases:
+          - iqos-prod-web
+
+  iqos-prod-kernel:
+    build:
+      context: ./mini-services/trading-core
+      dockerfile: Dockerfile
+    container_name: iqos-prod-kernel
+    restart: unless-stopped
+    environment:
+      - KERNEL_PORT=47312
+      - APP_URL=http://iqos-prod-web:47311
+      - KERNEL_TOKEN=${KERNEL_TOKEN}
+    volumes:
+      - iqos-prod-kernel-data:/app/data
+    healthcheck:
+      test: ["CMD", "bun", "-e", "fetch('http://127.0.0.1:47312/health').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+    networks:
+      - iqos-prod-internal
+
+  iqos-prod-sidecar:
+    build:
+      context: ./live
+      dockerfile: Dockerfile
+    container_name: iqos-prod-sidecar
+    restart: unless-stopped
+    environment:
+      - SIDECAR_HOST=0.0.0.0
+      - SIDECAR_PORT=47313
+      - SIDECAR_SESSION_DIR=/state
+    volumes:
+      - iqos-prod-sidecar-session:/state
+    networks:
+      - iqos-prod-internal
+    # In the prod OS: Settings -> LIVE mode -> URL = http://iqos-prod-sidecar:47313, then log in with the SEPARATE IQ account made for prod.
+
+networks:
+  iqos-prod-internal:
+    driver: bridge
+  caddy:
+    external: true
+    name: booklet_booklet   # the network your Caddy container is on (same as the dev stack)
+
+volumes:
+  iqos-prod-kernel-data:
+  iqos-prod-sidecar-session:

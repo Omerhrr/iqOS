@@ -1,0 +1,10 @@
+# Add to the SAME Caddy container that already serves iqos.rogan.live, then reload it:
+#   docker exec <caddy-container> caddy reload --config /etc/caddy/Caddyfile
+# DNS: an A record  iqos-prod -> this server's IP (same proxy setting as your other subdomains).
+# Real money sits behind this: keep the basic_auth block. Make the hash with:  caddy hash-password
+iqos-prod.rogan.live {
+	basic_auth {
+		rogan <paste-bcrypt-hash-here>
+	}
+	reverse_proxy iqos-prod-web:47311
+}
