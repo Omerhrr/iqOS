@@ -19,6 +19,7 @@ import { sessionOf, SESSION_IDS, SESSION_LABEL } from '../strategies/timeslice'
 import { maSeries } from './mamix'
 import { backtestMslScript } from './mslbacktest'
 import { chooseSkips, buildTunedScript, type SkipPlan } from './fuzzlab-tune'
+import { buildStructuredMsl, canStructure } from './fuzzlab-msl'
 import { setBudget, clearBudget, BudgetError } from '../lib/budget'
 import { labPrepare, labDir, type LabCache } from './fuzzlab-lab'
 import { listRegistry } from './registry'
@@ -451,6 +452,8 @@ export interface SetupReport {
   luckBaseline: { trials: number; expectedBestWinRate: number; note: string }
   breakeven: number
   msl: string
+  /** the same setup as a high-level, configurable script (inputs for every period / level / MA type / window, named indicators, time filter); null for generic Indicator Lab setups */
+  structured?: TunedScript | null
   verifiedWithMsl: { mslTrades: number; nativeTrades: number; mslWinRate: number | null; nativeWinRate: number | null; match: boolean } | null
   entryNote: string
 }
@@ -774,6 +777,11 @@ export async function runFuzz(
         verified = v.error ? null : { mslTrades: v.mslTrades, nativeTrades: v.nativeTrades, mslWinRate: null, nativeWinRate: null, match: v.match }
       } catch { verified = null }
     }
+    let structured: TunedScript | null = null
+    if (o.verify !== false && canStructure(def)) {
+      await yieldNow()
+      try { structured = structuredReport(candles, def, title, opt.barMinutes, opt.warmup, be, { lo, split, hi }, idx.map((i, k) => ({ time: candles[i].time + opt.barMinutes * 60, win: res[k], index: i }))) } catch (err) { structured = null; void err }
+    }
     const pnl = idx.length ? (wins * opt.payout - (idx.length - wins)) : null
     top.push({
       rank: r + 1, title, parts: def.parts.map((p) => ({ label: p.label, family: p.family, params: p.params, mode: p.mode })), window: def.window,
@@ -785,7 +793,7 @@ export async function runFuzz(
       tradesPerDay: spanDays ? idx.length / spanDays : null, bestHourUtc: best, worstHourUtc: worst,
       when: whenStats(idx.map((i) => candles[i].time), res, opt.barMinutes * 60, opt.utcOffsetHours),
       luckBaseline: { trials: trialsTrain, expectedBestWinRate: luckBest, note: `with ${trialsTrain} setups tried, pure chance alone gives the best one about ${pct(luckBest)} on the training slice` },
-      breakeven: be, msl, verifiedWithMsl: verified,
+      breakeven: be, msl, structured, verifiedWithMsl: verified,
       entryNote: `${e} bar(s) = ${(e * opt.barMinutes).toFixed(opt.barMinutes < 1 ? 2 : 0)} min nominal expiry. The broker sets the real expiry from ITS clock (a 1-min order can become 1:30), so enter right after a bar opens and check the planned expiry before trusting the numbers.`,
     })
   }
@@ -798,15 +806,68 @@ export async function runFuzz(
 }
 
 /** native vs MSL for ONE setup (every fire, same window) - the proof the exported script trades what the search measured */
-export function verifyWithMsl(candles: Candle[], def: SetupDef, warmup = 120, barMinutes = 1): { mslTrades: number; nativeTrades: number; match: boolean; error?: string } {
+export function verifyWithMsl(candles: Candle[], def: SetupDef, warmup = 120, barMinutes = 1, script?: string): { mslTrades: number; nativeTrades: number; mslWins: number; nativeWins: number; match: boolean; error?: string } {
   const cx = mkCtx(candles)
   const dir = combineDir(def.parts.map((p) => ({ dir: computeDir(cx, p) })), def.window)
   const e = def.expiryBars
   let nt = 0, nw = 0
   for (let i = warmup; i <= candles.length - 1 - e; i++) { const d = dir[i]; if (d === 0) continue; nt++; if ((cx.close[i + e] - cx.close[i]) * d > 0) nw++ }
-  const bt = backtestMslScript(candles, exportMsl(def, def.parts.map((p) => p.label).join(' + '), barMinutes), { expiryBars: e, warmupBars: warmup, runId: `fuzz:v:${Date.now()}:${Math.random()}` })
-  if (!bt.ok) return { mslTrades: 0, nativeTrades: nt, match: false, error: bt.error }
-  return { mslTrades: bt.trades.length, nativeTrades: nt, match: bt.trades.length === nt && bt.wins === nw }
+  const bt = backtestMslScript(candles, script ?? exportMsl(def, def.parts.map((p) => p.label).join(' + '), barMinutes), { expiryBars: e, warmupBars: warmup, runId: `fuzz:v:${Date.now()}:${Math.random()}` })
+  if (!bt.ok) return { mslTrades: 0, nativeTrades: nt, mslWins: 0, nativeWins: nw, match: false, error: bt.error }
+  return { mslTrades: bt.trades.length, nativeTrades: nt, mslWins: bt.wins, nativeWins: nw, match: bt.trades.length === nt && bt.wins === nw }
+}
+
+/** the high-level configurable script for one setup: structured inputs + the time filter, checked against the native search and judged once on the unseen holdout (same procedure as the tuned MSL script) */
+function structuredReport(candles: Candle[], def: SetupDef, title: string, barMinutes: number, warmup: number, be: number, w: { lo: number; split: number; hi: number }, trades: { time: number; win: boolean; index: number }[]): TunedScript {
+  const barSec = barMinutes * 60, e = def.expiryBars
+  const expiryMin = Math.max(1, Math.round(e * barMinutes))
+  const base = buildStructuredMsl(def, title, barMinutes).script
+  const decls = listScriptInputs(base)
+  if (!decls.ok) return { script: base, verified: null, changed: [], filter: { plan: { windows: [], dow: null, basis: '' } as unknown as SkipPlan, on: false, holdoutOff: { trades: 0, winRate: null }, holdoutOn: null, why: 'the script did not parse' }, signalLines: 0, error: decls.error }
+  const run = (script: string, from: number): { index: number; win: boolean }[] | null => {
+    setBudget(TRIAL_BUDGET_MS)
+    try { const bt = backtestMslScript(candles.slice(from), script, { expiryBars: e, warmupBars: Math.min(warmup + 80, 260), runId: `fuzz:s:${Date.now()}:${Math.random()}` }); return bt.ok ? bt.trades.map((t) => ({ index: t.index + from, win: t.win })) : null } finally { clearBudget() }
+  }
+  const thin = <T extends { index: number }>(a: T[]): T[] => { const out: T[] = []; let busy = -1; for (const x of a) { if (x.index <= busy) continue; out.push(x); busy = x.index + e - 1 } return out }
+  const stat = (a: { index: number; win: boolean }[], i0: number, i1: number) => { const q = a.filter((x) => x.index >= i0 && x.index < i1); const wn = q.filter((x) => x.win).length; return { trades: q.length, winRate: q.length ? wn / q.length : null } }
+  const plan = chooseSkips(trades.filter((t) => t.index < w.split).map((t) => ({ time: t.time, win: t.win })), be)
+  const mk = (filterOn: boolean, header: string[]) => {
+    const o = buildTunedScript({ script: base, decls: decls.inputs, inputs: {}, expiryMin, plan, filterOn, header })
+    // keep `expiry = expiryMin` (an input the user can change) instead of the literal buildTunedScript writes
+    return { ...o, script: o.script.replace(/^expiry = \d+ {2}# fuzz lab: measured at this expiry.*$/m, 'expiry = expiryMin') }
+  }
+  // 1) filter OFF must fire the trades the search measured (checked on the most recent 1200 bars, like the flat export)
+  const v = verifyWithMsl(candles.slice(-1200), def, warmup, barMinutes, mk(false, []).script)
+  const verified: TunedScript['verified'] = v.error ? null : { match: v.match, searchTrades: v.nativeTrades, scriptTrades: v.mslTrades, searchWins: v.nativeWins, scriptWins: v.mslWins }
+  // 2) with the filter ON, judged on the unseen holdout by actually running the script
+  const from = Math.max(0, w.split - 320)
+  const hasSkips = plan.windows.length > 0 || plan.dow !== null
+  let on = false, hOn: { trades: number; winRate: number | null } | null = null
+  let hOff: { trades: number; winRate: number | null } = { trades: 0, winRate: null }
+  let why = hasSkips ? '' : `no 2-hour block or weekday lost clearly in the training trades (${plan.basis}), so the filter windows are all switched off`
+  try {
+    const offRun = run(mk(false, []).script, from)
+    if (offRun) hOff = stat(thin(offRun), w.split, w.hi)
+    if (hasSkips) {
+      const onRun = run(mk(true, []).script, from)
+      if (onRun) {
+        const q = stat(thin(onRun), w.split, w.hi); hOn = q
+        const kept = hOff.trades ? q.trades / hOff.trades : 0
+        on = q.winRate !== null && hOff.winRate !== null && kept >= 0.6 && q.winRate >= hOff.winRate + 0.02
+        why = on
+          ? `skipping the hours chosen on the training slice raised the UNSEEN holdout win rate from ${pct(hOff.winRate)} to ${pct(q.winRate)} (${hOff.trades} -> ${q.trades} trades), so the filter ships ON`
+          : `skipping the hours chosen on the training slice did not clearly help the unseen holdout (${pct(hOff.winRate)} on ${hOff.trades} trades without it, ${pct(q.winRate)} on ${q.trades} with it), so the filter ships OFF - it is still in the script as inputs`
+      } else why = 'the filtered script could not be run, so the filter ships OFF'
+    }
+  } catch { why = why || 'the filtered script ran over the time limit, so the filter ships OFF' }
+  const header = [
+    'Fuzz Lab - configurable version of this setup',
+    `${title} | expiry ${expiryMin} min (${e} bar${e === 1 ? '' : 's'}) | history ${candles.length} bars (train ${w.split - w.lo}, holdout ${w.hi - w.split})`,
+    `time filter: ${why || 'n/a'}`,
+    'Every period / level / MA type / window / expiry is an input. The values are the ones the search found - they are a starting point, not a promise. Run it on OTHER pairs and days in the Backtest Lab, then shadow-trade it.',
+  ]
+  const final = mk(on, header)
+  return { script: final.script, verified, changed: [], filter: { plan, on, holdoutOff: hOff, holdoutOn: hOn, why }, signalLines: final.signalLines, ...(final.signalLines === 0 ? { error: 'no signal line found to attach the time filter to' } : {}) }
 }
 
 // ---------------------------------------------------------------- fuzz an existing STRATEGY: your MSL script's `input`s, or a Strategy Lab strategy's params
@@ -976,9 +1037,9 @@ interface Sweepable { name: string; def: MslInputValue; draw: (rnd: () => number
 /** a drawn setting where a 'fast' length lands above its 'slow' partner (fast/slow, fastLen/slowLen, fastP/slowP, fastMa/slowMa, ...) is the same setting with the two swapped - never waste a trial on the inverted one */
 function orderPairs(inputs: Record<string, MslInputValue>): void {
   for (const k of Object.keys(inputs)) {
-    const m = /^fast(.*)$/i.exec(k)
+    const m = /^([a-z]?)fast(.*)$/i.exec(k)
     if (!m) continue
-    const sk = Object.keys(inputs).find((x) => x.toLowerCase() === `slow${m[1]}`.toLowerCase())
+    const sk = Object.keys(inputs).find((x) => x.toLowerCase() === `${m[1]}slow${m[2]}`.toLowerCase())
     if (!sk) continue
     const a = inputs[k], b = inputs[sk]
     if (typeof a === 'number' && typeof b === 'number' && a > b) { inputs[k] = b; inputs[sk] = a }

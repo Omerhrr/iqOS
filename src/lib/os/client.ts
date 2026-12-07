@@ -6426,6 +6426,8 @@ export interface FuzzSetup {
   breakeven: number
   msl: string
   verifiedWithMsl: { mslTrades: number; nativeTrades: number; match: boolean } | null
+  /** the same setup as a high-level, configurable script (inputs for every period / level / MA type / window, time filter); null when the setup has no MSL form */
+  structured?: FuzzTuned | null
   entryNote: string
 }
 export interface FuzzBuiltinResult {

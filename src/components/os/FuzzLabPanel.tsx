@@ -251,6 +251,7 @@ function Detail({ s, be, children }: { s: FuzzSetup | FuzzMslSetup; be: number; 
 
 function BuiltinCard({ s, be, onSave }: { s: FuzzSetup; be: number; onSave: (name: string, script: string) => void }) {
   const [open, setOpen] = useState(s.rank === 1)
+  const [view, setView] = useState<'config' | 'flat'>('config')
   return (
     <div className="rounded border border-[#1c2739] bg-[#0a101b] px-2 py-1.5">
       <button type="button" onClick={() => setOpen((o) => !o)} className="flex w-full flex-wrap items-center gap-x-2 gap-y-0.5 text-left">
@@ -271,11 +272,21 @@ function BuiltinCard({ s, be, onSave }: { s: FuzzSetup; be: number; onSave: (nam
               {' '}(last 1200 bars)
             </div>
           )}
-          <pre className="max-h-40 overflow-auto rounded border border-[#141d2e] bg-[#06090f] p-1.5 font-mono text-[8.5px] leading-snug text-[#aab6cc]">{s.msl}</pre>
-          <div className="flex gap-1.5">
+          {s.structured ? (
+            <div className="space-y-1">
+              <div className="flex items-center gap-2">
+                <span className="font-mono text-[9px] uppercase text-[#4b5a72]">script</span>
+                <button type="button" onClick={() => setView('config')} className={`rounded border px-1.5 py-0.5 font-mono text-[9px] ${view === 'config' ? 'border-cyan-500/50 bg-cyan-500/10 text-cyan-300' : 'border-[#2a3750] text-[#7c8aa5]'}`}>configurable (inputs + time filter)</button>
+                <button type="button" onClick={() => setView('flat')} className={`rounded border px-1.5 py-0.5 font-mono text-[9px] ${view === 'flat' ? 'border-cyan-500/50 bg-cyan-500/10 text-cyan-300' : 'border-[#2a3750] text-[#7c8aa5]'}`}>flat one-liner</button>
+              </div>
+              {view === 'config' && <TunedScript t={s.structured} be={be} name={`Fuzz: ${s.title}`} rank={s.rank} onSave={onSave} />}
+            </div>
+          ) : null}
+          {(!s.structured || view === 'flat') && <pre className="max-h-40 overflow-auto rounded border border-[#141d2e] bg-[#06090f] p-1.5 font-mono text-[8.5px] leading-snug text-[#aab6cc]">{s.msl}</pre>}
+          {(!s.structured || view === 'flat') && <div className="flex gap-1.5">
             <button type="button" onClick={() => copy(s.msl)} className="rounded border border-[#2a3750] px-2 py-0.5 font-mono text-[9px] uppercase text-[#aab6cc] hover:border-cyan-500/50 hover:text-cyan-300">copy MSL</button>
             <button type="button" onClick={() => onSave(`Fuzz: ${s.title}`.slice(0, 60), s.msl)} className="rounded border border-[#2a3750] px-2 py-0.5 font-mono text-[9px] uppercase text-[#aab6cc] hover:border-emerald-500/50 hover:text-emerald-300" title="saves it as a Meta-Strategy you can assign to a trader slot">save as strategy</button>
-          </div>
+          </div>}
         </Detail>
       )}
     </div>
