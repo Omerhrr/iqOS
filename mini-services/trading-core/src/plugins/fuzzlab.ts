@@ -50,6 +50,8 @@ export interface FuzzStartOpts {
   /** strategy mode: a Strategy Lab strategy id (strategies/builtin.ts) */
   strategyId?: string
   trials?: number
+  /** msl / strategy modes: also try each best setting with one extra indicator filter (default on) */
+  filterSearch?: boolean
   budgetSec?: number
   /** the clock the day / session / time report is shown on, hours from UTC (IQ Option shows UTC+1). Default 0 */
   utcOffsetHours?: number
@@ -182,7 +184,7 @@ export class FuzzLabService {
         const candles = this.market.getCandlesDeep(ticker, tf, bars, true)
         if (!candles || candles.length < MIN_BARS) { skipped.push({ asset: ticker, reason: `only ${candles?.length ?? 0} closed bars (need ${MIN_BARS})` }); continue }
         if (this.state.mode === 'builtin') {
-          const r = await runFuzz(candles, { barMinutes, expiryBars, payout, families, thin: o.thin, utcOffsetHours, top: Math.max(1, Math.min(25, Math.round(Number(o.top) || 10))) }, hooks(ticker))
+          const r = await runFuzz(candles, { barMinutes, expiryBars, payout, families, thin: o.thin, utcOffsetHours, top: Math.max(1, Math.min(25, Math.round(Number(o.top) || 10))), filterSearch: o.filterSearch !== false }, hooks(ticker))
           if (id !== this.runId) return
           if (!r.ok) skipped.push({ asset: ticker, reason: r.error ?? 'fuzz failed' })
           else results.push({ asset: ticker, otc, bars: candles.length, barsRequested: bars, builtin: r, ms: Date.now() - t0 })

@@ -20,7 +20,7 @@ function rangeFor(key: string, v: number): [number, number] {
 interface PartOut { inputs: string[]; lets: string[]; call: string; put: string }
 
 /** the component's CALL / PUT event on the bar `off` bars before the latest closed bar. `off` is 0 (the trigger) or the loop variable name (a follower looking back). */
-function part(comp: Component, tag: string, off: 0 | string): PartOut {
+export function part(comp: Component, tag: string, off: 0 | string): PartOut {
   const p = comp.params
   const name = (k: string) => `${tag}${cap(k)}`
   const inputs: string[] = []

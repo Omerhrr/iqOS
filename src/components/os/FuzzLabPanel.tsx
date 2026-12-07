@@ -9,7 +9,7 @@
 // here places an order, and a survivor is a candidate to shadow-trade, not a promise.
 
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
-import type { AssetRow, FuzzCatalog, FuzzMslSetup, FuzzPairResult, FuzzSetup, FuzzState, FuzzVerdict, FuzzWhen, FuzzWhenSlice, MetaStrategySpec } from '@/lib/os/client'
+import type { AssetRow, FuzzCatalog, FuzzMslResult, FuzzMslSetup, FuzzPairResult, FuzzSetup, FuzzState, FuzzVerdict, FuzzWhen, FuzzWhenSlice, MetaStrategySpec } from '@/lib/os/client'
 import { cancelFuzz, getFuzz, getFuzzCatalog, getMetaStrategies, saveMetaStrategy, startFuzz } from '@/lib/os/client'
 
 interface FuzzLabPanelProps {
@@ -315,8 +315,49 @@ function TunedCard({ s, be, kind, script, name, onSave }: { s: FuzzMslSetup; be:
             <button type="button" onClick={() => copy(JSON.stringify(s.inputs))} className="rounded border border-[#2a3750] px-2 py-0.5 font-mono text-[9px] uppercase text-[#aab6cc] hover:border-cyan-500/50 hover:text-cyan-300">copy {kind === 'msl' ? 'inputs' : 'params'}</button>
             {kind === 'msl' && <button type="button" onClick={() => onSave(`${name} (fuzz tuned)`.slice(0, 60), applyInputs(script, s.inputs))} className="rounded border border-[#2a3750] px-2 py-0.5 font-mono text-[9px] uppercase text-[#aab6cc] hover:border-emerald-500/50 hover:text-emerald-300" title="saves a COPY of your script with these values as its defaults">save tuned copy</button>}
           </div>
-          {kind === 'strategy' && <div className="font-mono text-[8.5px] text-[#7c8aa5]">Enter these values in the Strategy Lab / the bot&apos;s params; the strategy itself is not changed.</div>}
+          {kind === 'strategy' && !s.tuned && <div className="font-mono text-[8.5px] text-[#7c8aa5]">This Strategy Lab strategy has no MSL form, so there is no script to give - enter these values in the Strategy Lab / the bot&apos;s params; the strategy itself is not changed.</div>}
         </Detail>
+      )}
+    </div>
+  )
+}
+
+/** one "base setting + extra indicator filter" result */
+function ComboCard({ c, be, name, onSave }: { c: NonNullable<FuzzMslResult['combos']>[number]; be: number; name: string; onSave: (name: string, script: string) => void }) {
+  const [open, setOpen] = useState(false)
+  const v = c.script?.verified
+  return (
+    <div className="rounded border border-[#1c2739] bg-[#0a101b] px-2 py-1.5">
+      <button type="button" onClick={() => setOpen((o) => !o)} className="flex w-full flex-wrap items-center gap-x-2 gap-y-0.5 text-left">
+        <span className="font-mono text-[10px] font-bold text-[#4b5a72]">#{c.baseRank}+</span>
+        <span className="min-w-0 flex-1 truncate font-mono text-[10.5px] font-bold text-[#dbe4f0]" title={c.filter.label}>{c.filter.label} within {c.filter.window} bar{c.filter.window === 1 ? '' : 's'}</span>
+        <Badge v={c.verdict} />
+        <span className="font-mono text-[9px] text-[#aab6cc]">holdout {pct(c.holdout.winRate)} · {c.holdout.trades}t</span>
+        <span className="font-mono text-[9px] text-[#7c8aa5]">base alone {pct(c.base.holdoutWinRate)} · {c.base.holdoutTrades}t</span>
+      </button>
+      {open && (
+        <div className="mt-1 space-y-1">
+          <div className="rounded border border-[#141d2e] bg-[#06090f] px-1.5 py-1 font-mono text-[8.5px] leading-snug text-[#aab6cc]">
+            <div>{c.verdictWhy}</div>
+            <div className="text-[#7c8aa5]">train {pct(c.train.winRate)} on {c.train.trades} trades · keeps {c.keptShare === null ? 'n/a' : pct(c.keptShare, 0)} of the base's holdout trades · {c.candidates} filters qualified on the training slice · breakeven {pct(be)}</div>
+            {c.script && (v
+              ? v.match
+                ? <div className="text-emerald-300">checked: the script fires the same {v.scriptTrades} trades the search measured.</div>
+                : <div className="text-amber-300">checked: the script fired {v.scriptTrades} trades ({v.scriptWins} wins) but the search measured {v.searchTrades} ({v.searchWins}) - read it before trusting it.</div>
+              : null)}
+            {c.script?.error && <div className="text-amber-300">{c.script.error}</div>}
+            {!c.script && <div className="text-[#7c8aa5]">No script for this one (only the best few get one, or this strategy has no MSL form).</div>}
+          </div>
+          {c.script && (
+            <>
+              <pre className="max-h-64 overflow-auto rounded border border-[#141d2e] bg-[#06090f] p-1.5 font-mono text-[8.5px] leading-snug text-[#aab6cc]">{c.script.script}</pre>
+              <div className="flex gap-1.5">
+                <button type="button" onClick={() => copy(c.script!.script)} className="rounded border border-[#2a3750] px-2 py-0.5 font-mono text-[9px] uppercase text-[#aab6cc] hover:border-cyan-500/50 hover:text-cyan-300">copy MSL</button>
+                <button type="button" onClick={() => onSave(`${name} + ${c.filter.label}`.slice(0, 60), c.script!.script)} className="rounded border border-[#2a3750] px-2 py-0.5 font-mono text-[9px] uppercase text-[#aab6cc] hover:border-cyan-500/50 hover:text-cyan-300">save as script</button>
+              </div>
+            </>
+          )}
+        </div>
       )}
     </div>
   )
@@ -601,6 +642,13 @@ export default function FuzzLabPanel({ asset, assets, onError }: FuzzLabPanelPro
             {cur.msl.trialsRun} settings tried{cur.msl.stoppedEarly ? ' (stopped at the time cap)' : ''} over {cur.msl.sweepable.join(', ')}, on {cur.msl.trainBars} train bars and {cur.msl.holdoutBars} unseen bars. The defaults: {cur.msl.baseline ? `${cur.msl.baseline.trades} trades, ${pct(cur.msl.baseline.winRate)} overall, ${pct(cur.msl.baseline.holdoutWinRate)} on unseen data` : 'n/a'}. Breakeven {pct(cur.msl.breakeven)}. {cur.msl.note}
           </div>
           {cur.msl.top.map((s) => <TunedCard key={`${cur.asset}-${s.rank}`} s={s} be={cur.msl!.breakeven} kind={cur.msl!.kind} script={cur.script ?? script} name={cur.label ?? scriptName} onSave={save} />)}
+          {cur.msl.combos && cur.msl.combos.length > 0 && (
+            <div className="space-y-1 pt-1">
+              <div className="font-mono text-[10px] font-bold uppercase tracking-wide text-[#aab6cc]">Best settings + one extra filter</div>
+              <div className="font-mono text-[9px] leading-snug text-[#7c8aa5]">{cur.msl.comboNote}</div>
+              {cur.msl.combos.map((c) => <ComboCard key={`${cur.asset}-c${c.rank}`} c={c} be={cur.msl!.breakeven} name={cur.label ?? scriptName} onSave={save} />)}
+            </div>
+          )}
         </div>
       )}
 

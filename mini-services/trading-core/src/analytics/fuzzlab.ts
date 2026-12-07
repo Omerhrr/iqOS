@@ -20,6 +20,9 @@ import { maSeries } from './mamix'
 import { backtestMslScript } from './mslbacktest'
 import { chooseSkips, buildTunedScript, type SkipPlan } from './fuzzlab-tune'
 import { buildStructuredMsl, canStructure } from './fuzzlab-msl'
+import { searchFilters, composeComboScript, type ComboReport } from './fuzzlab-combo'
+export type { ComboReport } from './fuzzlab-combo'
+import { strategyToMsl, MSL_CONVERTIBLE } from '../strategies/tomsl'
 import { setBudget, clearBudget, BudgetError } from '../lib/budget'
 import { labPrepare, labDir, type LabCache } from './fuzzlab-lab'
 import { listRegistry } from './registry'
@@ -103,7 +106,7 @@ interface Ctx {
   candles: Candle[]
   lab: LabCache
 }
-function mkCtx(c: Candle[]): Ctx {
+export function mkCtx(c: Candle[]): Ctx {
   return {
     n: c.length,
     open: c.map((x) => x.open), high: c.map((x) => x.high), low: c.map((x) => x.low), close: c.map((x) => x.close), volume: c.map((x) => x.volume), time: c.map((x) => x.time),
@@ -124,7 +127,7 @@ const rsiOf = (cx: Ctx, p: number): number[] => {
 const fin = Number.isFinite
 
 /** the raw (follow) direction array of a component */
-function computeDir(cx: Ctx, comp: Component): Int8Array {
+export function computeDir(cx: Ctx, comp: Component): Int8Array {
   const n = cx.n
   const dir = new Int8Array(n)
   const p = comp.params
@@ -601,14 +604,14 @@ export function exportMsl(setup: SetupDef, title: string, barMinutes = 1): strin
 }
 
 // ---------------------------------------------------------------- the search
-const pct = (x: number | null) => (x === null ? 'n/a' : `${(x * 100).toFixed(1)}%`)
+export const pct = (x: number | null) => (x === null ? 'n/a' : `${(x * 100).toFixed(1)}%`)
 function winStat(cx: Ctx, dir: ArrayLike<number>, lo: number, hi: number, e: number): { idx: number[]; st: Stat } {
   const idx = pickTrades(dir, lo, hi, e)
   let wins = 0
   for (const i of idx) if ((cx.close[i + e] - cx.close[i]) * dir[i] > 0) wins++
   return { idx, st: { trades: idx.length, wins } }
 }
-const jaccard = (a: number[], b: number[]): number => {
+export const jaccard = (a: number[], b: number[]): number => {
   if (!a.length || !b.length) return 0
   const sb = new Set(b); let inter = 0
   for (const x of a) if (sb.has(x)) inter++
@@ -891,6 +894,10 @@ export interface MslFuzzOpts {
   minTrainTrades: number
   minHoldoutTrades: number
   warmup: number
+  /** after ranking, also try each best setting with ONE extra indicator filter (default on) */
+  filterSearch?: boolean
+  /** time allowed for that filter search, ms (default 12 s) */
+  filterBudgetMs?: number
   /** stop sampling after this many ms and report what was tried */
   budgetMs: number
   seed: number
@@ -953,6 +960,9 @@ export interface MslFuzzResult {
   breakeven: number
   baseline: { trades: number; winRate: number | null; holdoutWinRate: number | null } | null
   top: MslFuzzReport[]
+  /** the best settings re-searched with ONE extra indicator filter each (a base signal is kept only when the filter agrees), with a replica script per combination */
+  combos?: ComboReport[]
+  comboNote?: string
   note: string
 }
 
@@ -965,7 +975,7 @@ interface Row { inputs: Record<string, MslInputValue>; e: number; trades: RowTra
 type RankOpts = Pick<MslFuzzOpts, 'barMinutes' | 'payout' | 'trainFrac' | 'keep' | 'top' | 'minTrainTrades' | 'minHoldoutTrades' | 'warmup' | 'utcOffsetHours'>
 
 /** shared by both strategy modes: rows of (settings, expiry, trades) -> train ranking -> holdout scoring -> top setups */
-interface RankDetail { tr: RowTrade[]; e: number; inputs: Record<string, MslInputValue>; lo: number; split: number; hi: number }
+interface RankDetail { tr: RowTrade[]; raw: RowTrade[]; e: number; inputs: Record<string, MslInputValue>; lo: number; split: number; hi: number }
 function rankRows(candles: Candle[], rows: Row[], defaults: Record<string, MslInputValue>, opt: RankOpts, maxE: number, tried: number): { top: MslFuzzReport[]; detail: RankDetail[]; baseline: MslFuzzResult['baseline']; zDef: number; trainBars: number; holdoutBars: number } | { error: string } {
   const n = candles.length
   const be = 1 / (1 + opt.payout)
@@ -1028,10 +1038,15 @@ function rankRows(candles: Candle[], rows: Row[], defaults: Record<string, MslIn
     }
   })
   const baseline = base ? { trades: base.tr.length, winRate: base.tr.length ? base.tr.filter((t) => t.win).length / base.tr.length : null, holdoutWinRate: (() => { const h = st(base.tr, split, hi); return h.trades ? h.wins / h.trades : null })() } : null
-  const detail: RankDetail[] = picked.map((x) => ({ tr: x.c.tr, e: x.c.r.e, inputs: x.c.r.inputs, lo, split, hi }))
+  const detail: RankDetail[] = picked.map((x) => ({ tr: x.c.tr, raw: x.c.r.trades, e: x.c.r.e, inputs: x.c.r.inputs, lo, split, hi }))
   return { top, detail, baseline, zDef, trainBars: split - lo, holdoutBars: hi - split }
 }
 
+interface ComboCtx {
+  scriptFor: (d: RankDetail) => ScriptFor | null
+  runScript: (script: string, e: number, inputs: Record<string, MslInputValue> | undefined, tag: string) => RowTrade[] | null
+  thin: (a: RowTrade[], e: number) => RowTrade[]
+}
 interface Sweepable { name: string; def: MslInputValue; draw: (rnd: () => number) => MslInputValue }
 
 /** a drawn setting where a 'fast' length lands above its 'slow' partner (fast/slow, fastLen/slowLen, fastP/slowP, fastMa/slowMa, ...) is the same setting with the two swapped - never waste a trial on the inverted one */
@@ -1051,6 +1066,7 @@ async function sampleAndRank(
   runOne: (inputs: Record<string, MslInputValue>, e: number, tag: string) => RowTrade[] | null,
   hooks: { yieldNow?: () => Promise<void>; cancelled?: () => boolean; progress?: (p: FuzzProgress) => void },
   tune?: (rep: MslFuzzReport, d: RankDetail, tr: { lo: number; split: number; hi: number }) => Promise<void>,
+  comboCtx?: ComboCtx,
 ): Promise<MslFuzzResult> {
   const be = 1 / (1 + opt.payout)
   const fail = (error: string, extra: Partial<MslFuzzResult> = {}): MslFuzzResult => ({ ok: false, error, kind, inputs: decls, sweepable: sweep.map((d) => d.name), bars: candles.length, trainBars: 0, holdoutBars: 0, trialsRun: 0, trialsPlanned: 0, stoppedEarly: false, zDeflated: 0, breakeven: be, baseline: null, top: [], note: '', ...extra })
@@ -1094,11 +1110,139 @@ async function sampleAndRank(
       try { await tune(r.top[i], r.detail[i], { lo: r.detail[i].lo, split: r.detail[i].split, hi: r.detail[i].hi }) } catch { /* a report without a script is still a report */ }
     }
   }
+  let combos: ComboReport[] | undefined, comboNote: string | undefined
+  if (opt.filterSearch !== false && r.detail.length) {
+    try {
+      prog({ phase: 'trying extra filters on the best settings', done: 0, total: 1 }); await yieldNow()
+      const nb = Math.min(3, r.detail.length)
+      const so = await searchFilters(candles, r.detail.slice(0, nb).map((d, i) => ({ rank: i + 1, e: d.e, raw: d.raw })), { lo: r.detail[0].lo, split: r.detail[0].split, hi: r.detail[0].hi },
+        { payout: opt.payout, keep: opt.keep, minTrainTrades: opt.minTrainTrades, minHoldoutTrades: opt.minHoldoutTrades, budgetMs: opt.filterBudgetMs ?? 12_000 }, { yieldNow, cancelled })
+      if (cancelled()) return fail('cancelled')
+      combos = so.combos
+      comboNote = `${so.tried.toLocaleString()} base x filter x window combinations scored from ${so.componentsTried} indicator filters${so.stoppedEarly ? ' (stopped at the time limit)' : ''}. A base signal is kept only when the filter fired the SAME direction within the last 1 / 3 / 6 bars. Ranked on the training slice, carried to the holdout with the bound widened for the number carried, and a filter can only "survive" if it also beats its own base setting on the holdout.`
+      // replica scripts for the best few (each verified against the native filtered trades)
+      if (comboCtx) {
+        const order = [...combos].sort((a, b) => ({ survives: 0, borderline: 1, 'does-not-survive': 2 }[a.verdict] - { survives: 0, borderline: 1, 'does-not-survive': 2 }[b.verdict]) || (b.holdout.lowDeflated ?? -1) - (a.holdout.lowDeflated ?? -1)).slice(0, 5)
+        const deadline = t0 + opt.budgetMs + 90_000
+        for (const cr of order) {
+          if (cancelled()) return fail('cancelled')
+          if (Date.now() > deadline) break
+          const d = r.detail[cr.baseRank - 1]
+          const kept = so.keptByBase.get(cr.baseRank)?.find((k) => k.comp.label === cr.filter.label && k.window === cr.filter.window)
+          const sf = comboCtx.scriptFor(d)
+          if (!sf || !kept) continue
+          prog({ phase: 'writing the filter replica scripts', done: order.indexOf(cr), total: order.length }); await yieldNow()
+          try {
+            const expiryMin = Math.max(1, Math.round(d.e * opt.barMinutes))
+            const base = r.top[cr.baseRank - 1]
+            const header = [
+              'Fuzz Lab - base strategy + extra filter',
+              `asset ${opt.asset ?? '?'} | ${opt.barMinutes < 1 ? `${opt.barMinutes * 60}s` : `${opt.barMinutes}m`} bars | expiry ${expiryMin} min (${d.e} bar${d.e === 1 ? '' : 's'}) | history ${candles.length} bars`,
+              `base setting #${cr.baseRank}: ${Object.keys(base.changedFromDefault).length ? Object.entries(base.changedFromDefault).map(([k, v]) => `${k}=${v}`).join(', ') : 'defaults'}`,
+              `filter: ${cr.filter.label} within ${cr.filter.window} bar${cr.filter.window === 1 ? '' : 's'} | verdict ${cr.verdict.replace(/-/g, ' ')} | holdout ${pct(cr.holdout.winRate)} on ${cr.holdout.trades} trades (base alone ${pct(cr.base.holdoutWinRate)} on ${cr.base.holdoutTrades}), breakeven ${pct(be)}`,
+              'Caveats: the filter was picked out of many on the training slice and checked once on the holdout. Run it on OTHER pairs and days, then shadow-trade it, before trusting it.',
+            ]
+            const c = composeComboScript({ script: sf.script, decls: sf.decls, inputs: sf.inputs, expiryMin, comp: kept.comp, window: kept.window, header })
+            let verified: NonNullable<ComboReport['script']>['verified'] = null
+            let error: string | undefined
+            if (c.signalLines === 0) error = 'the base script has no `call when` / `put when` line, so the filter could not be attached'
+            else {
+              try {
+                const run = comboCtx.runScript(c.script, d.e, undefined, `combo:${cr.rank}`)
+                if (run) {
+                  const t = comboCtx.thin(run, d.e), w1 = t.filter((x) => x.win).length
+                  const nw = kept.trades.filter((x) => x.win).length
+                  verified = { match: t.length === kept.trades.length && w1 === nw, searchTrades: kept.trades.length, scriptTrades: t.length, searchWins: nw, scriptWins: w1 }
+                } else error = 'the combined script did not run'
+              } catch { error = 'the combined script ran over the time limit, so it could not be verified' }
+            }
+            cr.script = { script: c.script, verified, signalLines: c.signalLines, ...(error ? { error } : {}) }
+          } catch { /* a combination without a script is still a result */ }
+        }
+      }
+    } catch (err) { comboNote = `the extra-filter search failed: ${err instanceof Error ? err.message : String(err)}` }
+  }
   const K = Math.min(opt.keep, rows.length)
   return {
-    ok: true, kind, inputs: decls, sweepable: sweep.map((d) => d.name), bars: n, trainBars: r.trainBars, holdoutBars: r.holdoutBars, trialsRun: run, trialsPlanned: planned, stoppedEarly,
+    ok: true, kind, combos, comboNote, inputs: decls, sweepable: sweep.map((d) => d.name), bars: n, trainBars: r.trainBars, holdoutBars: r.holdoutBars, trialsRun: run, trialsPlanned: planned, stoppedEarly,
     zDeflated: r.zDef, breakeven: be, baseline: r.baseline, top: r.top,
     note: `${slowSkipped ? `${slowSkipped} trial(s) were skipped because one run went over the ${Math.round(TRIAL_BUDGET_MS / 1000)} s per-run limit. ` : ''}The strategy's own defaults are the baseline. Settings were ranked on the first ${Math.round(opt.trainFrac * 100)}% of history, the best ${K} then scored on the unseen rest with a lower bound widened for ${K} candidates.`,
+  }
+}
+
+/** what a ranked setting needs to be written out as a script: the script text, its input declarations, and the input values to bake in (null = this setting has no MSL form) */
+interface ScriptFor { script: string; decls: MslInputDecl[]; inputs: Record<string, MslInputValue> }
+interface TuneCtx {
+  candles: Candle[]; opt: MslFuzzOpts; decls: MslInputDecl[]; be: number; barSec: number
+  runScript: (script: string, e: number, inputs: Record<string, MslInputValue> | undefined, tag: string) => RowTrade[] | null
+  thin: (a: RowTrade[], e: number) => RowTrade[]
+  stat: (a: RowTrade[], i0: number, i1: number) => { trades: number; winRate: number | null; wins: number }
+  scriptFor: (d: RankDetail) => ScriptFor | null
+}
+/** the replica of ONE ranked setting: the strategy written out as a script with THIS setting's own input values, its measured expiry and the out-of-sample-checked time filter */
+function makeTune(c: TuneCtx) {
+  const { candles, opt, decls, be, barSec, runScript, thin, stat } = c
+  const inner = async (rep: MslFuzzReport, d: RankDetail, w: { lo: number; split: number; hi: number }): Promise<void> => {
+    const sf = c.scriptFor(d)
+    if (!sf) return
+    const trainTrades = d.tr.filter((x) => x.index >= w.lo && x.index < w.split).map((x) => ({ time: candles[x.index].time + barSec, win: x.win }))
+    const plan = chooseSkips(trainTrades, be)
+    const expiryMin = Math.max(1, Math.round(d.e * opt.barMinutes))
+    const hasSkips = plan.windows.length > 0 || plan.dow !== null
+    const mk = (filterOn: boolean, header: string[]) => buildTunedScript({ script: sf.script, decls: sf.decls, inputs: sf.inputs, expiryMin, plan, filterOn, header })
+    // 1) the tuned script with the filter OFF must reproduce what the search measured
+    const off = mk(false, [])
+    let verified: TunedScript['verified'] = null
+    let offTrades: RowTrade[] | null = null
+    try {
+      offTrades = runScript(off.script, d.e, undefined, `tune0:${rep.rank}`)
+      if (offTrades) {
+        const t = thin(offTrades, d.e), w0 = t.filter((x) => x.win).length
+        verified = { match: t.length === d.tr.length && w0 === d.tr.filter((x) => x.win).length, searchTrades: d.tr.length, scriptTrades: t.length, searchWins: d.tr.filter((x) => x.win).length, scriptWins: w0 }
+      }
+    } catch { /* too slow: reported below */ }
+    // 2) with the filter ON, judged on the unseen holdout by actually running the script
+    const hOff = stat(thin(offTrades ?? d.tr, d.e), w.split, w.hi)
+    let hOn: { trades: number; winRate: number | null } | null = null
+    let on = false
+    let why = hasSkips ? '' : `no 2-hour block or weekday lost clearly in the training trades (${plan.basis}), so the filter windows are all switched off`
+    if (hasSkips) {
+      try {
+        const onRun = runScript(mk(true, []).script, d.e, undefined, `tune1:${rep.rank}`)
+        if (onRun) {
+          const q = stat(thin(onRun, d.e), w.split, w.hi)
+          hOn = { trades: q.trades, winRate: q.winRate }
+          const kept = hOff.trades ? q.trades / hOff.trades : 0
+          on = q.winRate !== null && hOff.winRate !== null && kept >= 0.6 && q.winRate >= hOff.winRate + 0.02
+          why = on
+            ? `skipping the hours chosen on the training slice raised the UNSEEN holdout win rate from ${pct(hOff.winRate)} to ${pct(q.winRate)} (${hOff.trades} -> ${q.trades} trades), so the filter ships ON`
+            : `skipping the hours chosen on the training slice did not clearly help the unseen holdout (${pct(hOff.winRate)} on ${hOff.trades} trades without it, ${pct(q.winRate)} on ${q.trades} with it), so the filter ships OFF - it is still in the script as inputs`
+        } else why = 'the filtered script could not be run, so the filter ships OFF'
+      } catch { why = 'the filtered script ran over the time limit, so the filter ships OFF' }
+    }
+    const holdTxt = `holdout ${pct(rep.holdout.winRate)} on ${rep.holdout.trades} trades (lower bound ${pct(rep.holdout.low95)}), breakeven ${pct(be)}`
+    const header = [
+      'Fuzz Lab - tuned version of your script',
+      `asset ${opt.asset ?? '?'} | ${opt.barMinutes < 1 ? `${opt.barMinutes * 60}s` : `${opt.barMinutes}m`} bars | expiry ${expiryMin} min (${d.e} bar${d.e === 1 ? '' : 's'}) | history ${candles.length} bars (train ${w.split - w.lo}, holdout ${w.hi - w.split})`,
+      `verdict: ${rep.verdict.replace(/-/g, ' ')} | train ${pct(rep.train.winRate)} on ${rep.train.trades} trades | ${holdTxt}`,
+      Object.keys(rep.changedFromDefault).length ? `tuned inputs: ${Object.entries(rep.changedFromDefault).map(([k, v]) => `${k} ${fmtV(defaultsOf(decls)[k])} -> ${fmtV(v)}`).join(', ')}` : 'tuned inputs: none - your own defaults were already the best setting found',
+      `time filter: ${why || 'n/a'}`,
+      'Caveats: the hours / weekday were picked from the training trades only and checked once on the holdout - a thin sample. Run it in the Backtest Lab on OTHER pairs and days, then shadow-trade it, before trusting it.',
+    ]
+    const final = mk(on, header)
+    rep.tuned = { script: final.script, verified, changed: final.changed, filter: { plan, on, holdoutOff: { trades: hOff.trades, winRate: hOff.winRate }, holdoutOn: hOn, why }, signalLines: final.signalLines }
+    if (final.signalLines === 0) rep.tuned.error = 'your script has no `call when` / `put when` line, so the time filter could not be attached - add `and fzHourOk` to your signal conditions by hand'
+  
+  }
+  return async (rep: MslFuzzReport, d: RankDetail, w: { lo: number; split: number; hi: number }): Promise<void> => {
+    try { await inner(rep, d, w) } catch (err) {
+      // never lose the replica: write the inputs into the script even when the verified / time-filtered build could not run
+      const sf = c.scriptFor(d)
+      if (!sf) return
+      const lines = sf.script.split('\n')
+      for (const x of sf.decls) { const v = sf.inputs[x.name]; if (v === undefined || x.line < 1 || x.line > lines.length) continue; lines[x.line - 1] = lines[x.line - 1].replace(new RegExp(`^(\\s*input\\s+${x.name}\\s*=\\s*)("[^"]*"|\\S+)`), `$1${typeof v === 'string' ? JSON.stringify(v) : String(v)}`) }
+      rep.tuned = { script: lines.join('\n'), verified: null, changed: [], filter: { plan: { windows: [], dow: null, basis: '' } as unknown as SkipPlan, on: false, holdoutOff: { trades: 0, winRate: null }, holdoutOn: null, why: 'the verified, time-filtered build could not be made' }, signalLines: 0, error: `the checks on this replica could not run (${err instanceof Error ? err.message : String(err)}); it is your script with this setting's inputs written in, unchecked` }
+    }
   }
 }
 
@@ -1147,56 +1291,8 @@ export async function runMslFuzz(
     } finally { clearBudget() }
   }
   const stat = (a: RowTrade[], i0: number, i1: number) => { const q = a.filter((x) => x.index >= i0 && x.index < i1); return { trades: q.length, winRate: q.length ? q.filter((x) => x.win).length / q.length : null, wins: q.filter((x) => x.win).length } }
-  const tune = async (rep: MslFuzzReport, d: RankDetail, w: { lo: number; split: number; hi: number }): Promise<void> => {
-    const trainTrades = d.tr.filter((x) => x.index >= w.lo && x.index < w.split).map((x) => ({ time: candles[x.index].time + barSec, win: x.win }))
-    const plan = chooseSkips(trainTrades, be)
-    const expiryMin = Math.max(1, Math.round(d.e * opt.barMinutes))
-    const hasSkips = plan.windows.length > 0 || plan.dow !== null
-    const mk = (filterOn: boolean, header: string[]) => buildTunedScript({ script: opt.script, decls, inputs: d.inputs, expiryMin, plan, filterOn, header })
-    // 1) the tuned script with the filter OFF must reproduce what the search measured
-    const off = mk(false, [])
-    let verified: TunedScript['verified'] = null
-    let offTrades: RowTrade[] | null = null
-    try {
-      offTrades = runScript(off.script, d.e, undefined, `tune0:${rep.rank}`)
-      if (offTrades) {
-        const t = thin(offTrades, d.e), w0 = t.filter((x) => x.win).length
-        verified = { match: t.length === d.tr.length && w0 === d.tr.filter((x) => x.win).length, searchTrades: d.tr.length, scriptTrades: t.length, searchWins: d.tr.filter((x) => x.win).length, scriptWins: w0 }
-      }
-    } catch { /* too slow: reported below */ }
-    // 2) with the filter ON, judged on the unseen holdout by actually running the script
-    const hOff = stat(thin(offTrades ?? d.tr, d.e), w.split, w.hi)
-    let hOn: { trades: number; winRate: number | null } | null = null
-    let on = false
-    let why = hasSkips ? '' : `no 2-hour block or weekday lost clearly in the training trades (${plan.basis}), so the filter windows are all switched off`
-    if (hasSkips) {
-      try {
-        const onRun = runScript(mk(true, []).script, d.e, undefined, `tune1:${rep.rank}`)
-        if (onRun) {
-          const q = stat(thin(onRun, d.e), w.split, w.hi)
-          hOn = { trades: q.trades, winRate: q.winRate }
-          const kept = hOff.trades ? q.trades / hOff.trades : 0
-          on = q.winRate !== null && hOff.winRate !== null && kept >= 0.6 && q.winRate >= hOff.winRate + 0.02
-          why = on
-            ? `skipping the hours chosen on the training slice raised the UNSEEN holdout win rate from ${pct(hOff.winRate)} to ${pct(q.winRate)} (${hOff.trades} -> ${q.trades} trades), so the filter ships ON`
-            : `skipping the hours chosen on the training slice did not clearly help the unseen holdout (${pct(hOff.winRate)} on ${hOff.trades} trades without it, ${pct(q.winRate)} on ${q.trades} with it), so the filter ships OFF - it is still in the script as inputs`
-        } else why = 'the filtered script could not be run, so the filter ships OFF'
-      } catch { why = 'the filtered script ran over the time limit, so the filter ships OFF' }
-    }
-    const holdTxt = `holdout ${pct(rep.holdout.winRate)} on ${rep.holdout.trades} trades (lower bound ${pct(rep.holdout.low95)}), breakeven ${pct(be)}`
-    const header = [
-      'Fuzz Lab - tuned version of your script',
-      `asset ${opt.asset ?? '?'} | ${opt.barMinutes < 1 ? `${opt.barMinutes * 60}s` : `${opt.barMinutes}m`} bars | expiry ${expiryMin} min (${d.e} bar${d.e === 1 ? '' : 's'}) | history ${candles.length} bars (train ${w.split - w.lo}, holdout ${w.hi - w.split})`,
-      `verdict: ${rep.verdict.replace(/-/g, ' ')} | train ${pct(rep.train.winRate)} on ${rep.train.trades} trades | ${holdTxt}`,
-      Object.keys(rep.changedFromDefault).length ? `tuned inputs: ${Object.entries(rep.changedFromDefault).map(([k, v]) => `${k} ${fmtV(defaultsOf(decls)[k])} -> ${fmtV(v)}`).join(', ')}` : 'tuned inputs: none - your own defaults were already the best setting found',
-      `time filter: ${why || 'n/a'}`,
-      'Caveats: the hours / weekday were picked from the training trades only and checked once on the holdout - a thin sample. Run it in the Backtest Lab on OTHER pairs and days, then shadow-trade it, before trusting it.',
-    ]
-    const final = mk(on, header)
-    rep.tuned = { script: final.script, verified, changed: final.changed, filter: { plan, on, holdoutOff: { trades: hOff.trades, winRate: hOff.winRate }, holdoutOn: hOn, why }, signalLines: final.signalLines }
-    if (final.signalLines === 0) rep.tuned.error = 'your script has no `call when` / `put when` line, so the time filter could not be attached - add `and fzHourOk` to your signal conditions by hand'
-  }
-  const res = await sampleAndRank('msl', candles, decls, sweep, opt, (inputs, e, tag) => runScript(opt.script, e, inputs, tag), hooks, tune)
+  const tune = makeTune({ candles, opt, decls, be, barSec, runScript, thin, stat, scriptFor: (d) => ({ script: opt.script, decls, inputs: d.inputs }) })
+  const res = await sampleAndRank('msl', candles, decls, sweep, opt, (inputs, e, tag) => runScript(opt.script, e, inputs, tag), hooks, tune, { scriptFor: (d) => ({ script: opt.script, decls, inputs: d.inputs }), runScript, thin })
   if (inferred.length && res.ok) res.note = `Inputs without a min / max were swept over 0.4x - 2.5x of their default: ${inferred.join(', ')}. ${res.note}`
   return res
 }
@@ -1228,9 +1324,28 @@ export async function runStrategyFuzz(
   const barSec = opt.barMinutes * 60
   const at = new Map<number, number>()
   candles.forEach((c, i) => at.set(c.time, i))
+  // a Strategy Lab strategy that has a native MSL form gets its own replica script per ranked setting (its params baked in as input defaults); the rest report the values only
+  const be = 1 / (1 + opt.payout)
+  const runScript = (script: string, e: number, inputs: Record<string, MslInputValue> | undefined, tag: string): RowTrade[] | null => {
+    setBudget(TRIAL_BUDGET_MS)
+    try {
+      const bt = backtestMslScript(candles, script, { asset: opt.asset, expiryBars: e, warmupBars: opt.warmup, inputs, runId: `fuzzstr:${tag}` })
+      return bt.ok ? bt.trades.map((x) => ({ index: x.index, win: x.win, dir: x.direction })) : null
+    } finally { clearBudget() }
+  }
+  const thin = (a: RowTrade[], e: number) => { const out: RowTrade[] = []; let busy = -1; for (const x of a) { if (x.index <= busy) continue; out.push(x); busy = x.index + e - 1 } return out }
+  const stat = (a: RowTrade[], i0: number, i1: number) => { const q = a.filter((x) => x.index >= i0 && x.index < i1); return { trades: q.length, winRate: q.length ? q.filter((x) => x.win).length / q.length : null, wins: q.filter((x) => x.win).length } }
+  const tune = MSL_CONVERTIBLE.includes(o.strategyId)
+    ? makeTune({ candles, opt, decls, be, barSec, runScript, thin, stat, scriptFor: (d) => {
+        const g = strategyToMsl(o.strategyId, d.inputs as Record<string, number | string>, d.e)
+        if (!g.ok) return null
+        const li = listScriptInputs(g.script)
+        return li.ok ? { script: g.script, decls: li.inputs, inputs: {} } : null
+      } })
+    : undefined
   return sampleAndRank('strategy', candles, decls, sweep, opt, (inputs, e) => {
     const params = { ...defs, ...inputs } as Record<string, number | string>
-    const bt = labBacktest(candles, o.asset, o.tf, { strategy: o.strategyId, params, mode: 'binary', payout: opt.payout, expiryBars: e, warmupBars: opt.warmup })
+    const bt = labBacktest(candles, o.asset, o.tf, { strategy: o.strategyId, params, mode: 'binary', payout: opt.payout, expiryBars: e, warmupBars: opt.warmup, amount: 1, startEquity: 1e12 }) // equity must never run out: the lab backtester STOPS trading when it does, which would silently cut a losing setting's history short
     const out: RowTrade[] = []
     for (const t of bt.trades) {
       if (t.status === 'push' || t.entryTs === undefined) continue
@@ -1239,5 +1354,11 @@ export async function runStrategyFuzz(
       out.push({ index: idx, win: t.status === 'won', dir: t.side })
     }
     return out
-  }, hooks)
+  }, hooks, tune, { scriptFor: (d) => {
+    if (!MSL_CONVERTIBLE.includes(o.strategyId)) return null
+    const g = strategyToMsl(o.strategyId, d.inputs as Record<string, number | string>, d.e)
+    if (!g.ok) return null
+    const li = listScriptInputs(g.script)
+    return li.ok ? { script: g.script, decls: li.inputs, inputs: {} } : null
+  }, runScript, thin })
 }

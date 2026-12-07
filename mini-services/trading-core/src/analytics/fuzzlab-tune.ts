@@ -83,11 +83,12 @@ export interface TuneOut { script: string; signalLines: number; changed: { name:
 
 export const FILTER_INPUT_NAMES = ['useHourFilter', 'skipFrom1', 'skipTo1', 'skipFrom2', 'skipTo2', 'skipFrom3', 'skipTo3', 'skipDow'] as const
 
-export function buildTunedScript(o: TuneIn): TuneOut {
-  const lines = o.script.replace(/\r\n/g, '\n').split('\n')
+/** write the chosen input values into the `input name = default` lines and the measured expiry into the `expiry =` line (shared by the time-filter and the extra-filter builders) */
+export function bakeLines(script: string, decls: MslInputDecl[], inputs: Record<string, MslInputValue>, expiryMin: number): { lines: string[]; changed: TuneOut['changed']; hadExpiry: boolean } {
+  const lines = script.replace(/\r\n/g, '\n').split('\n')
   const changed: TuneOut['changed'] = []
-  for (const d of o.decls) {
-    const now = o.inputs[d.name]
+  for (const d of decls) {
+    const now = inputs[d.name]
     if (now === undefined || same(now, d.def)) continue
     const idx = d.line - 1
     const re = new RegExp(`^(\\s*input\\s+${d.name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\s*=\\s*)("[^"]*"|'[^']*'|\\S+)`)
@@ -102,9 +103,14 @@ export function buildTunedScript(o: TuneIn): TuneOut {
     if (/^\s*expiry\s*=/.test(lines[i])) {
       hadExpiry = true
       const [code, comment] = splitComment(lines[i])
-      lines[i] = `expiry = ${o.expiryMin}  # fuzz lab: measured at this expiry | was: ${code.replace(/^\s*expiry\s*=\s*/, '').trim()}${comment ? ` ${comment}` : ''}`
+      lines[i] = `expiry = ${expiryMin}  # fuzz lab: measured at this expiry | was: ${code.replace(/^\s*expiry\s*=\s*/, '').trim()}${comment ? ` ${comment}` : ''}`
     }
   }
+  return { lines, changed, hadExpiry }
+}
+
+export function buildTunedScript(o: TuneIn): TuneOut {
+  const { lines, changed, hadExpiry } = bakeLines(o.script, o.decls, o.inputs, o.expiryMin)
   // the time filter block, placed after the last `input` line
   let lastInput = -1
   lines.forEach((l, i) => { if (/^\s*input\s/.test(l)) lastInput = i })

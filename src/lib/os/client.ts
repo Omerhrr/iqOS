@@ -6474,6 +6474,19 @@ export interface FuzzMslResult {
   ok: boolean; error?: string; kind: 'msl' | 'strategy'; sweepable: string[]; bars: number; trainBars: number; holdoutBars: number; trialsRun: number; trialsPlanned: number; stoppedEarly: boolean
   zDeflated: number; breakeven: number; baseline: { trades: number; winRate: number | null; holdoutWinRate: number | null } | null
   top: FuzzMslSetup[]; note: string
+  /** the best settings re-searched with ONE extra indicator filter each, with a replica script per kept combination */
+  combos?: FuzzCombo[]; comboNote?: string
+}
+export interface FuzzCombo {
+  rank: number; baseRank: number
+  filter: { label: string; family: string; params: Record<string, number | string>; mode: string; window: number }
+  verdict: FuzzVerdict; verdictWhy: string
+  train: FuzzStatBlock
+  holdout: FuzzHoldout
+  all: { trades: number; wins: number; winRate: number | null }
+  base: { holdoutTrades: number; holdoutWinRate: number | null }
+  lift: number | null; keptShare: number | null; candidates: number
+  script?: { script: string; verified: { match: boolean; searchTrades: number; scriptTrades: number; searchWins: number; scriptWins: number } | null; signalLines: number; error?: string }
 }
 export interface FuzzPairResult { asset: string; otc: boolean; bars: number; barsRequested: number; builtin?: FuzzBuiltinResult; msl?: FuzzMslResult; error?: string; ms: number; label?: string; script?: string }
 export interface FuzzState {
