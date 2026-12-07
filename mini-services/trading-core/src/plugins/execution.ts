@@ -23,6 +23,8 @@ import { Store } from '../store'
 import { classifyRegime } from '../analytics/regime'
 import { classifySession } from '../analytics/session'
 import { brokerSettleDecision, type BrokerLookupResult } from '../analytics/brokersettle'
+import { brokerNowMs, noteOrderRtt, orderLeadMs, sleepUntilBroker, startBrokerClockSync, brokerClockInfo } from '../lib/brokerclock'
+import { DEFAULT_ENTRY_TIMING, normalizeEntryTiming, planEntry, predictNominal, describePlan, type EntryTimingConfig, type EntryPlan } from '../analytics/entrytiming'
 
 export interface RiskConfig {
   maxStake: number
@@ -71,6 +73,8 @@ export class ExecutionService {
   private lastLiveGateWarnTs = 0
 
   risk: RiskConfig = { ...DEFAULT_RISK }
+  /** how turbo/binary (1-5 min) live orders are timed against the BROKER's clock - see analytics/entrytiming.ts. Per-order `entryTiming` overrides it. */
+  entryTiming: EntryTimingConfig = { ...DEFAULT_ENTRY_TIMING }
   liveReady = false
   accountSource: 'paper' | 'iq' = 'paper'
   private lastLiveError = ''
@@ -95,7 +99,10 @@ export class ExecutionService {
         lossStreakCooldown: num(c.lossStreakCooldown, this.risk.lossStreakCooldown),
         cooldownSeconds: num(c.cooldownSeconds, this.risk.cooldownSeconds),
       }
+      if (c.entryTiming && typeof c.entryTiming === 'object') this.entryTiming = normalizeEntryTiming(c.entryTiming as Partial<EntryTimingConfig>)
     }
+    // measure the offset between this machine and IQ's server clock (the sidecar serves it on /clock) - the entry planner and every time read use it
+    startBrokerClockSync(() => (this.market ? this.liveUrl() : ''))
     // spot/cfd TP-SL + margin checks ride the candle stream
     this.unsubscribers.push(
       ctx.bus.on('candle', ({ asset, tf, candle, closed }) => {
@@ -244,7 +251,7 @@ export class ExecutionService {
   }
 
   private now(): number {
-    return Math.floor(Date.now() / 1000)
+    return Math.floor(brokerNowMs() / 1000) // the BROKER's clock (offset-corrected), so expiry sweeps line up with IQ's own expiries
   }
 
   /** What the model believed AT THE INSTANT of entry - captured on every
@@ -336,6 +343,26 @@ export class ExecutionService {
     return { ok: true }
   }
 
+  /** change (and persist) the live entry-timing mode */
+  setEntryTiming(patch: Partial<EntryTimingConfig>): EntryTimingConfig {
+    this.entryTiming = normalizeEntryTiming(patch, this.entryTiming)
+    try {
+      const saved = this.store.getSentinelState()
+      this.store.saveSentinelState({ ...((saved?.config as Record<string, unknown>) ?? {}), ...this.risk, entryTiming: this.entryTiming }, saved?.hwm ?? 0)
+    } catch { /* best effort */ }
+    return this.entryTiming
+  }
+
+  /** what an order of `minutes` would do if sent right now, with and without the planner - for the UI and for scripts */
+  previewEntry(minutes: number, patch?: Partial<EntryTimingConfig>): { clock: ReturnType<typeof brokerClockInfo>; nominal: { runsSec: number; expiry: string; boundaryJumped: boolean }; plan: EntryPlan & { text: string; expiryIso: string } } {
+    const cfg = normalizeEntryTiming({ mode: 'wait', ...patch }, this.entryTiming)
+    const lead = orderLeadMs()
+    const now = brokerNowMs()
+    const nom = predictNominal(now + lead, minutes)
+    const plan = planEntry(now, cfg, minutes, lead)
+    return { clock: brokerClockInfo(), nominal: { runsSec: nom.remainingSec, expiry: new Date(nom.expiryMs).toISOString(), boundaryJumped: nom.boundaryJumped }, plan: { ...plan, text: describePlan(plan), expiryIso: plan.expiryMs ? new Date(plan.expiryMs).toISOString() : '' } }
+  }
+
   setRisk(patch: Partial<RiskConfig>): RiskConfig {
     this.risk = { ...this.risk, ...patch }
     // persist so limits survive kernel restarts
@@ -402,6 +429,8 @@ export class ExecutionService {
     note?: string
     /** the calling trader's Feed-family setting. Last line of defence behind each trader's own pool filter: 'real' refuses any -OTC ticker, 'otc' refuses any non -OTC ticker. */
     marketScope?: 'all' | 'real' | 'otc'
+    /** per-order override of the entry-timing mode (turbo/binary 1-5 min, live only) */
+    entryTiming?: Partial<EntryTimingConfig>
   }): Promise<{ ok: boolean; position?: Position; error?: string }> {
     const isOtcTicker = req.asset.toUpperCase().includes('-OTC')
     if (req.marketScope === 'real' && isOtcTicker) return { ok: false, error: `market scope is REAL only - ${req.asset} is an OTC feed, skipped` }
@@ -411,7 +440,7 @@ export class ExecutionService {
       try {
         const ow = this.ctx.use<{ check: (a: string, startSec: number, durSec: number) => { block: boolean; reason?: string } }>('otcwatch')
         const durSec = req.expirySec !== undefined ? req.expirySec : (req.expiryBars ?? 1) * (TIMEFRAME_SECONDS[req.tf] ?? 60)
-        const g = ow.check(req.asset, Math.floor(Date.now() / 1000), durSec)
+        const g = ow.check(req.asset, Math.floor(brokerNowMs() / 1000), durSec)
         if (g.block) return { ok: false, error: g.reason ?? 'OTC jump gate' }
       } catch { /* otcwatch plugin not loaded - gate off */ }
     }
@@ -555,6 +584,7 @@ export class ExecutionService {
     sl?: number
     kind?: TradeKind
     note?: string
+    entryTiming?: Partial<EntryTimingConfig>
   }): Promise<{ ok: boolean; position?: Position; error?: string }> {
     if (!this.liveReady) return { ok: false, error: this.lastLiveError || 'live broker not connected (start the iqair sidecar and connect in Settings)' }
     const kind: TradeKind = req.kind ?? 'binary'
@@ -639,6 +669,35 @@ export class ExecutionService {
     // round-trip is in flight (see riskCheck's TOCTOU note)
     this.liveOrdersInFlight++
     try {
+      // ENTRY TIMING (analytics/entrytiming.ts). A turbo/binary option expires on a minute boundary > 30 s after the order lands on the BROKER's clock, so "1 min" really runs 31-90 s depending on the
+      // second it lands on. In 'wait' mode the order is held until it lands where the option runs exactly the wanted length (e.g. 33 s: wait for :27, expiry :00) and the exact expiry is sent to the broker.
+      let timingNote = ''
+      let expiredEpoch: number | undefined
+      let plannedExpirySec: number | undefined
+      let plannedRunSec: number | undefined
+      if ((kind === 'binary' || kind === 'turbo') && expiryMin >= 1 && expiryMin <= 5) {
+        const tcfg = normalizeEntryTiming(req.entryTiming, this.entryTiming)
+        const lead = orderLeadMs()
+        if (tcfg.mode === 'wait') {
+          const plan = planEntry(brokerNowMs(), tcfg, expiryMin, lead)
+          if (!plan.ok) return { ok: false, error: `entry timing: ${plan.reason}` }
+          if (plan.waitMs > tcfg.maxWaitSec * 1000) {
+            if (tcfg.onTooLong === 'reject') return { ok: false, error: `entry timing: the next moment this order would run ${Math.round(plan.runSec)} s is ${Math.round(plan.waitMs / 1000)} s away (limit ${tcfg.maxWaitSec} s) - skipped` }
+          } else {
+            if (plan.waitMs > 50) await sleepUntilBroker(plan.sendAtMs)
+            if (!this.liveReady) return { ok: false, error: 'live broker disconnected while the order waited for its entry second' }
+            expiredEpoch = Math.round(plan.expiryMs / 1000)
+            plannedExpirySec = expiredEpoch
+            plannedRunSec = plan.runSec
+            timingNote = describePlan(plan)
+          }
+        }
+        if (expiredEpoch === undefined) {
+          const pr = predictNominal(brokerNowMs() + lead, expiryMin)
+          plannedRunSec = pr.remainingSec
+          timingNote = `broker rule: a ${expiryMin} min order landing now runs ~${pr.remainingSec} s${pr.boundaryJumped ? ' (it jumps a boundary: entered in the last 30 s of the minute)' : ''}`
+        }
+      }
       const res = await fetch(`${this.liveUrl()}/trade`, {
         method: 'POST',
         headers: { 'content-type': 'application/json' },
@@ -648,6 +707,7 @@ export class ExecutionService {
           amount: req.amount,
           direction: req.side === 'call' ? 'call' : 'put',
           expiry_minutes: expiryMin,
+          ...(expiredEpoch !== undefined ? { expired_epoch: expiredEpoch } : {}),
           // blitz is sub-minute - expiryMin would floor/round it to a whole
           // minute and silently trade the wrong duration, so the sidecar
           // reads expiry_seconds instead for blitz (see /trade's
@@ -665,6 +725,7 @@ export class ExecutionService {
         payout?: number
         mode?: string
         expired?: number
+        timing?: { rttMs?: number; sentServerMs?: number | null; viaRawExpiry?: boolean }
       }
       if (!data.ok || data.order_id === undefined || data.order_id === null) {
         // THE PHANTOM-ORDER BUG: an ok response without an order_id used to
@@ -676,6 +737,7 @@ export class ExecutionService {
         return { ok: false, error: data.error ?? 'sidecar accepted the order but returned no order id - CHECK the IQ trades page before sending again (the order may have landed)' }
       }
       const orderId = String(data.order_id)
+      if (typeof data.timing?.rttMs === 'number') noteOrderRtt(data.timing.rttMs)
       // THE REROUTE BUG: the sidecar's /trade handler silently reroutes an
       // options-family order to whichever instrument family the account
       // actually offers for that ticker (binary/turbo requested but only
@@ -745,7 +807,7 @@ export class ExecutionService {
         // blitz is sub-minute - falling back to expiryMin*60 here would round
         // e.g. a 5s blitz trade up to a full minute whenever the broker
         // doesn't echo `expired` back, badly misreporting when it actually settles
-        settlesAt: isCfd ? undefined : echoExp ?? this.now() + (effectiveKind === 'blitz' ? expirySec : expiryMin * 60),
+        settlesAt: isCfd ? undefined : echoExp ?? plannedExpirySec ?? this.now() + (effectiveKind === 'blitz' ? expirySec : expiryMin * 60),
         // THE BUG: this Position literal never carried `note` through, unlike
         // the paper-order branch above (`note: req.note`). Every live trade's
         // `note` therefore came back as `bot:${bot.id}` ... undefined, so
@@ -765,7 +827,11 @@ export class ExecutionService {
       Object.assign(position, this.snapshotSignal(req.asset, req.tf ?? '1m'))
       this.store.insertPosition(position)
       this.ctx.bus.emit('positionOpened', { position })
-      this.ctx.bus.emit('alert', { level: 'success', message: `LIVE ${kind.toUpperCase()} order ${data.order_id} placed via iqair`, ts: this.now() })
+      // what the option REALLY runs: the broker's echoed expiry minus the second it actually landed (the sidecar reports it) - logged next to the plan so a drift shows up
+      const sentS = typeof data.timing?.sentServerMs === 'number' ? data.timing.sentServerMs / 1000 : undefined
+      const actualRun = echoExp !== undefined && sentS !== undefined ? Math.round((echoExp - sentS) * 10) / 10 : undefined
+      if (timingNote || actualRun !== undefined) this.ctx.log('execution', `live ${kind} ${data.order_id} timing: ${timingNote}${actualRun !== undefined ? ` | broker says it runs ${actualRun} s${plannedRunSec !== undefined && Math.abs(actualRun - plannedRunSec) > 2.5 ? ` (PLANNED ${plannedRunSec} s - off by ${Math.round((actualRun - plannedRunSec) * 10) / 10} s)` : ''}` : ''}`)
+      this.ctx.bus.emit('alert', { level: 'success', message: `LIVE ${kind.toUpperCase()} order ${data.order_id} placed via iqair${actualRun !== undefined ? ` - runs ${actualRun} s` : plannedRunSec !== undefined ? ` - runs ~${Math.round(plannedRunSec)} s` : ''}`, ts: this.now() })
       // IQ deducts the stake immediately - true up the displayed balance
       setTimeout(() => void this.syncLiveBalance(), 4000)
       if (!isCfd) {

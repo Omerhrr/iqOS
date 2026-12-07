@@ -1132,7 +1132,52 @@ def _reconcile_recent_open(active_id, amount, direction, symbol=None, max_age_se
     return None
 
 
-def _buy_fast(amount, active_id, direction, expiry_minutes, symbol=None):
+# ---- BROKER CLOCK ----------------------------------------------------------------------------------------------------------------------------
+# IQ expires a turbo/binary option on a minute boundary decided by ITS clock, not this machine's, so the kernel needs to know how far apart the two are. The websocket's timeSync
+# stream carries the server's timestamp; this sampler notes the local time each time it CHANGES. A sample is (server stamp - local time at receipt) = true offset minus the network
+# delay, so the HIGHEST recent sample is the one with the least delay = the best estimate. Served on GET /clock (works before /connect: serverMs is then null).
+_clk_lock = threading.Lock()
+_clk_samples = []      # (local_ts, offset_ms) newest last
+_clk_last_raw = None
+_clk_changes = 0
+_last_buy_timing = {}  # filled by _buy_fast: when the order LEFT (broker ms), how long the broker took to answer
+
+def _clock_sampler():
+    global _clk_last_raw, _clk_changes
+    while True:
+        try:
+            c = _client
+            if c is not None:
+                ts = c.api.timesync.server_timestamp  # seconds (float) of the last timeSync message
+                if ts is not None and ts != _clk_last_raw:
+                    _clk_last_raw = ts
+                    _clk_changes += 1
+                    if _clk_changes >= 3:  # the first values are the library's own initial guess, not a server stamp
+                        now = time.time()
+                        with _clk_lock:
+                            _clk_samples.append((now, ts * 1000.0 - now * 1000.0))
+                            cut = now - 120
+                            while _clk_samples and _clk_samples[0][0] < cut:
+                                _clk_samples.pop(0)
+        except Exception:  # noqa: BLE001
+            pass
+        time.sleep(0.02)
+
+threading.Thread(target=_clock_sampler, daemon=True).start()
+
+def _clock_offset_ms():
+    """broker clock minus this machine's clock (ms), or None before there is a usable sample"""
+    with _clk_lock:
+        if not _clk_samples:
+            return None
+        return max(o for _, o in _clk_samples)
+
+def _broker_now_ms():
+    off = _clock_offset_ms()
+    return None if off is None else time.time() * 1000.0 + off
+
+
+def _buy_fast(amount, active_id, direction, expiry_minutes, symbol=None, expired_epoch=None):
     """Direct buyv3 order with a pre-resolved active_id: ONE websocket round
     trip, no per-order init re-scan. Mirrors iqair's _buy_once response wait.
     Returns (True, order_id, expired_unix | None) or (False, reason, None).
@@ -1141,14 +1186,22 @@ def _buy_fast(amount, active_id, direction, expiry_minutes, symbol=None):
     req_id = f"iqos-{int(time.time() * 1000)}"
     _client.api.buy_multi_option = {}
     _client.api.buy_successful = None
-    _client.api.buyv3(amount, active_id, direction, expiry_minutes, req_id)
+    sent_local = time.time()
+    _last_buy_timing.clear()
+    _last_buy_timing.update({"sentServerMs": _broker_now_ms(), "viaRawExpiry": bool(expired_epoch)})
+    if expired_epoch:
+        # the kernel's entry planner chose the exact expiry (a minute boundary on the BROKER's clock) - send it as is instead of letting the library derive one from the second it runs at
+        _client.api.buyv3_by_raw_expired(amount, active_id, direction, "turbo", int(expired_epoch), req_id)
+    else:
+        _client.api.buyv3(amount, active_id, direction, expiry_minutes, req_id)
     deadline = time.time() + 10
     resp = None
     while time.time() < deadline:
         resp = (_client.api.buy_multi_option or {}).get(req_id)
         if isinstance(resp, dict) and (resp.get("id") is not None or resp.get("message")):
             break
-        time.sleep(0.15)
+        time.sleep(0.02)
+    _last_buy_timing["rttMs"] = round((time.time() - sent_local) * 1000.0)
     if not isinstance(resp, dict):
         print(f"[sidecar] buy timeout: {active_id} x {amount} ({expiry_minutes}m)")
         # Task 58 (P1): a timeout is NOT a rejection - the websocket round-trip
@@ -1732,6 +1785,12 @@ class Handler(BaseHTTPRequestHandler):
                 },
             }))
 
+        if path == "/clock":
+            # the broker's clock: serverMs = IQ's time right now (None until a timeSync sample exists), offsetMs = broker minus this machine, localMs = this machine
+            off = _clock_offset_ms()
+            now_ms = time.time() * 1000.0
+            return self._send(_ok({"serverMs": (now_ms + off) if off is not None else None, "localMs": now_ms, "offsetMs": off, "samples": len(_clk_samples)}))
+
         if _client is None:
             return self._send(_err("not connected - POST /connect first"), 400)
 
@@ -2178,6 +2237,10 @@ class Handler(BaseHTTPRequestHandler):
                     amount = float(body.get("amount", 0))
                     direction = (body.get("direction") or "call").lower()
                     expiry = int(body.get("expiry_minutes", 1))
+                    try:
+                        expired_epoch_raw = int(body.get("expired_epoch")) if body.get("expired_epoch") else None
+                    except (TypeError, ValueError):
+                        expired_epoch_raw = None
                     # blitz is sub-minute - expiry_minutes alone can't express
                     # a 5s/10s/15s/30s duration, so the kernel sends the exact
                     # seconds separately for blitz orders only (see _buy_blitz)
@@ -2188,6 +2251,7 @@ class Handler(BaseHTTPRequestHandler):
                     leverage = body.get("leverage")
                     strike_offset = body.get("strike_offset_pct")
                     expired = None  # broker echo of the real expiration (options family)
+                    _last_buy_timing.clear()  # only a turbo/binary buyv3 fills it - never report a previous order's timing
                     if amount <= 0 or not asset:
                         return self._send(_err("asset and positive amount required"), 400)
 
@@ -2278,7 +2342,7 @@ class Handler(BaseHTTPRequestHandler):
                                 # -> active_id null -> server rejection
                                 # ("ActiveId is not nullable")
                                 fallback_expiry = max(1, min(5, round(blitz_duration_sec / 60))) if requested_group == "blitz" else expiry
-                                check, order_id, expired = _buy_fast(amount, int(tb_id), direction, fallback_expiry, symbol=asset)
+                                check, order_id, expired = _buy_fast(amount, int(tb_id), direction, fallback_expiry, symbol=asset, expired_epoch=(expired_epoch_raw if requested_group != "blitz" else None))
                                 # tb_group may differ from requested_group when
                                 # the account only carries this ticker in the
                                 # OTHER turbo/binary group - say so, same as
@@ -2317,7 +2381,7 @@ class Handler(BaseHTTPRequestHandler):
 
                     if not check:
                         return self._send(_err(f"order rejected: {order_id}"), 502)
-                    return self._send(_ok({"order_id": order_id, "mode": mode, "asset": asset, "expired": expired}))
+                    return self._send(_ok({"order_id": order_id, "mode": mode, "asset": asset, "expired": expired, "timing": dict(_last_buy_timing)}))
 
                 if path == "/close_trade":
                     mode = (body.get("mode") or "turbo").lower()

@@ -269,6 +269,8 @@ import { stepSage, sageKey, sageRec, sageStats, sageText } from './sage'
 import { readSp, readSsp, type SpPoint, type ShockMode, type PressureMode } from './sp'
 import { stepLimit, limitKey, limitRec, limitText, buildLevelBook, type LimitMode } from './sagelimit'
 import { stepHold, holdKey, holdRec, clearHolds, inReplay, replayBypassOn, stepBypass, clearBypass } from './timing'
+import { brokerNowMs, iqZoneHours, orderLeadMs } from '../lib/brokerclock'
+import { planEntry, predictNominal, normalizeEntryTiming, DEFAULT_ENTRY_TIMING } from './entrytiming'
 import { liveRiskOutcomes, riskStats, sessionAt, minsIn, minsLeft, inWindow, inDates, weekendAt, type RiskOutcome } from './mslrisk'
 import { readPullback, PB_MIN_BARS, type PullbackRead } from './pullback'
 import { readSnr, readFibs, readZones, readTrend, FASTLEVELS_MIN_FAST } from './fastlevels'
@@ -3491,7 +3493,7 @@ function pbMethod(name: string, args: MslValue[], ctx: EvalEnv, tf: string | und
 
 /** `timing.*` - MSL's sense of time (analytics/timing.ts): `timing.hold(name, cond, dir, seconds, minAtr, abortAtr)` is a confirmation window (arm on cond, watch price for N seconds, fire once if it moved with dir, abort if it went against it / went nowhere / the analysis disappeared); `state/waited/left/move/why(name)` read it; `barAge/barLeft/second/minute/hour/dow()` are clock reads. hold is LIVE-ONLY, the clock reads replay in a backtest. */
 function evalNowMs(ctx: EvalEnv): number {
-  return ctx.liveNowMs ?? (inMslBacktest() && ctx.series?.time?.length ? (ctx.series.time[ctx.series.time.length - 1] + barSpacingSec(ctx.series)) * 1000 : Date.now())
+  return ctx.liveNowMs ?? (inMslBacktest() && ctx.series?.time?.length ? (ctx.series.time[ctx.series.time.length - 1] + barSpacingSec(ctx.series)) * 1000 : brokerNowMs())
 }
 function timingMethod(name: string, args: MslValue[], ctx: EvalEnv): MslValue {
   const nowMs = evalNowMs(ctx)
@@ -3622,10 +3624,29 @@ function timingMethod(name: string, args: MslValue[], ctx: EvalEnv): MslValue {
       return name === 'barAge' ? Math.min(age, sp) : Math.max(0, sp - age)
     }
     case 'second': return new Date(nowMs).getUTCSeconds()
+    // ---- the BROKER's clock and what an order would really run (analytics/entrytiming.ts). Live these read IQ's clock (offset-corrected), in a backtest the evaluated bar's close time. ----
+    case 'runs': { // timing.runs([minutes = 1]) seconds a turbo/binary order of that nominal length would REALLY run if it landed now (the 1 min that becomes 1:29 shows up here)
+      const m = args.length > 0 ? Number(args[0]) : 1
+      if (!Number.isFinite(m) || m < 1 || m > 5) throw new MslRuntimeError('timing.runs(minutes) needs 1-5')
+      return predictNominal(nowMs + (inMslBacktest() ? 0 : orderLeadMs()), Math.round(m)).remainingSec
+    }
+    case 'toBoundary': return (60000 - (nowMs % 60000)) / 1000 // seconds to the next :00 on the broker clock
+    case 'entryIn': case 'entryOk': { // timing.entryIn(wantSec [, tolSec = 2]) seconds until an order lands where it runs wantSec (0 = now is fine); timing.entryOk(...) = 1 when entering now is within tolerance
+      const want = Number(args[0]), tol = args.length > 1 ? Number(args[1]) : 2
+      if (!Number.isFinite(want) || want <= 0 || !Number.isFinite(tol) || tol < 0) throw new MslRuntimeError(`timing.${name}(wantSec [, tolSec]) needs a positive length in seconds`)
+      const plan = planEntry(nowMs, normalizeEntryTiming({ mode: 'wait', wantSec: want, tolSec: tol }, DEFAULT_ENTRY_TIMING), 1, inMslBacktest() ? 0 : orderLeadMs())
+      if (!plan.ok) return name === 'entryOk' ? 0 : 999
+      return name === 'entryOk' ? (plan.waitMs <= 60 ? 1 : 0) : Math.round(plan.waitMs) / 1000
+    }
+    case 'iqClock': { // the platform's DISPLAYED time as "HH:MM:SS" in the zone set with /broker_clock?tz= (default UTC+1) - the same instant as UTC, only written in IQ's zone
+      const d = new Date(nowMs + iqZoneHours() * 3600000)
+      return `${String(d.getUTCHours()).padStart(2, '0')}:${String(d.getUTCMinutes()).padStart(2, '0')}:${String(d.getUTCSeconds()).padStart(2, '0')}`
+    }
+    case 'iqHour': return new Date(nowMs + iqZoneHours() * 3600000).getUTCHours()
     case 'minute': return new Date(nowMs).getUTCMinutes()
     case 'hour': return new Date(nowMs).getUTCHours()
     case 'dow': return new Date(nowMs).getUTCDay()
-    default: throw new MslRuntimeError(`unknown timing method "timing.${name}(...)" - use hold/sage/sageState/sageWhy/sageClass/sageDip/sageText/limit/limitState/limitWhy/limitKind/limitLevel/limitClass/limitText/state/why/waited/left/move/barAge/barLeft/lag/second/minute/hour/dow`)
+    default: throw new MslRuntimeError(`unknown timing method "timing.${name}(...)" - use hold/sage/sageState/sageWhy/sageClass/sageDip/sageText/limit/limitState/limitWhy/limitKind/limitLevel/limitClass/limitText/state/why/waited/left/move/barAge/barLeft/lag/second/minute/hour/dow/runs/toBoundary/entryIn/entryOk/iqClock/iqHour`)
   }
 }
 /** `clock.*` - REAL-MARKET TIME SCHEDULE (measured, research-backed): deterministic off the evaluated
