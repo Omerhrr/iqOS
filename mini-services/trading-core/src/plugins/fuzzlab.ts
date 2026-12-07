@@ -99,8 +99,8 @@ export class FuzzLabService {
     if (mode === 'strategy' && !STRATEGIES.some((x) => x.id === o.strategyId)) return { ok: false, error: `strategy mode needs a Strategy Lab \`strategyId\` (see /fuzz_catalog); got '${String(o.strategyId)}'` }
     const bars = Math.max(MIN_BARS, Math.min(5000, Math.round(Number(o.bars) || 3000)))
     const expiryBars = (Array.isArray(o.expiryBars) && o.expiryBars.length ? o.expiryBars : mode === 'builtin' ? [1, 2, 3, 5] : [3])
-      .map((x) => Math.round(Number(x))).filter((x) => Number.isFinite(x) && x >= 1 && x <= 15).slice(0, 6)
-    if (!expiryBars.length) return { ok: false, error: 'expiryBars must hold whole numbers between 1 and 15' }
+      .map((x) => Math.round(Number(x))).filter((x) => Number.isFinite(x) && x >= 1 && x <= 60).slice(0, 10)
+    if (!expiryBars.length) return { ok: false, error: 'expiryBars must hold whole numbers between 1 and 60' }
     const payout = Number.isFinite(Number(o.payout)) && Number(o.payout) > 0 && Number(o.payout) <= 2 ? Number(o.payout) : 0.85
     const labOk = new Set(labCatalog().map((x) => x.id))
     const families = (Array.isArray(o.families) && o.families.length ? o.families : ALL_FAMILIES).filter((f): f is FuzzFamilyId => (ALL_FAMILIES as string[]).includes(f) || labOk.has(f))

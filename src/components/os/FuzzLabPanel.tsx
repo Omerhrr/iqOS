@@ -22,7 +22,7 @@ interface FuzzLabPanelProps {
 
 type Mode = 'builtin' | 'msl' | 'strategy'
 const TFS = ['30s', '1m', '2m', '5m', '15m']
-const EXPIRIES = [1, 2, 3, 5, 10]
+const EXPIRIES = [1, 2, 3, 5, 10, 15, 30, 45, 60]
 const STORAGE_KEY = 'iqos.fuzzlab.v2'
 const POLL_MS = 1500
 const MAX_PAIRS = 20
@@ -454,9 +454,14 @@ export default function FuzzLabPanel({ asset, assets, onError }: FuzzLabPanelPro
             <select className={input} value={utc} onChange={(e) => setUtc(Number(e.target.value))}>{[-5, -4, 0, 1, 2, 3].map((h) => <option key={h} value={h}>UTC{h >= 0 ? '+' : ''}{h}</option>)}</select>
           </label>
           <div className="flex items-center gap-1">
-            <span className={lab} title="expiry in BARS of the chosen timeframe">expiry (bars)</span>
+            <span className={lab} title="expiry in BARS of the chosen timeframe: on 1m a bar is a minute, so 15 / 30 / 45 / 60 are 15 / 30 / 45 / 60 minutes. Longer expiries hold one trade for many bars, so far fewer trades fit in the history">expiry (bars)</span>
             {EXPIRIES.map((e) => <button key={e} type="button" className={chip(exp.includes(e))} onClick={() => setExp((a) => toggle(a, e))}>{e}</button>)}
           </div>
+          {exp.some((e) => e >= 15) && (
+            <span className="max-w-[260px] text-[9px] leading-tight text-[#f5b84a]">
+              long expiries (15+ bars) hold one trade for the whole window, so a 3,000-bar history fits only about {Math.floor((bars * 0.6) / Math.max(...exp))} training trades at {Math.max(...exp)} bars. Few trades means a thin test: raise bars or expect fewer setups to qualify.
+            </span>
+          )}
           {mode === 'builtin' ? (
             <label className={lab} title="1 = the full grid, 2 = every second value (faster, coarser)">grid
               <select className={input} value={thin} onChange={(e) => setThin(Number(e.target.value))}><option value={1}>full</option><option value={2}>coarse</option></select>
