@@ -2565,9 +2565,17 @@ const httpServer = createServer(async (req, res) => {
       }
 
       // ---------- Fuzz Lab (search many setups, rank on unseen data) ----------
-      // POST /fuzz_start {mode:'builtin'|'msl', assets[] or scope+limit, tf, bars, expiryBars[], payout, families[], thin, top, script+trials+budgetSec (msl mode)}
+      // GET /fuzz_catalog -> the indicator families and Strategy Lab strategies the lab can search.
+      // POST /fuzz_start {mode:'builtin'|'msl'|'strategy', assets[] or scope+limit, tf, bars, expiryBars[], payout, families[], thin, top, script+trials+budgetSec (msl mode), strategyId+trials+budgetSec (strategy mode), utcOffsetHours}
       // starts a background search on archived candles (plugins/fuzzlab.ts, analytics/fuzzlab.ts). GET /fuzz returns progress and per-pair top setups, each with
       // train/holdout stats, a luck baseline and a ready-to-paste MSL script (builtin) or the input values (msl). POST /fuzz_cancel stops it.
+      if (path === '/fuzz_catalog') {
+        try {
+          return json(200, { ok: true, ...kernel.context().use<FuzzLabService>('fuzzlab').catalog() })
+        } catch (err) {
+          return json(400, { ok: false, error: String(err instanceof Error ? err.message : err) })
+        }
+      }
       if (path === '/fuzz') {
         try {
           return json(200, { ok: true, ...kernel.context().use<FuzzLabService>('fuzzlab').status() })

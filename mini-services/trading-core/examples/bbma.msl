@@ -1,0 +1,90 @@
+# BBMA - Bollinger Bands + Moving Averages (Oma Ally style), as a mechanical reading of the usual rules
+#   Bands : Bollinger(20, 2) on the close.     Zone: fast (5) and slow (10) LINEAR-weighted MAs of the HIGH and of the LOW.     Trend: EMA 50.
+#   EXTREME : a fast-MA HIGH at/above the top band (stretched up -> sell side) or a fast-MA LOW at/below the bottom band (-> buy side).
+#   MHV     : after an extreme, price pokes the same band again (high >= top band) but the candle closes back inside and the fast MA has
+#             re-entered the band: momentum is fading ("Market Hilang Volume") -> trade back toward the middle band.
+#   CSM     : a candle that closes beyond BOTH MA-highs (or both MA-lows) AND beyond the middle band: momentum / direction.
+#   RE-ENTRY: after a recent CSM, the middle band still sloping the same way (and price on the right side of EMA 50), price pulls back
+#             into the MA 5/10 zone for the FIRST time and a candle closes back in the trend direction above/below the middle band.
+# Modes: "Re-entry" (trend pullback, default), "Extreme" (fade a stretched candle), "MHV" (fade the failed retest), "Any".
+# BBMA is taught as a discretionary read; this is one literal mechanical version. Whether it wins is unproven - run it through the Backtest Lab and the Fuzz Lab.
+
+input mode = "Re-entry" options "Re-entry", "Extreme", "MHV", "Any" "Which BBMA setup to trade"
+input bbLen = 20 min 5 max 60 "Bollinger length"
+input bbDev = 2 min 1 max 3.5 "Bollinger deviation"
+input maType = "lwma" options "lwma", "sma", "ema", "smma", "hma" "Zone MA type (BBMA: linear weighted)"
+input fastLen = 5 min 2 max 30 "Fast MA length (high/low)"
+input slowLen = 10 min 3 max 60 "Slow MA length (high/low)"
+input emaLen = 50 min 10 max 200 "EMA trend length"
+input useEma = true "Re-entry must agree with the EMA trend"
+input look = 12 min 3 max 40 "Look back for an extreme / momentum candle (candles)"
+input tol = 0.3 min 0 max 2 "Pullback tolerance (x ATR) beyond the MA zone"
+input expiryMin = 5 min 1 max 15 "Expiry (minutes)"
+
+let bb = ind.bb(bbLen, bbDev)
+let up = bb.upper
+let lo = bb.lower
+let mid = bb.mid
+let fh = ind.maon(maType, fastLen, "high")
+let fl = ind.maon(maType, fastLen, "low")
+let sh = ind.maon(maType, slowLen, "high")
+let sl = ind.maon(maType, slowLen, "low")
+let tr = ind.ema(emaLen)
+let atr = ind.atr(14)[-1]
+
+let c1 = ohlc(-1).c
+let o1 = ohlc(-1).o
+let h1 = ohlc(-1).h
+let l1 = ohlc(-1).l
+
+# ---- EXTREME on the last closed candle
+let extSell1 = fh[-1] >= up[-1]
+let extBuy1 = fl[-1] <= lo[-1]
+let extremeSell = extSell1 and c1 < o1
+let extremeBuy = extBuy1 and c1 > o1
+
+# ---- scan the recent candles (2 .. look back) for an earlier extreme, a momentum candle (CSM)
+var hadExtSell = false
+var hadExtBuy = false
+var csmUp = false
+var csmDn = false
+hadExtSell = false
+hadExtBuy = false
+csmUp = false
+csmDn = false
+for b = 2 to look
+  if fh[-b] >= up[-b]
+    hadExtSell = true
+  end
+  if fl[-b] <= lo[-b]
+    hadExtBuy = true
+  end
+  if ohlc(-b).c > max(fh[-b], sh[-b]) and ohlc(-b).c > mid[-b]
+    csmUp = true
+  end
+  if ohlc(-b).c < min(fl[-b], sl[-b]) and ohlc(-b).c < mid[-b]
+    csmDn = true
+  end
+end
+
+# ---- MHV: earlier extreme, now a failed retest of the same band
+let mhvSell = hadExtSell and h1 >= up[-1] and c1 < up[-1] and fh[-1] < up[-1]
+let mhvBuy = hadExtBuy and l1 <= lo[-1] and c1 > lo[-1] and fl[-1] > lo[-1]
+
+# ---- RE-ENTRY: first pullback into the MA zone after momentum, candle closes back with the trend
+let zoneTopBuy = max(fl[-1], sl[-1]) + tol * atr
+let zoneTopBuyPrev = max(fl[-2], sl[-2]) + tol * atr
+let zoneBotSell = min(fh[-1], sh[-1]) - tol * atr
+let zoneBotSellPrev = min(fh[-2], sh[-2]) - tol * atr
+let trendUp = mid[-1] > mid[-4] and ((not useEma) or c1 > tr[-1])
+let trendDn = mid[-1] < mid[-4] and ((not useEma) or c1 < tr[-1])
+let reBuy = csmUp and trendUp and l1 <= zoneTopBuy and ohlc(-2).l > zoneTopBuyPrev and c1 > mid[-1] and c1 > o1
+let reSell = csmDn and trendDn and h1 >= zoneBotSell and ohlc(-2).h < zoneBotSellPrev and c1 < mid[-1] and c1 < o1
+
+let wantBuy = (mode == "Re-entry" and reBuy) or (mode == "Extreme" and extremeBuy) or (mode == "MHV" and mhvBuy) or (mode == "Any" and (reBuy or extremeBuy or mhvBuy))
+let wantSell = (mode == "Re-entry" and reSell) or (mode == "Extreme" and extremeSell) or (mode == "MHV" and mhvSell) or (mode == "Any" and (reSell or extremeSell or mhvSell))
+
+call when wantBuy and not wantSell
+put when wantSell and not wantBuy
+confidence = clamp(58 + if(extBuy1 or extSell1, 6, 0) + if(hadExtBuy or hadExtSell, 4, 0), 0, 100)
+expiry = expiryMin

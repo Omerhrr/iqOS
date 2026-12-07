@@ -7046,9 +7046,9 @@ function indicatorCall(name: string, args: MslValue[], s: MslSeriesCtx): MslValu
       } catch (e) { throw new MslRuntimeError(e instanceof Error ? e.message : String(e)) }
     }
     case 'ma': {
-      // ind.ma("ema"|"hema"|"sma"|"hma"|"wma"|"dema"|"vwma"|"vwap"|"t3"|"kama", length [, t3 volume factor]) - one selector for every moving-average type
+      // ind.ma("sma"|"ema"|"wma"|"lwma"|"smma"|"rma"|"dema"|"tema"|"hma"|"hema"|"zlema"|"tma"|"trima"|"t3"|"jma"|"kama"|"ama"|"frama"|"vidya"|"var"|"vwma"|"vwap"|"lsma"|"tsf"|"alma"|"swma"|"wwma"|"sinwma", length [, t3 volume factor]) - one selector for every moving-average type
       if (typeof args[0] !== 'string') throw new MslRuntimeError('ind.ma("type", length) needs the type as a quoted string, e.g. ind.ma("hema", 21)')
-      try { return seriesValue(args[0].toLowerCase() === 'kama' ? kamaInd(close, n(1, 10)) : maSeries(args[0], s, n(1, 21), n(2, 0.7))) } catch (e) { throw new MslRuntimeError(e instanceof Error ? e.message : String(e)) }
+      try { return seriesValue(['kama', 'ama'].includes(args[0].toLowerCase()) ? kamaInd(close, n(1, 10)) : maSeries(args[0], s, n(1, 21), n(2, 0.7))) } catch (e) { throw new MslRuntimeError(e instanceof Error ? e.message : String(e)) }
     }
     case 'atr':
       return seriesValue(atrInd(high, low, close, n(0, 14)))
@@ -7069,6 +7069,15 @@ function indicatorCall(name: string, args: MslValue[], s: MslSeriesCtx): MslValu
     case 'macd': {
       const r = macdInd(close, n(0, 12), n(1, 26), n(2, 9))
       return bundleValue({ macd: seriesValue(r.macd), signal: seriesValue(r.signal), hist: seriesValue(r.hist) })
+    }
+    case 'maon': {
+      // ind.maon("type", length, "open"|"high"|"low"|"close"|"hl2"|"hlc3"|"ohlc4" [, t3 volume factor]) - any ind.ma type computed on another price series (BBMA: LWMA 5/10 of the HIGH and of the LOW)
+      if (typeof args[0] !== 'string' || typeof args[2] !== 'string') throw new MslRuntimeError('ind.maon("type", length, "high") needs the type and the price source as quoted strings, e.g. ind.maon("lwma", 5, "high")')
+      const srcName = args[2].toLowerCase()
+      const src = srcName === 'open' ? open : srcName === 'high' ? high : srcName === 'low' ? low : srcName === 'close' ? close
+        : srcName === 'hl2' ? high.map((h, i) => (h + low[i]) / 2) : srcName === 'hlc3' ? high.map((h, i) => (h + low[i] + close[i]) / 3) : srcName === 'ohlc4' ? high.map((h, i) => (open[i] + h + low[i] + close[i]) / 4) : null
+      if (!src) throw new MslRuntimeError(`ind.maon: unknown price source "${args[2]}" - use open/high/low/close/hl2/hlc3/ohlc4`)
+      try { return seriesValue(['kama', 'ama'].includes(args[0].toLowerCase()) ? kamaInd(src, n(1, 10)) : maSeries(args[0], Object.assign({}, s, { close: src }), n(1, 21), n(3, 0.7))) } catch (e) { throw new MslRuntimeError(e instanceof Error ? e.message : String(e)) }
     }
     case 'bb': {
       const r = bollingerInd(close, n(0, 20), n(1, 2))
@@ -7167,7 +7176,7 @@ function evalExpr(e: Expr, env: Record<string, MslValue>, ctx: EvalEnv): MslValu
         // trading the 1m. Every ind.* param is otherwise numeric, so a
         // trailing string argument is unambiguous.
         // ind.ma("type", len[, v][, "tf"]): the FIRST string is the MA type, so only a string in position 3+ is a timeframe
-        const tf = args.length && typeof args[args.length - 1] === 'string' && (e.name === 'pmax' || e.name === 'lux' || e.name === 'hull' || e.name === 'builtin' || e.name === 'chart' || e.name === 'mood' || e.name === 'drawing' || e.name === 'drawn' ? /^\d+[smhd]$/.test(String(args[args.length - 1])) : e.name !== 'ma' || args.length >= 3) ? (args.pop() as string) : undefined
+        const tf = args.length && typeof args[args.length - 1] === 'string' && (e.name === 'pmax' || e.name === 'lux' || e.name === 'hull' || e.name === 'builtin' || e.name === 'chart' || e.name === 'mood' || e.name === 'drawing' || e.name === 'drawn' || e.name === 'maon' ? /^\d+[smhd]$/.test(String(args[args.length - 1])) : e.name !== 'ma' || args.length >= 3) ? (args.pop() as string) : undefined
         return indicatorCall(e.name, args, requireSeries(ctx, tf))
       }
       // `tick.delta(5)` etc - same namespace-marker special case as "ind",

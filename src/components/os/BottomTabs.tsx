@@ -528,7 +528,7 @@ export default function BottomTabs(props: BottomTabsProps) {
       </TabsContent>
 
       <TabsContent value="fuzz" className="mt-0 min-h-0 flex-1 overflow-hidden">
-        <FuzzLabPanel asset={asset} onError={onError} />
+        <FuzzLabPanel asset={asset} assets={props.assets} onError={onError} />
       </TabsContent>
 
       <TabsContent value="script-panels" className="mt-0 min-h-0 flex-1 overflow-hidden">

@@ -327,21 +327,24 @@ export function supertrend(
   for (let i = 0; i < n; i++) {
     if (!isn(a[i])) continue
     const hl2 = (high[i] + low[i]) / 2
-    let up = hl2 + mult * a[i]
-    let dn = hl2 - mult * a[i]
-    if (isn(upper)) {
-      upper = up
-      lower = dn
-      trend = close[i] >= dn ? 1 : -1
+    const bu = hl2 + mult * a[i]
+    const bl = hl2 - mult * a[i]
+    if (!isn(upper)) {
+      // first bar with an ATR: seed the bands, start in an uptrend
+      upper = bu
+      lower = bl
+      trend = 1
     } else {
-      up = close[i - 1] > upper ? Math.max(up, upper) : up
-      dn = close[i - 1] < lower ? Math.min(dn, lower) : dn
-      if (trend === 1) trend = close[i] < lower ? -1 : 1
-      else trend = close[i] > upper ? 1 : -1
-      upper = up
-      lower = dn
+      // final bands only tighten, unless price closed through the old band
+      const pu = upper
+      const pl = lower
+      upper = bu < pu || close[i - 1] > pu ? bu : pu
+      lower = bl > pl || close[i - 1] < pl ? bl : pl
+      // flip when this close breaks the PREVIOUS bar's opposing band
+      if (trend === 1 && close[i] < pl) trend = -1
+      else if (trend === -1 && close[i] > pu) trend = 1
     }
-    line[i] = trend === 1 ? dn : up
+    line[i] = trend === 1 ? lower : upper
     dir[i] = trend
   }
   return { line, dir }

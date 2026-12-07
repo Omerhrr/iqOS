@@ -6327,6 +6327,17 @@ export interface FuzzStatBlock { trades: number; winRate: number | null; low95: 
 export interface FuzzHoldout extends FuzzStatBlock { lowDeflated: number | null; folds: (number | null)[] }
 export interface FuzzHour { hour: number; trades: number; winRate: number }
 export interface FuzzLuck { trials: number; expectedBestWinRate: number; note: string }
+export interface FuzzWhenSlice { key: string; label: string; trades: number; wins: number; winRate: number | null; low95: number | null }
+export interface FuzzWhen {
+  utcOffsetHours: number
+  byWeekday: FuzzWhenSlice[]
+  bySession: FuzzWhenSlice[]
+  byBlock: FuzzWhenSlice[]
+  best: { weekday: FuzzWhenSlice | null; session: FuzzWhenSlice | null; block: FuzzWhenSlice | null }
+  worst: { weekday: FuzzWhenSlice | null; session: FuzzWhenSlice | null; block: FuzzWhenSlice | null }
+  minSlice: number
+  note: string
+}
 export interface FuzzSetup {
   rank: number
   title: string
@@ -6345,6 +6356,7 @@ export interface FuzzSetup {
   tradesPerDay: number | null
   bestHourUtc: FuzzHour | null
   worstHourUtc: FuzzHour | null
+  when: FuzzWhen
   luckBaseline: FuzzLuck
   breakeven: number
   msl: string
@@ -6371,19 +6383,20 @@ export interface FuzzMslSetup {
   maxLosingStreak: number
   bestHourUtc: FuzzHour | null
   worstHourUtc: FuzzHour | null
+  when: FuzzWhen
   luckBaseline: FuzzLuck
   breakeven: number
 }
 export interface FuzzMslResult {
-  ok: boolean; error?: string; sweepable: string[]; trialsRun: number; trialsPlanned: number; stoppedEarly: boolean
+  ok: boolean; error?: string; kind: 'msl' | 'strategy'; sweepable: string[]; bars: number; trainBars: number; holdoutBars: number; trialsRun: number; trialsPlanned: number; stoppedEarly: boolean
   zDeflated: number; breakeven: number; baseline: { trades: number; winRate: number | null; holdoutWinRate: number | null } | null
   top: FuzzMslSetup[]; note: string
 }
-export interface FuzzPairResult { asset: string; otc: boolean; bars: number; builtin?: FuzzBuiltinResult; msl?: FuzzMslResult; error?: string; ms: number }
+export interface FuzzPairResult { asset: string; otc: boolean; bars: number; barsRequested: number; builtin?: FuzzBuiltinResult; msl?: FuzzMslResult; error?: string; ms: number }
 export interface FuzzState {
   ok: boolean
   status: 'idle' | 'running' | 'done' | 'error'
-  mode: 'builtin' | 'msl'
+  mode: 'builtin' | 'msl' | 'strategy'
   startedAt: number | null
   finishedAt: number | null
   progress: { done: number; total: number; current: string | null; phase: string; phaseDone: number; phaseTotal: number }
@@ -6394,7 +6407,7 @@ export interface FuzzState {
   error?: string
 }
 export interface FuzzStartInput {
-  mode: 'builtin' | 'msl'
+  mode: 'builtin' | 'msl' | 'strategy'
   assets: string[]
   tf: string
   bars: number
@@ -6404,8 +6417,18 @@ export interface FuzzStartInput {
   thin?: number
   top?: number
   script?: string
+  strategyId?: string
   trials?: number
   budgetSec?: number
+  utcOffsetHours?: number
+}
+export interface FuzzCatalog {
+  ok: boolean
+  families: { id: string; label: string; group: string; desc: string }[]
+  strategies: { id: string; name: string; description: string; sweepable: boolean; params: { key: string; label: string; type: string; min?: number; max?: number; step?: number; default: number | string }[] }[]
+}
+export async function getFuzzCatalog(): Promise<FuzzCatalog> {
+  return osGet('/fuzz_catalog')
 }
 export async function getFuzz(): Promise<FuzzState> {
   return osGet('/fuzz')

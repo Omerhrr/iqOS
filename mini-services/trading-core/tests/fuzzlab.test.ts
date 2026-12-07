@@ -104,3 +104,60 @@ describe('fuzz your own MSL strategy', () => {
     expect(r.ok).toBe(false)
   })
 })
+
+import { whenStats, runStrategyFuzz, FAMILY_CATALOG } from '../src/analytics/fuzzlab'
+import { STRATEGIES } from '../src/strategies/builtin'
+describe('new families export to MSL exactly', () => {
+  const data = noise(2500, 8)
+  const cases: [string, Component][] = [
+    ['roc', mk('roc', { period: 9 })],
+    ['zscore', mk('zscore', { period: 20, z: 2 })],
+    ['zscore fade', mk('zscore', { period: 30, z: 1.5 }, 'fade')],
+    ['adx', mk('adx', { period: 14, level: 15 })],
+    ['psar', mk('psar', { step: 0.02, max: 0.2 })],
+    ['stochrsi', mk('stochrsi', { rsiLen: 14, stochLen: 14, os: 30 })],
+    ['smi', mk('smi', { len: 10, zone: 20 })],
+  ]
+  for (const [name, c] of cases) test(name, () => {
+    const r = verifyWithMsl(data, { parts: [c], window: 1, expiryBars: 3 })
+    console.log(name, JSON.stringify(r))
+    expect(r.error).toBeUndefined()
+    expect(r.nativeTrades).toBeGreaterThan(5)
+    expect(r.match).toBe(true)
+  }, 90000)
+  test('catalog covers every family once', () => {
+    expect(FAMILY_CATALOG.map((f) => f.id).sort()).toEqual([...ALL_FAMILIES].sort())
+  })
+})
+describe('when analysis', () => {
+  test('slices by weekday, session and block; best needs enough trades', () => {
+    // 2024-01-01 is a Monday. 60 entries on Monday 09:00 UTC all win, 60 on Tuesday 20:00 all lose.
+    const mon = Date.UTC(2024, 0, 1, 9, 0, 0) / 1000 - 60, tue = Date.UTC(2024, 0, 2, 20, 0, 0) / 1000 - 60
+    const times = [...Array(60).fill(mon), ...Array(60).fill(tue)]
+    const wins = [...Array(60).fill(true), ...Array(60).fill(false)]
+    const w = whenStats(times, wins, 60, 0)
+    expect(w.best.weekday?.label).toBe('Monday')
+    expect(w.worst.weekday?.label).toBe('Tuesday')
+    expect(w.best.session?.key).toBe('london')
+    expect(w.worst.session?.key).toBe('newyork')
+    expect(w.best.block?.label).toBe('08:00-10:00')
+    // the same trades seen from UTC+1 land an hour later
+    expect(whenStats(times, wins, 60, 1).best.block?.label).toBe('10:00-12:00')
+  })
+})
+describe('fuzz a Strategy Lab strategy', () => {
+  test('sweeps its params; nothing survives on noise', async () => {
+    const strat = STRATEGIES.find((s) => s.params.some((p) => p.type === 'number' && p.min !== undefined && p.max !== undefined))!
+    console.log('strategy under test:', strat.id)
+    const r = await runStrategyFuzz(noise(1800, 31), { strategyId: strat.id, tf: '1m', asset: 'TEST', trials: 12, budgetMs: 120000 })
+    console.log(JSON.stringify({ ok: r.ok, err: r.error, kind: r.kind, run: r.trialsRun, sw: r.sweepable, base: r.baseline, top: r.top.length }))
+    expect(r.ok).toBe(true)
+    expect(r.kind).toBe('strategy')
+    expect(r.top.filter((t) => t.verdict === 'survives').length).toBe(0)
+    expect(r.top[0].when.byWeekday.length).toBe(7)
+  }, 300000)
+  test('unknown strategy is refused', async () => {
+    const r = await runStrategyFuzz(noise(1500, 1), { strategyId: 'nope-nope', tf: '1m', asset: 'T' })
+    expect(r.ok).toBe(false)
+  })
+})

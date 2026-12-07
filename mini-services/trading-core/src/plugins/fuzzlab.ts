@@ -8,7 +8,8 @@
 import type { KernelContext, Plugin } from '../kernel'
 import type { Timeframe } from '../types'
 import { ALL_TIMEFRAMES, TIMEFRAME_SECONDS } from '../types'
-import { runFuzz, runMslFuzz, ALL_FAMILIES, type FuzzResult, type MslFuzzResult, type FuzzFamily } from '../analytics/fuzzlab'
+import { runFuzz, runMslFuzz, runStrategyFuzz, ALL_FAMILIES, FAMILY_CATALOG, labCatalog, type FuzzResult, type MslFuzzResult, type FuzzFamily, type FuzzFamilyId } from '../analytics/fuzzlab'
+import { STRATEGIES } from '../strategies/builtin'
 import type { MarketDataService } from './market-data'
 
 const MIN_BARS = 700
@@ -16,7 +17,7 @@ const MAX_PAIRS = 20
 const tick = (): Promise<void> => new Promise((r) => setImmediate(r))
 
 export interface FuzzStartOpts {
-  mode?: 'builtin' | 'msl'
+  mode?: 'builtin' | 'msl' | 'strategy'
   tf?: string
   assets?: string[]
   scope?: 'all' | 'real' | 'otc'
@@ -29,13 +30,17 @@ export interface FuzzStartOpts {
   top?: number
   /** msl mode */
   script?: string
+  /** strategy mode: a Strategy Lab strategy id (strategies/builtin.ts) */
+  strategyId?: string
   trials?: number
   budgetSec?: number
+  /** the clock the day / session / time report is shown on, hours from UTC (IQ Option shows UTC+1). Default 0 */
+  utcOffsetHours?: number
 }
-export interface FuzzPairResult { asset: string; otc: boolean; bars: number; builtin?: FuzzResult; msl?: MslFuzzResult; error?: string; ms: number }
+export interface FuzzPairResult { asset: string; otc: boolean; bars: number; barsRequested: number; builtin?: FuzzResult; msl?: MslFuzzResult; error?: string; ms: number }
 export interface FuzzState {
   status: 'idle' | 'running' | 'done' | 'error'
-  mode: 'builtin' | 'msl'
+  mode: 'builtin' | 'msl' | 'strategy'
   startedAt: number | null
   finishedAt: number | null
   progress: { done: number; total: number; current: string | null; phase: string; phaseDone: number; phaseTotal: number }
@@ -65,6 +70,17 @@ export class FuzzLabService {
     this.market = ctx.use<MarketDataService>('market')
     ctx.log('fuzzlab', 'fuzz lab online (on-demand: search many setups on archived candles, rank on unseen data)')
   }
+  /** what the UI can offer: the indicator families the lab searches and the Strategy Lab strategies whose params it can sweep */
+  catalog() {
+    return {
+      families: [...FAMILY_CATALOG, ...labCatalog()],
+      strategies: STRATEGIES.map((x) => ({
+        id: x.id, name: x.name, description: x.description,
+        params: x.params.map((p) => ({ key: p.key, label: p.label, type: p.type, min: p.min, max: p.max, step: p.step, default: p.default })),
+        sweepable: x.params.some((p) => (p.type === 'number' && p.min !== undefined && p.max !== undefined && p.max > p.min) || (p.type === 'select' && (p.options?.length ?? 0) > 1)),
+      })),
+    }
+  }
   stop(): void { this.runId++ }
   status(): FuzzState { return this.state }
   cancel(): boolean {
@@ -76,16 +92,18 @@ export class FuzzLabService {
 
   begin(o: FuzzStartOpts = {}): { ok: true; total: number } | { ok: false; error: string } {
     if (this.state.status === 'running') return { ok: false, error: 'a fuzz run is already in progress - poll /fuzz or cancel it' }
-    const mode = o.mode === 'msl' ? 'msl' : 'builtin'
+    const mode = o.mode === 'msl' ? 'msl' : o.mode === 'strategy' ? 'strategy' : 'builtin'
     const tf = o.tf ?? '1m'
     if (!(ALL_TIMEFRAMES as string[]).includes(tf)) return { ok: false, error: `unknown timeframe '${tf}'` }
     if (mode === 'msl' && !(typeof o.script === 'string' && o.script.trim())) return { ok: false, error: 'msl mode needs a `script`' }
+    if (mode === 'strategy' && !STRATEGIES.some((x) => x.id === o.strategyId)) return { ok: false, error: `strategy mode needs a Strategy Lab \`strategyId\` (see /fuzz_catalog); got '${String(o.strategyId)}'` }
     const bars = Math.max(MIN_BARS, Math.min(5000, Math.round(Number(o.bars) || 3000)))
-    const expiryBars = (Array.isArray(o.expiryBars) && o.expiryBars.length ? o.expiryBars : mode === 'msl' ? [3] : [1, 2, 3, 5])
+    const expiryBars = (Array.isArray(o.expiryBars) && o.expiryBars.length ? o.expiryBars : mode === 'builtin' ? [1, 2, 3, 5] : [3])
       .map((x) => Math.round(Number(x))).filter((x) => Number.isFinite(x) && x >= 1 && x <= 15).slice(0, 6)
     if (!expiryBars.length) return { ok: false, error: 'expiryBars must hold whole numbers between 1 and 15' }
     const payout = Number.isFinite(Number(o.payout)) && Number(o.payout) > 0 && Number(o.payout) <= 2 ? Number(o.payout) : 0.85
-    const families = (Array.isArray(o.families) && o.families.length ? o.families : ALL_FAMILIES).filter((f): f is FuzzFamily => (ALL_FAMILIES as string[]).includes(f))
+    const labOk = new Set(labCatalog().map((x) => x.id))
+    const families = (Array.isArray(o.families) && o.families.length ? o.families : ALL_FAMILIES).filter((f): f is FuzzFamilyId => (ALL_FAMILIES as string[]).includes(f) || labOk.has(f))
     if (mode === 'builtin' && !families.length) return { ok: false, error: `unknown families - use ${ALL_FAMILIES.join(', ')}` }
     const universe = this.market.listAssets().filter((a) => a.open)
     let list: { ticker: string; otc: boolean }[]
@@ -101,12 +119,13 @@ export class FuzzLabService {
     this.runId++
     const id = this.runId
     const barMinutes = TIMEFRAME_SECONDS[tf as Timeframe] / 60
+    const utcOffsetHours = Number.isFinite(Number(o.utcOffsetHours)) ? Math.max(-12, Math.min(14, Number(o.utcOffsetHours))) : 0
     this.state = {
       ...this.fresh(), status: 'running', mode, startedAt: Date.now(),
       progress: { done: 0, total: list.length, current: null, phase: 'starting', phaseDone: 0, phaseTotal: 0 },
-      opts: { mode, tf, bars, expiryBars, payout, families: mode === 'builtin' ? families : undefined, thin: o.thin, assets: list.map((l) => l.ticker) },
+      opts: { mode, tf, bars, expiryBars, payout, families: mode === 'builtin' ? families : undefined, thin: o.thin, strategyId: mode === 'strategy' ? o.strategyId : undefined, utcOffsetHours, assets: list.map((l) => l.ticker) },
     }
-    void this.run(id, list, tf as Timeframe, bars, barMinutes, expiryBars, payout, families, o).catch((err) => {
+    void this.run(id, list, tf as Timeframe, bars, barMinutes, expiryBars, payout, families, o, utcOffsetHours).catch((err) => {
       if (id !== this.runId) return
       this.state = { ...this.state, status: 'error', finishedAt: Date.now(), error: err instanceof Error ? err.message : String(err) }
       this.ctx.log('fuzzlab', `run failed: ${this.state.error}`)
@@ -114,7 +133,7 @@ export class FuzzLabService {
     return { ok: true, total: list.length }
   }
 
-  private async run(id: number, list: { ticker: string; otc: boolean }[], tf: Timeframe, bars: number, barMinutes: number, expiryBars: number[], payout: number, families: FuzzFamily[], o: FuzzStartOpts): Promise<void> {
+  private async run(id: number, list: { ticker: string; otc: boolean }[], tf: Timeframe, bars: number, barMinutes: number, expiryBars: number[], payout: number, families: FuzzFamilyId[], o: FuzzStartOpts, utcOffsetHours: number): Promise<void> {
     const hooks = (ticker: string) => ({
       yieldNow: tick,
       cancelled: () => id !== this.runId,
@@ -132,15 +151,18 @@ export class FuzzLabService {
         const candles = this.market.getCandlesDeep(ticker, tf, bars, true)
         if (!candles || candles.length < MIN_BARS) { skipped.push({ asset: ticker, reason: `only ${candles?.length ?? 0} closed bars (need ${MIN_BARS})` }); continue }
         if (this.state.mode === 'builtin') {
-          const r = await runFuzz(candles, { barMinutes, expiryBars, payout, families, thin: o.thin, top: Math.max(1, Math.min(25, Math.round(Number(o.top) || 10))) }, hooks(ticker))
+          const r = await runFuzz(candles, { barMinutes, expiryBars, payout, families, thin: o.thin, utcOffsetHours, top: Math.max(1, Math.min(25, Math.round(Number(o.top) || 10))) }, hooks(ticker))
           if (id !== this.runId) return
           if (!r.ok) skipped.push({ asset: ticker, reason: r.error ?? 'fuzz failed' })
-          else results.push({ asset: ticker, otc, bars: candles.length, builtin: r, ms: Date.now() - t0 })
+          else results.push({ asset: ticker, otc, bars: candles.length, barsRequested: bars, builtin: r, ms: Date.now() - t0 })
         } else {
-          const r = await runMslFuzz(candles, { script: o.script!, asset: ticker, barMinutes, expiryBars, payout, trials: Math.max(10, Math.min(1000, Math.round(Number(o.trials) || 200))), budgetMs: Math.max(10, Math.min(900, Number(o.budgetSec) || 120)) * 1000, top: Math.max(1, Math.min(25, Math.round(Number(o.top) || 10))) }, hooks(ticker))
+          const common = { asset: ticker, barMinutes, expiryBars, payout, utcOffsetHours, trials: Math.max(10, Math.min(1000, Math.round(Number(o.trials) || 200))), budgetMs: Math.max(10, Math.min(900, Number(o.budgetSec) || 120)) * 1000, top: Math.max(1, Math.min(25, Math.round(Number(o.top) || 10))) }
+          const r = this.state.mode === 'strategy'
+            ? await runStrategyFuzz(candles, { ...common, strategyId: o.strategyId!, tf }, hooks(ticker))
+            : await runMslFuzz(candles, { ...common, script: o.script! }, hooks(ticker))
           if (id !== this.runId) return
           if (!r.ok) skipped.push({ asset: ticker, reason: r.error ?? 'fuzz failed' })
-          else results.push({ asset: ticker, otc, bars: candles.length, msl: r, ms: Date.now() - t0 })
+          else results.push({ asset: ticker, otc, bars: candles.length, barsRequested: bars, msl: r, ms: Date.now() - t0 })
         }
       } catch (err) {
         skipped.push({ asset: ticker, reason: err instanceof Error ? err.message : String(err) })
