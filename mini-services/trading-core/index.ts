@@ -86,6 +86,7 @@ import { computeMslIndicator, computeMslChartType, readMslIndicatorMeta } from '
 import { pvScanPlugin, PvScanService } from './src/plugins/pvscan'
 import { rangeMapPlugin, RangeMapService } from './src/plugins/rangemap'
 import { fuzzLabPlugin, FuzzLabService } from './src/plugins/fuzzlab'
+import { strategyToMsl } from './src/strategies/tomsl'
 import { smtScanPlugin, SmtScanService } from './src/plugins/smtscan'
 import { otcWatchPlugin, OtcWatchService } from './src/plugins/otcwatch'
 import { dayLevels } from './src/analytics/daylevels'
@@ -153,6 +154,7 @@ import { estimateTwinParams, generateOtcTwin } from './src/analytics/otcTwin'
 import { tfSeconds } from './src/analytics/synthfeed'
 import { computeOutcomeMemory } from './src/analytics/outcomememory'
 import { computePulseBars } from './src/analytics/pulsebars'
+import { JOB_PATHS, createJob, finishJob, getJob, jobSnapshot, enterJob, runningJobs, cancelJob, listJobs, type JobRecord } from './src/lib/jobs'
 import { computeExpirySurface } from './src/analytics/expirysurface'
 import { EXPIRY_ORACLE_MIN_CANDLES } from './src/analytics/nextexpiry'
 
@@ -208,6 +210,8 @@ const PORT = Number(process.env.KERNEL_PORT ?? 3030)
 // warning (at most one per 30s) when a stall passes 750ms so the cause can be matched
 // to whatever else the log shows at that moment.
 const LAG_SAMPLE_MS = 250
+// a plain request that has not answered after this long gets a clean 504 (below Cloudflare's ~100 s 524); heavy routes use ?job=1 instead
+const HTTP_WATCHDOG_MS = Math.max(20_000, Number(process.env.HTTP_WATCHDOG_MS) || 85_000)
 const lagWindow: { at: number; lag: number }[] = []
 let lagLastWarn = 0
 let lagPrev = Date.now()
@@ -1006,7 +1010,38 @@ const httpServer = createServer(async (req, res) => {
     }
   }
 
+  // ---- long-route safety: never let one HTTP request outlive the proxy chain (Cloudflare answers 524 after ~100 s) - see src/lib/jobs.ts ----
+  //  * a heavy POST with ?job=1 is answered at once with {jobId}; this same handler keeps running and its response is stored for GET /job?id=
+  //  * every other route gets a watchdog: if it has not answered after HTTP_WATCHDOG_MS it answers 504 with a plain message (instead of Cloudflare's opaque 524 page)
+  let job: JobRecord | null = null
+  if (req.method === 'POST' && JOB_PATHS.has(path) && url.searchParams.get('job') === '1') {
+    job = createJob(path)
+    if (!job) {
+      status = 429
+      res.writeHead(429, { 'content-type': 'application/json', 'retry-after': '10' })
+      res.end(JSON.stringify({ ok: false, busy: true, error: `${runningJobs()} long jobs are already running - wait for one to finish (they are listed by GET /job)` }))
+      return
+    }
+    status = 202
+    res.writeHead(202, { 'content-type': 'application/json' })
+    res.end(JSON.stringify({ ok: true, async: true, jobId: job.id }))
+    enterJob(job) // from here on this request's work runs as the job (long worker budget); its json() answer is stored, not written
+  }
+  let watchdog: ReturnType<typeof setTimeout> | null = null
+  if (!job && path !== '/health' && !path.startsWith('/socket.io')) {
+    watchdog = setTimeout(() => {
+      watchdog = null
+      if (res.headersSent || res.writableEnded) return
+      status = 504
+      res.writeHead(504, { 'content-type': 'application/json' })
+      res.end(JSON.stringify({ ok: false, timeout: true, error: `${path} was still working after ${Math.round(HTTP_WATCHDOG_MS / 1000)} s, which is longer than the proxy in front of the kernel allows, so the answer was cut here instead of a 524. It may still be running on the server. Use fewer bars / pairs / combinations, or run it again as a background job.` }))
+    }, HTTP_WATCHDOG_MS)
+    res.on('close', () => { if (watchdog) { clearTimeout(watchdog); watchdog = null } })
+  }
   const json = (code: number, data: unknown) => {
+    if (job) { finishJob(job, code, data); return }
+    if (res.headersSent || res.writableEnded) return // the watchdog already answered
+    if (watchdog) { clearTimeout(watchdog); watchdog = null }
     status = code
     res.writeHead(code, { 'content-type': 'application/json' })
     res.end(JSON.stringify(data))
@@ -1059,6 +1094,14 @@ const httpServer = createServer(async (req, res) => {
     const exec = kernel.context().use<ExecutionService>('execution')
 
     if (req.method === 'GET') {
+      // async job poll: GET /job?id=<jobId> -> {status:'running'|'done', code, data}; `data` is exactly what the route would have answered (see src/lib/jobs.ts)
+      // GET /jobs -> every long job the kernel knows (running first-class: id, route, elapsed, status)
+      if (path === '/jobs') return json(200, { ok: true, jobs: listJobs() })
+      if (path === '/job') {
+        const rec = getJob(String(url.searchParams.get('id') ?? ''))
+        if (!rec) return json(404, { ok: false, gone: true, error: 'unknown job - the kernel was restarted since it started, or the result was already collected and expired. Run it again.' })
+        return json(200, jobSnapshot(rec))
+      }
       // Binance public market data (volume / delta / footprint for BTCUSD + ETHUSD): feed health, the latest bars, a recorder switch
       if (path === '/binance/health') {
         const f = getBinanceFeed()
@@ -5612,7 +5655,8 @@ const httpServer = createServer(async (req, res) => {
           timeFilter: cleanTimeFilter(body.timeFilter),
         }
         // one at a time and under the server time budget (an MSL strategy replays through live services, so this one stays on the main thread)
-        const result = await runHeavy({ label: 'backtest', fn: 'backtest', args: [], offload: false, inline: () => analytics.runBacktest(btAsset, btTf, btOpts) })
+        const btPrep = analytics.prepareBacktest(btAsset, btTf, btOpts) // a plain built-in strategy is a pure function of its candles -> a worker thread (long budget as a job, kernel stays responsive); meta:/custom: stay inline
+        const result = await runHeavy({ label: 'backtest', fn: 'backtest', args: btPrep ? [btPrep.candles, btAsset, btTf, btPrep.opts] : [], offload: btPrep !== null, inline: () => analytics.runBacktest(btAsset, btTf, btOpts) })
         return json(200, { ok: true, result })
         } catch (err) {
           return heavyErr(err)
@@ -5870,6 +5914,21 @@ const httpServer = createServer(async (req, res) => {
         try {
           const out = kernel.context().use<RangeMapService>('rangemap').begin(body as Record<string, never>)
           return json(out.ok ? 200 : 400, out)
+        } catch (err) {
+          return json(400, { ok: false, error: String(err instanceof Error ? err.message : err) })
+        }
+      }
+      // POST /job_cancel {id} -> stops a running long job (a worker thread is terminated; its answer becomes 499 'cancelled')
+      if (path === '/job_cancel') {
+        const r = cancelJob(String((body as { id?: unknown }).id ?? ''))
+        return json(r === 'unknown' ? 404 : 200, { ok: r !== 'unknown', result: r })
+      }
+      // POST /strategy_msl {id, params?, expiryBars?} -> a native MSL version of a Strategy Lab strategy (checked bar by bar against the strategy), or an honest "no MSL form" error
+      if (path === '/strategy_msl') {
+        try {
+          const b = body as { id?: string; params?: Record<string, number | string>; expiryBars?: number }
+          const out = strategyToMsl(String(b.id ?? ''), b.params ?? {}, Math.max(1, Math.min(60, Math.round(Number(b.expiryBars) || 1))))
+          return json(out.ok ? 200 : 422, out)
         } catch (err) {
           return json(400, { ok: false, error: String(err instanceof Error ? err.message : err) })
         }

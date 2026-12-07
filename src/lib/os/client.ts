@@ -6146,16 +6146,81 @@ export async function osGet<T>(path: string, params: Record<string, string | num
   return res.json() as Promise<T>
 }
 
-export async function osPost<T>(path: string, body: unknown = {}): Promise<T> {
+/** A long route (backtest / optimizer / walk-forward / asset sweep ...) can outlive the proxy in front of the kernel (Cloudflare answers 524 after ~100 s). Every POST therefore asks the kernel to run
+ * it as a JOB (`job=1`): the kernel answers at once with a job id and this helper polls GET /job until it is done - no HTTP request ever waits long. A route that is not a long route ignores the
+ * flag and answers normally, so callers keep getting exactly the same value (or the same thrown error) as before. */
+const JOB_POLL_MS = 1500
+const JOB_MAX_WAIT_MS = 30 * 60_000
+const sleep = (ms: number) => new Promise<void>((r) => setTimeout(r, ms))
+const jobStoreKey = (k: string) => `iqos.job.${k}`
+function jobStoreSet(k: string, v: { jobId: string; clean: string; at: number } | null): void { try { if (v) localStorage.setItem(jobStoreKey(k), JSON.stringify(v)); else localStorage.removeItem(jobStoreKey(k)) } catch { /* private window: no reattach, everything else works */ } }
+function jobStoreGet(k: string): { jobId: string; clean: string; at: number } | null { try { const t = localStorage.getItem(jobStoreKey(k)); return t ? (JSON.parse(t) as { jobId: string; clean: string; at: number }) : null } catch { return null } }
+export interface OsPostOpts {
+  /** remember the job under this key so a reloaded page can pick it up again with resumeJob(key) */
+  key?: string
+  /** told the kernel's job id as soon as the job starts (for a Cancel button) */
+  onJob?: (jobId: string) => void
+}
+/** pick up a long job that was started before the page was reloaded / the tab was closed. null = nothing pending under this key. Resolves with the route's answer, rejects like osPost would. */
+export function resumeJob<T>(key: string, onJob?: (jobId: string) => void): Promise<T> | null {
+  const st = jobStoreGet(key)
+  if (!st || Date.now() - st.at > JOB_MAX_WAIT_MS) { if (st) jobStoreSet(key, null); return null }
+  onJob?.(st.jobId)
+  return pollJob<T>(st.jobId, st.clean).finally(() => jobStoreSet(key, null))
+}
+/** stop a running long job on the kernel (a worker thread is terminated; the waiting call then rejects with "cancelled") */
+export async function cancelJob(jobId: string): Promise<{ ok: boolean; result?: string }> {
+  const res = await fetch('/job_cancel', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ id: jobId }), cache: 'no-store' })
+  return (await res.json().catch(() => ({ ok: false }))) as { ok: boolean; result?: string }
+}
+async function pollJob<T>(jobId: string, clean: string): Promise<T> {
+  const t0 = Date.now()
+  let failures = 0
+  let wait = 700
+  for (;;) {
+    if (Date.now() - t0 > JOB_MAX_WAIT_MS) throw new Error(`${clean} is still running after ${Math.round(JOB_MAX_WAIT_MS / 60000)} minutes - stopped waiting (it may still finish on the server)`)
+    await sleep(wait)
+    wait = Math.min(JOB_POLL_MS, wait + 200)
+    let res: Response
+    try {
+      res = await fetch(`/job?${qs({ id: jobId })}`, { cache: 'no-store' })
+    } catch {
+      if (++failures >= 6) throw new Error(`lost contact with the kernel while ${clean} was running`)
+      continue
+    }
+    if (res.status === 404) throw new Error(`${clean}: the kernel no longer knows this job (it was restarted while the job ran). Run it again.`)
+    if (!res.ok) { if (++failures >= 6) throw await errorFrom(res, `GET /job (${clean})`); continue } // a proxy hiccup (502 / 524 on ONE poll) is not the end of the job
+    failures = 0
+    const j = (await res.json()) as { status?: string; code?: number | null; data?: unknown }
+    if (j.status !== 'done') continue
+    const code = j.code ?? 200
+    if (code >= 400) throw await errorFrom(new Response(JSON.stringify(j.data ?? {}), { status: code, headers: { 'content-type': 'application/json' } }), `POST ${clean}`)
+    return j.data as T
+  }
+}
+export async function osPost<T>(path: string, body: unknown = {}, opts: OsPostOpts = {}): Promise<T> {
   const clean = path.replace(/^\/+/, '')
-  const res = await fetch(`/${clean}?${qs({})}`, {
-    method: 'POST',
-    headers: { 'content-type': 'application/json' },
-    body: JSON.stringify(body),
-    cache: 'no-store',
-  })
+  // the kernel answers 429 {busy} when its long-job slots are all taken: wait a little and try again (up to ~1 minute) instead of failing a sweep the user just started
+  let res: Response
+  for (let attempt = 0; ; attempt++) {
+    res = await fetch(`/${clean}?${qs({ job: 1 })}`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify(body),
+      cache: 'no-store',
+    })
+    if (res.status === 429 && attempt < 6) { await sleep(Math.min(15_000, 4_000 + attempt * 2_000)); continue }
+    break
+  }
   if (!res.ok) throw await errorFrom(res, `POST ${clean}`)
-  return res.json() as Promise<T>
+  const out = (await res.json()) as T & { async?: boolean; jobId?: string }
+  if (out && (out as { async?: boolean }).async === true && typeof (out as { jobId?: string }).jobId === 'string') {
+    const jobId = (out as { jobId: string }).jobId
+    opts.onJob?.(jobId)
+    if (opts.key) jobStoreSet(opts.key, { jobId, clean, at: Date.now() })
+    try { return await pollJob<T>(jobId, clean) } finally { if (opts.key) jobStoreSet(opts.key, null) }
+  }
+  return out as T
 }
 
 /** "invoke the ai and describe it so it will build the strat... if any
@@ -6386,13 +6451,29 @@ export interface FuzzMslSetup {
   when: FuzzWhen
   luckBaseline: FuzzLuck
   breakeven: number
+  /** a ready-to-run version of the script: tuned input defaults, the measured expiry and an inputable time filter (msl mode only) */
+  tuned?: FuzzTuned
+}
+export interface FuzzTuned {
+  script: string
+  verified: { match: boolean; searchTrades: number; scriptTrades: number; searchWins: number; scriptWins: number } | null
+  changed: { name: string; was: number | boolean | string; now: number | boolean | string }[]
+  filter: {
+    plan: { windows: { from: number; to: number; trades: number; winRate: number }[]; dow: { day: number; label: string; trades: number; winRate: number } | null; basis: string }
+    on: boolean
+    holdoutOff: { trades: number; winRate: number | null }
+    holdoutOn: { trades: number; winRate: number | null } | null
+    why: string
+  }
+  signalLines: number
+  error?: string
 }
 export interface FuzzMslResult {
   ok: boolean; error?: string; kind: 'msl' | 'strategy'; sweepable: string[]; bars: number; trainBars: number; holdoutBars: number; trialsRun: number; trialsPlanned: number; stoppedEarly: boolean
   zDeflated: number; breakeven: number; baseline: { trades: number; winRate: number | null; holdoutWinRate: number | null } | null
   top: FuzzMslSetup[]; note: string
 }
-export interface FuzzPairResult { asset: string; otc: boolean; bars: number; barsRequested: number; builtin?: FuzzBuiltinResult; msl?: FuzzMslResult; error?: string; ms: number }
+export interface FuzzPairResult { asset: string; otc: boolean; bars: number; barsRequested: number; builtin?: FuzzBuiltinResult; msl?: FuzzMslResult; error?: string; ms: number; label?: string; script?: string }
 export interface FuzzState {
   ok: boolean
   status: 'idle' | 'running' | 'done' | 'error'
@@ -6417,6 +6498,7 @@ export interface FuzzStartInput {
   thin?: number
   top?: number
   script?: string
+  scripts?: { name: string; script: string }[]
   strategyId?: string
   trials?: number
   budgetSec?: number
@@ -6425,7 +6507,7 @@ export interface FuzzStartInput {
 export interface FuzzCatalog {
   ok: boolean
   families: { id: string; label: string; group: string; desc: string }[]
-  strategies: { id: string; name: string; description: string; sweepable: boolean; params: { key: string; label: string; type: string; min?: number; max?: number; step?: number; default: number | string }[] }[]
+  strategies: { id: string; name: string; description: string; sweepable: boolean; mslConvertible?: boolean; params: { key: string; label: string; type: string; min?: number; max?: number; step?: number; default: number | string }[] }[]
 }
 export async function getFuzzCatalog(): Promise<FuzzCatalog> {
   return osGet('/fuzz_catalog')

@@ -136,6 +136,16 @@ export class AnalyticsService {
     })
   }
 
+  /** The exact (candles, asset, tf, opts) a plain built-in strategy's backtest() runs on - so the caller can hand it to a worker thread instead of running it on the kernel's main thread.
+   * null = this strategy has to run inline through runBacktest (meta: strategies replay through live plugins; custom: specs carry their own member lookups). Throws what runBacktest throws on thin history. */
+  prepareBacktest(asset: string, tf: Timeframe, opts: BacktestOptions): { candles: Candle[]; opts: BacktestOptions } | null {
+    if (opts.strategy.startsWith('meta:') || opts.strategy.startsWith('custom:') || !STRATEGIES.some((x) => x.id === opts.strategy)) return null
+    const candles = this.market.getCandlesDeep(asset, tf, 2200, true)
+    if (candles.length < 300) throw new Error('not enough candle history for a meaningful backtest')
+    const aux = this.auxCandles(asset, tf, opts.strategy, 2200, candles.length)
+    return { candles, opts: { ...opts, leaderCandles: aux.leaderCandles ?? opts.leaderCandles, leaderCandles2: aux.leaderCandles2 ?? opts.leaderCandles2 } }
+  }
+
   /** Builds the full auxByStrategy map (every builtin id that needs a
    * second series, for whichever of them happen to be embedded as a
    * 'builtin' signal inside a custom spec) - see StrategyHints.auxByStrategy.

@@ -1,5 +1,6 @@
 // IQAIR//OS - worker thread that runs the pure research engines off the kernel's main thread (see heavy.ts).
 import { gridSearch, walkForward, sweepAssets } from '../strategies/optimize'
+import { backtest } from '../strategies/backtest'
 import { scanSnapshot, confluenceSignalOnly } from '../analytics/engine'
 import { backtestMslScript } from '../analytics/mslbacktest'
 import { setBudget, clearBudget, BudgetError } from './budget'
@@ -12,6 +13,7 @@ ctx.onmessage = (e: MessageEvent) => {
     setBudget(budgetMs)
     let result: unknown
     if (fn === 'gridSearch') result = (gridSearch as any)(...args)
+    else if (fn === 'backtest') result = (backtest as any)(...args)
     else if (fn === 'walkForward') result = (walkForward as any)(...args)
     else if (fn === 'mslBacktest') result = (backtestMslScript as any)(...args)
     else if (fn === 'scanSnapshots' || fn === 'confluenceBatch') {

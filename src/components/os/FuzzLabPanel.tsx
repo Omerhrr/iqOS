@@ -297,7 +297,9 @@ function TunedCard({ s, be, kind, script, name, onSave }: { s: FuzzMslSetup; be:
       </button>
       {open && (
         <Detail s={s} be={be}>
+          {s.tuned ? <TunedScript t={s.tuned} be={be} name={name} rank={s.rank} onSave={onSave} /> : (
           <pre className="max-h-32 overflow-auto rounded border border-[#141d2e] bg-[#06090f] p-1.5 font-mono text-[8.5px] leading-snug text-[#aab6cc]">{JSON.stringify(s.inputs, null, 2)}</pre>
+          )}
           <div className="flex gap-1.5">
             <button type="button" onClick={() => copy(JSON.stringify(s.inputs))} className="rounded border border-[#2a3750] px-2 py-0.5 font-mono text-[9px] uppercase text-[#aab6cc] hover:border-cyan-500/50 hover:text-cyan-300">copy {kind === 'msl' ? 'inputs' : 'params'}</button>
             {kind === 'msl' && <button type="button" onClick={() => onSave(`${name} (fuzz tuned)`.slice(0, 60), applyInputs(script, s.inputs))} className="rounded border border-[#2a3750] px-2 py-0.5 font-mono text-[9px] uppercase text-[#aab6cc] hover:border-emerald-500/50 hover:text-emerald-300" title="saves a COPY of your script with these values as its defaults">save tuned copy</button>}
@@ -305,6 +307,38 @@ function TunedCard({ s, be, kind, script, name, onSave }: { s: FuzzMslSetup; be:
           {kind === 'strategy' && <div className="font-mono text-[8.5px] text-[#7c8aa5]">Enter these values in the Strategy Lab / the bot&apos;s params; the strategy itself is not changed.</div>}
         </Detail>
       )}
+    </div>
+  )
+}
+
+/** the generated script of one MSL setting: tuned inputs, measured expiry, and the inputable time filter */
+function TunedScript({ t, be, name, rank, onSave }: { t: NonNullable<FuzzMslSetup['tuned']>; be: number; name: string; rank: number; onSave: (name: string, script: string) => void }) {
+  const f = t.filter
+  const wins = f.plan.windows.map((w) => `${String(w.from).padStart(2, '0')}:00-${String(w.to).padStart(2, '0')}:00 UTC (${pct(w.winRate, 0)} on ${w.trades})`)
+  return (
+    <div className="space-y-1">
+      <div className="rounded border border-[#141d2e] bg-[#06090f] px-1.5 py-1 font-mono text-[8.5px] leading-snug text-[#aab6cc]">
+        <div>
+          {t.verified
+            ? t.verified.match
+              ? <span className="text-emerald-300">checked: with the filter off this script fires the same {t.verified.scriptTrades} trades the search measured.</span>
+              : <span className="text-amber-300">checked: the script fired {t.verified.scriptTrades} trades ({t.verified.scriptWins} wins) but the search measured {t.verified.searchTrades} ({t.verified.searchWins}) - read the numbers with care.</span>
+            : <span className="text-[#7c8aa5]">the script could not be re-run to double-check it (too slow).</span>}
+        </div>
+        <div className="mt-0.5">
+          <span className="text-[#7c8aa5]">time filter: </span>
+          <span className={f.on ? 'text-emerald-300' : 'text-[#aab6cc]'}>{f.on ? 'ON' : 'OFF'}</span>
+          <span className="text-[#7c8aa5]"> · {wins.length || f.plan.dow ? `skips ${[...wins, ...(f.plan.dow ? [`${f.plan.dow.label} (${pct(f.plan.dow.winRate, 0)} on ${f.plan.dow.trades})`] : [])].join(', ')}` : 'no hour or weekday lost clearly in training'}</span>
+        </div>
+        <div className="text-[#7c8aa5]">{f.why}</div>
+        {t.error && <div className="text-amber-300">{t.error}</div>}
+        <div className="text-[#4b5a72]">breakeven {pct(be)} · the filter hours come from the training slice only and were judged once on the unseen holdout.</div>
+      </div>
+      <pre className="max-h-64 overflow-auto rounded border border-[#141d2e] bg-[#06090f] p-1.5 font-mono text-[8.5px] leading-snug text-[#aab6cc]">{t.script}</pre>
+      <div className="flex gap-1.5">
+        <button type="button" onClick={() => copy(t.script)} className="rounded border border-[#2a3750] px-2 py-0.5 font-mono text-[9px] uppercase text-[#aab6cc] hover:border-cyan-500/50 hover:text-cyan-300">copy MSL</button>
+        <button type="button" onClick={() => onSave(`${name} (fuzz tuned #${rank})`.slice(0, 60), t.script)} className="rounded border border-[#2a3750] px-2 py-0.5 font-mono text-[9px] uppercase text-[#aab6cc] hover:border-emerald-500/50 hover:text-emerald-300" title="saves the generated script as a new strategy">save as strategy</button>
+      </div>
     </div>
   )
 }
@@ -324,6 +358,7 @@ export default function FuzzLabPanel({ asset, assets, onError }: FuzzLabPanelPro
   const [script, setScript] = useState('')
   const [scriptName, setScriptName] = useState('My strategy')
   const [stratId, setStratId] = useState<string[]>([])
+  const [scriptIds, setScriptIds] = useState<string[]>([])
   const [trials, setTrials] = useState(200)
   const [budget, setBudget] = useState(120)
   const [saved, setSaved] = useState<MetaStrategySpec[]>([])
@@ -366,14 +401,15 @@ export default function FuzzLabPanel({ asset, assets, onError }: FuzzLabPanelPro
 
   const running = state?.status === 'running'
   const results: FuzzPairResult[] = state?.results ?? []
-  useEffect(() => { if (results.length && (!pairTab || !results.some((r) => r.asset === pairTab))) setPairTab(results[0].asset) }, [results, pairTab])
-  const cur = results.find((r) => r.asset === pairTab) ?? null
+  const keyOf = (r: FuzzPairResult) => (r.label ? `${r.asset} · ${r.label}` : r.asset)
+  useEffect(() => { if (results.length && (!pairTab || !results.some((r) => keyOf(r) === pairTab))) setPairTab(keyOf(results[0])) }, [results, pairTab]) // eslint-disable-line react-hooks/exhaustive-deps
+  const cur = results.find((r) => keyOf(r) === pairTab) ?? null
 
   const pairOpts: Opt[] = useMemo(() => (assets ?? []).map((a) => ({ id: a.ticker, label: a.ticker, sub: a.name, badge: `${a.otc ? 'otc ' : ''}${a.payout ? `${Math.round(a.payout * 100)}%` : ''}`.trim() || undefined })), [assets])
   const pairLabels = useMemo(() => new Map(pairOpts.map((o) => [o.id, o.label])), [pairOpts])
   const famOpts: Opt[] = useMemo(() => (catalog?.families ?? []).map((f) => ({ id: f.id, label: f.label, sub: f.desc, group: f.group })), [catalog])
   const famLabels = useMemo(() => new Map(famOpts.map((o) => [o.id, o.label])), [famOpts])
-  const stratOpts: Opt[] = useMemo(() => (catalog?.strategies ?? []).filter((x) => x.sweepable).map((x) => ({ id: x.id, label: x.name, sub: x.description.slice(0, 80) })), [catalog])
+  const stratOpts: Opt[] = useMemo(() => (catalog?.strategies ?? []).filter((x) => x.sweepable).map((x) => ({ id: x.id, label: x.name, sub: `${x.mslConvertible ? 'has an MSL version · ' : ''}${x.description.slice(0, 70)}` })), [catalog])
   const picked = catalog?.strategies.find((x) => x.id === stratId[0])
 
   const toggle = <T,>(arr: T[], v: T): T[] => (arr.includes(v) ? arr.filter((x) => x !== v) : [...arr, v])
@@ -383,13 +419,13 @@ export default function FuzzLabPanel({ asset, assets, onError }: FuzzLabPanelPro
     if (!pairIds.length) { setMsg('Pick at least one pair.'); return }
     if (pairIds.length > MAX_PAIRS) { setMsg(`At most ${MAX_PAIRS} pairs per run - clear some.`); return }
     if (!exp.length) { setMsg('Pick at least one expiry.'); return }
-    if (mode === 'msl' && !script.trim()) { setMsg('Load or paste an MSL strategy first.'); return }
+    if (mode === 'msl' && !scriptIds.length && !script.trim()) { setMsg('Load or paste an MSL strategy first.'); return }
     if (mode === 'strategy' && !stratId.length) { setMsg('Pick a Strategy Lab strategy first.'); return }
     if (mode === 'builtin' && !famIds.length) { setMsg('Pick at least one indicator.'); return }
     try {
       const r = await startFuzz({
         mode, assets: pairIds, tf, bars, expiryBars: exp, payout: payout / 100, utcOffsetHours: utc,
-        ...(mode === 'builtin' ? { families: famIds, thin } : mode === 'msl' ? { script, trials, budgetSec: budget } : { strategyId: stratId[0], trials, budgetSec: budget }),
+        ...(mode === 'builtin' ? { families: famIds, thin } : mode === 'msl' ? (scriptIds.length ? { scripts: saved.filter((x) => scriptIds.includes(x.id) && x.script).map((x) => ({ name: x.name, script: x.script as string })), trials, budgetSec: budget } : { script, trials, budgetSec: budget }) : { strategyId: stratId[0], trials, budgetSec: budget }),
       })
       if (!r.ok) { setMsg(r.error ?? 'could not start'); return }
       setPairTab(null)
@@ -483,12 +519,12 @@ export default function FuzzLabPanel({ asset, assets, onError }: FuzzLabPanelPro
         <div className="flex flex-col gap-1 rounded border border-[#1c2739] bg-[#0a101b] p-2">
           <div className="flex flex-wrap items-center gap-2">
             <SearchSelect
-              label="saved strategy" width="w-72" placeholder="search your MSL strategies…"
-              options={saved.map((s) => ({ id: s.id, label: s.name, sub: `${s.inputs?.length ?? 0} inputs` }))} value={[]}
-              onChange={(v) => { const s = saved.find((x) => x.id === v[0]); if (s?.script) { setScript(s.script); setScriptName(s.name) } }}
+              multi max={6} label="saved strategies" width="w-72" placeholder="search your MSL strategies…"
+              options={saved.map((s) => ({ id: s.id, label: s.name, sub: `${s.inputs?.length ?? 0} inputs` }))} value={scriptIds}
+              onChange={(v) => { setScriptIds(v.slice(0, 6)); const s = saved.find((x) => x.id === v[v.length - 1]); if (s?.script) { setScript(s.script); setScriptName(s.name) } }}
             />
-            {scriptName && script && <span className="font-mono text-[9px] text-[#aab6cc]">loaded: {scriptName}</span>}
-            <span className="font-mono text-[8.5px] text-[#4b5a72]">Only inputs with a min and max (or booleans / options) are swept: <span className="text-[#7c8aa5]">input len = 14 min 5 max 50</span></span>
+            {scriptIds.length > 0 && <span className="font-mono text-[9px] text-[#aab6cc]">{scriptIds.length} picked (max 6): each runs on every pair{scriptIds.length > 1 ? ', results are labelled per strategy' : ''}. The box below is ignored.</span>}
+            <span className="font-mono text-[8.5px] text-[#4b5a72]">Every numeric input is swept - give one a range with <span className="text-[#7c8aa5]">input len = 14 min 5 max 50</span>, otherwise 0.4x - 2.5x of its default is tried.</span>
           </div>
           <textarea className={`${input} h-28 w-full resize-y`} value={script} onChange={(e) => setScript(e.target.value)} spellCheck={false} placeholder="load a saved strategy above, or paste an MSL strategy with swept inputs" />
         </div>
@@ -525,8 +561,8 @@ export default function FuzzLabPanel({ asset, assets, onError }: FuzzLabPanelPro
             const top = r.builtin?.top ?? r.msl?.top ?? []
             const n = top.filter((t) => t.verdict === 'survives').length
             return (
-              <button key={r.asset} type="button" className={chip(pairTab === r.asset)} onClick={() => setPairTab(r.asset)}>
-                {r.asset}{r.otc ? ' otc' : ''} · {n} survive{n === 1 ? '' : 's'}
+              <button key={keyOf(r)} type="button" className={chip(pairTab === keyOf(r))} onClick={() => setPairTab(keyOf(r))}>
+                {r.asset}{r.otc ? ' otc' : ''}{r.label ? ` · ${r.label}` : ''} · {n} survive{n === 1 ? '' : 's'}
               </button>
             )
           })}
@@ -553,7 +589,7 @@ export default function FuzzLabPanel({ asset, assets, onError }: FuzzLabPanelPro
           <div className="font-mono text-[9px] leading-snug text-[#7c8aa5]">
             {cur.msl.trialsRun} settings tried{cur.msl.stoppedEarly ? ' (stopped at the time cap)' : ''} over {cur.msl.sweepable.join(', ')}, on {cur.msl.trainBars} train bars and {cur.msl.holdoutBars} unseen bars. The defaults: {cur.msl.baseline ? `${cur.msl.baseline.trades} trades, ${pct(cur.msl.baseline.winRate)} overall, ${pct(cur.msl.baseline.holdoutWinRate)} on unseen data` : 'n/a'}. Breakeven {pct(cur.msl.breakeven)}. {cur.msl.note}
           </div>
-          {cur.msl.top.map((s) => <TunedCard key={`${cur.asset}-${s.rank}`} s={s} be={cur.msl!.breakeven} kind={cur.msl!.kind} script={script} name={scriptName} onSave={save} />)}
+          {cur.msl.top.map((s) => <TunedCard key={`${cur.asset}-${s.rank}`} s={s} be={cur.msl!.breakeven} kind={cur.msl!.kind} script={cur.script ?? script} name={cur.label ?? scriptName} onSave={save} />)}
         </div>
       )}
 

@@ -216,13 +216,17 @@ export function expandGrid(
   for (const p of strat.params) {
     const spec = sweep[p.key]
     if (!spec) continue
-    const from = Math.min(spec.from, spec.to)
-    const to = Math.max(spec.from, spec.to)
-    let step = Math.max(spec.step, 0.0001)
+    if (![spec.from, spec.to, spec.step].every((x) => Number.isFinite(Number(x)))) continue // a blank / NaN / Infinity field is "not swept", never an endless loop
+    const from = Math.min(Number(spec.from), Number(spec.to))
+    const to = Math.max(Number(spec.from), Number(spec.to))
+    const step = Math.max(Number(spec.step), 0.0001)
     const vals: number[] = []
-    for (let v = from; v <= to + step * 0.001; v += step) {
-      vals.push(Number(v.toFixed(6)))
-      if (vals.length > 64) break
+    const count = Math.floor((to - from) / step + 1e-9) + 1
+    if (count <= 64) {
+      for (let k = 0; k < count; k++) vals.push(Number((from + k * step).toFixed(6)))
+    } else {
+      // more than 64 steps: sample 64 values evenly ACROSS the whole range (cutting the list at 64 used to drop everything above the first 64 steps)
+      for (let k = 0; k < 64; k++) vals.push(Number((from + Math.round((k * (count - 1)) / 63) * step).toFixed(6)))
     }
     if (vals.length) {
       keys.push(p.key)
@@ -1116,9 +1120,27 @@ export function sweepAssets(
   let winStart = -Infinity
   let winEnd = Infinity
   if (sharedWindow) {
-    for (const { candles } of fetched) {
-      winStart = Math.max(winStart, candles[0].time)
-      winEnd = Math.min(winEnd, candles[candles.length - 1].time)
+    // one young / patchy asset must not shrink everyone else's window to nothing: while the shared window holds fewer than 300 bars for some asset, drop the asset that cuts the
+    // window the most (the latest start or the earliest end) and count it as skipped
+    for (;;) {
+      winStart = -Infinity; winEnd = Infinity
+      for (const { candles } of fetched) {
+        winStart = Math.max(winStart, candles[0].time)
+        winEnd = Math.min(winEnd, candles[candles.length - 1].time)
+      }
+      const inWin = (cs: Candle[]) => cs.reduce((n, c) => n + (c.time >= winStart && c.time <= winEnd ? 1 : 0), 0)
+      if (fetched.length <= 1 || (winStart < winEnd && fetched.every((f) => inWin(f.candles) >= 300))) break
+      let worst = 0, worstLoss = -1
+      fetched.forEach((f, i) => {
+        const loss = f.candles.length - inWin(f.candles)
+        const cut = Math.max(f.candles[0].time - winStart, 0) + Math.max(winEnd - f.candles[f.candles.length - 1].time, 0)
+        const own = winStart < winEnd ? loss : cut || f.candles[0].time
+        if (own > worstLoss) { worstLoss = own; worst = i }
+      })
+      // the asset that BOUNDS the window is the one whose own range sets winStart or winEnd
+      const bound = fetched.findIndex((f) => f.candles[0].time === winStart || f.candles[f.candles.length - 1].time === winEnd)
+      fetched.splice(bound >= 0 ? bound : worst, 1)
+      skipped++
     }
   }
 

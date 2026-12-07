@@ -21,6 +21,8 @@ import type {
 } from '@/lib/os/client'
 import { fmtMoney, fmtPct, osPost } from '@/lib/os/client'
 import { FullscreenBackdrop, FullscreenButton } from './FullscreenButton'
+import { StrategyMslButton } from './StrategyMslButton'
+import { useResumableJob } from './useResumableJob'
 
 type LabTab = 'single' | 'optimizer' | 'walkforward' | 'sweep'
 
@@ -940,17 +942,6 @@ export function ScanPanel({ label, run, defaultTfs = ['1m', '2m', '5m', '15m'], 
   )
 }
 
-/** the kernel stops a long optimizer / sweep run at its time budget (a long run freezes the whole server) and returns what it finished - say so, so a partial ranking is never mistaken for a full one */
-function StoppedEarlyNote({ result }: { result: unknown }) {
-  const st = (result as { stoppedEarly?: { done: number; total: number } } | null)?.stoppedEarly
-  if (!st) return null
-  return (
-    <div className="rounded border border-amber-700/60 bg-amber-950/20 px-3 py-2 font-mono text-[10px] text-amber-300">
-      Stopped early at the server time budget: {st.done} of {st.total} tested. This ranking is PARTIAL. Use fewer combinations, bars or assets (narrower ranges, a larger step) for a complete run.
-    </div>
-  )
-}
-
 function SingleTab({ asset, strategies }: { asset: string; strategies: StrategyInfo[] }) {
   const [strategyId, setStrategyId] = useState(strategies[0]?.id ?? 'markov-edge')
   const [tf, setTf] = useState<Timeframe>('1m')
@@ -1030,11 +1021,12 @@ function SingleTab({ asset, strategies }: { asset: string; strategies: StrategyI
     }
   }
 
+  const job = useResumableJob<{ ok: boolean; result?: BacktestResult; error?: string }>('bt:single', (r) => { if (r.ok && r.result) setResult(r.result); else setError(r.error ?? 'backtest failed') }, setError)
   const run = async () => {
     setBusy(true)
     setError('')
     try {
-      const res = await osPost<{ ok: boolean; result?: BacktestResult; error?: string }>('/backtest', buildBody(strategyId))
+      const res = await osPost<{ ok: boolean; result?: BacktestResult; error?: string }>('/backtest', buildBody(strategyId), job.opts)
       if (res.ok && res.result) setResult(res.result)
       else setError(res.error ?? 'backtest failed')
     } catch (err) {
@@ -1207,6 +1199,10 @@ function SingleTab({ asset, strategies }: { asset: string; strategies: StrategyI
         <Button onClick={() => void run()} disabled={busy} className="h-8 bg-cyan-600 px-4 text-[11px] font-semibold text-white hover:bg-cyan-500">
           {busy ? 'Running…' : 'Run Backtest'}
         </Button>
+        {(busy || job.resuming) && job.jobId && (
+          <Button onClick={() => void job.cancel()} className="h-8 border border-rose-700 bg-transparent px-3 text-[11px] font-semibold text-rose-300 hover:bg-rose-950" title="Stop this run on the server">Cancel</Button>
+        )}
+        {job.resuming && <span className="font-mono text-[10px] text-amber-300">picked up a run that was started before this page was reloaded…</span>}
         <Button
           onClick={() => (allBusy ? (allCancel.current = true) : void runAll())}
           disabled={busy}
@@ -1215,6 +1211,14 @@ function SingleTab({ asset, strategies }: { asset: string; strategies: StrategyI
         >
           {allBusy ? `Stop (${allDone}/${allTotal})` : 'Run all'}
         </Button>
+        {strategy && !strategy.id.startsWith('msl:') && (
+          <StrategyMslButton
+            strategyId={strategy.id}
+            name={strategy.name}
+            params={Object.fromEntries(strategy.params.filter((p) => p.type === 'number').map((p) => [p.key, Number(paramValues[strategy.id]?.[p.key] ?? p.default)]))}
+            expiryBars={Math.max(1, Math.round(Number(expiryBars) || 1))}
+          />
+        )}
         <span className="font-mono text-[10px] text-[#4b5a72]">
           on {asset} · live sim history
         </span>
@@ -1546,6 +1550,7 @@ function OptimizerTab({ asset, strategies }: { asset: string; strategies: Strate
     }
   }
 
+  const job = useResumableJob<{ ok: boolean; result?: GridSearchResult; error?: string }>('bt:optimize', (r) => { if (r.ok && r.result) { setResult(r.result); setSelected(r.result.best) } else setError(r.error ?? 'optimize failed') }, setError)
   const run = async () => {
     // A custom AI Lab strategy has no StrategyParam[] to sweep (it's one
     // fixed spec, no params grid) - only require a non-empty sweep for a
@@ -1576,7 +1581,7 @@ function OptimizerTab({ asset, strategies }: { asset: string; strategies: Strate
         direction,
         edgeTrigger,
         ...planTime.extra,
-      })
+      }, job.opts)
       if (res.ok && res.result) {
         setResult(res.result)
         setSelected(res.result.best)
@@ -1655,6 +1660,10 @@ function OptimizerTab({ asset, strategies }: { asset: string; strategies: Strate
         <Button onClick={() => void run()} disabled={busy} className="h-8 bg-cyan-600 px-4 text-[11px] font-semibold text-white hover:bg-cyan-500">
           {busy ? 'Searching…' : 'Run Optimizer'}
         </Button>
+        {(busy || job.resuming) && job.jobId && (
+          <Button onClick={() => void job.cancel()} className="h-8 border border-rose-700 bg-transparent px-3 text-[11px] font-semibold text-rose-300 hover:bg-rose-950" title="Stop this run on the server">Cancel</Button>
+        )}
+        {job.resuming && <span className="font-mono text-[10px] text-amber-300">picked up a run that was started before this page was reloaded…</span>}
         <span className="font-mono text-[10px] text-[#4b5a72]">
           {missing.length ? <span className="text-amber-400">bad sweep: {missing.join(', ')}</span> : `${count} combos on ${asset} ${tf}`}
         </span>
@@ -1678,7 +1687,6 @@ function OptimizerTab({ asset, strategies }: { asset: string; strategies: Strate
           />
           {planTime.ui}
           {error && <div className="rounded border border-rose-500/40 bg-rose-500/10 px-3 py-2 text-[11px] text-rose-400">{error}</div>}
-          <StoppedEarlyNote result={result} />
 
           {result && (
             <>
@@ -1843,6 +1851,7 @@ function WalkForwardTab({ asset, strategies }: { asset: string; strategies: Stra
     }
   }
 
+  const job = useResumableJob<{ ok: boolean; result?: WalkForwardResult; error?: string }>('bt:walkforward', (r) => { if (r.ok && r.result) setResult(r.result); else setError(r.error ?? 'walk-forward failed') }, setError)
   const run = async () => {
     setBusy(true)
     setError('')
@@ -1866,7 +1875,7 @@ function WalkForwardTab({ asset, strategies }: { asset: string; strategies: Stra
         direction,
         edgeTrigger,
         ...planTime.extra,
-      })
+      }, job.opts)
       if (res.ok && res.result) setResult(res.result)
       else setError(res.error ?? 'walk-forward failed')
     } catch (err) {
@@ -1947,6 +1956,10 @@ function WalkForwardTab({ asset, strategies }: { asset: string; strategies: Stra
         <Button onClick={() => void run()} disabled={busy} className="h-8 bg-cyan-600 px-4 text-[11px] font-semibold text-white hover:bg-cyan-500">
           {busy ? 'Validating…' : 'Run Walk-Forward'}
         </Button>
+        {(busy || job.resuming) && job.jobId && (
+          <Button onClick={() => void job.cancel()} className="h-8 border border-rose-700 bg-transparent px-3 text-[11px] font-semibold text-rose-300 hover:bg-rose-950" title="Stop this run on the server">Cancel</Button>
+        )}
+        {job.resuming && <span className="font-mono text-[10px] text-amber-300">picked up a run that was started before this page was reloaded…</span>}
         <span className="font-mono text-[10px] text-[#4b5a72]">
           {missing.length ? <span className="text-amber-400">bad sweep: {missing.join(', ')}</span> : `${folds} folds × ${count} combos · optimize in-sample, settle out-of-sample`}
         </span>
@@ -2158,6 +2171,7 @@ function SweepTab({
     }
   }
 
+  const job = useResumableJob<{ ok: boolean; result?: SweepResult; error?: string }>('bt:assetsweep', (r) => { if (r.ok && r.result) setResult(r.result); else setError(r.error ?? 'asset sweep failed') }, setError)
   const run = async () => {
     setBusy(true)
     setError('')
@@ -2187,7 +2201,7 @@ function SweepTab({
         direction,
         edgeTrigger,
         ...planTime.extra,
-      })
+      }, job.opts)
       if (res.ok && res.result) setResult(res.result)
       else setError(res.error ?? 'asset sweep failed')
     } catch (err) {
@@ -2290,6 +2304,10 @@ function SweepTab({
         <Button onClick={() => void run()} disabled={busy} className="h-8 bg-cyan-600 px-4 text-[11px] font-semibold text-white hover:bg-cyan-500">
           {busy ? 'Sweeping…' : 'Run Sweep'}
         </Button>
+        {(busy || job.resuming) && job.jobId && (
+          <Button onClick={() => void job.cancel()} className="h-8 border border-rose-700 bg-transparent px-3 text-[11px] font-semibold text-rose-300 hover:bg-rose-950" title="Stop this run on the server">Cancel</Button>
+        )}
+        {job.resuming && <span className="font-mono text-[10px] text-amber-300">picked up a run that was started before this page was reloaded…</span>}
 
         {strategy?.params.map((p) => (
           <Field key={p.key} label={p.label}>
@@ -2325,7 +2343,6 @@ function SweepTab({
       />
       {planTime.ui}
       {error && <div className="rounded border border-rose-500/40 bg-rose-500/10 px-3 py-2 text-[11px] text-rose-400">{error}</div>}
-      <StoppedEarlyNote result={result} />
 
       {result && (
         <div className="space-y-2">

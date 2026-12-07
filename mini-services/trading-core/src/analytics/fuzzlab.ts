@@ -18,6 +18,8 @@ import { rsi as rsiFn, stochastic as stochFn, bollinger as bbFn, macd as macdFn,
 import { sessionOf, SESSION_IDS, SESSION_LABEL } from '../strategies/timeslice'
 import { maSeries } from './mamix'
 import { backtestMslScript } from './mslbacktest'
+import { chooseSkips, buildTunedScript, type SkipPlan } from './fuzzlab-tune'
+import { setBudget, clearBudget, BudgetError } from '../lib/budget'
 import { labPrepare, labDir, type LabCache } from './fuzzlab-lab'
 import { listRegistry } from './registry'
 
@@ -855,6 +857,24 @@ export interface MslFuzzReport {
   when: WhenStats
   luckBaseline: SetupReport['luckBaseline']
   breakeven: number
+  /** a ready-to-run version of the script: tuned input defaults, the measured expiry and an inputable time filter (msl mode only) */
+  tuned?: TunedScript
+}
+export interface TunedScript {
+  script: string
+  /** does the script with the filter OFF reproduce the trades the search measured? (same count and wins) */
+  verified: { match: boolean; searchTrades: number; scriptTrades: number; searchWins: number; scriptWins: number } | null
+  changed: { name: string; was: MslInputValue; now: MslInputValue }[]
+  filter: {
+    plan: SkipPlan
+    /** the filter shipped switched ON because it did better on the unseen holdout (measured by running the script) */
+    on: boolean
+    holdoutOff: { trades: number; winRate: number | null }
+    holdoutOn: { trades: number; winRate: number | null } | null
+    why: string
+  }
+  signalLines: number
+  error?: string
 }
 export interface MslFuzzResult {
   ok: boolean; error?: string
@@ -875,6 +895,8 @@ export interface MslFuzzResult {
   note: string
 }
 
+/** one script / strategy run may take at most this long: the kernel is one thread, a longer run freezes every request (and the browser sees 524) */
+export const TRIAL_BUDGET_MS = 20_000
 function seededRng(seed: number) { let s = seed >>> 0 || 1; return () => ((s = (Math.imul(s, 1664525) + 1013904223) >>> 0) / 4294967296) }
 
 interface RowTrade { index: number; win: boolean; dir: 'call' | 'put' }
@@ -882,7 +904,8 @@ interface Row { inputs: Record<string, MslInputValue>; e: number; trades: RowTra
 type RankOpts = Pick<MslFuzzOpts, 'barMinutes' | 'payout' | 'trainFrac' | 'keep' | 'top' | 'minTrainTrades' | 'minHoldoutTrades' | 'warmup' | 'utcOffsetHours'>
 
 /** shared by both strategy modes: rows of (settings, expiry, trades) -> train ranking -> holdout scoring -> top setups */
-function rankRows(candles: Candle[], rows: Row[], defaults: Record<string, MslInputValue>, opt: RankOpts, maxE: number, tried: number): { top: MslFuzzReport[]; baseline: MslFuzzResult['baseline']; zDef: number; trainBars: number; holdoutBars: number } | { error: string } {
+interface RankDetail { tr: RowTrade[]; e: number; inputs: Record<string, MslInputValue>; lo: number; split: number; hi: number }
+function rankRows(candles: Candle[], rows: Row[], defaults: Record<string, MslInputValue>, opt: RankOpts, maxE: number, tried: number): { top: MslFuzzReport[]; detail: RankDetail[]; baseline: MslFuzzResult['baseline']; zDef: number; trainBars: number; holdoutBars: number } | { error: string } {
   const n = candles.length
   const be = 1 / (1 + opt.payout)
   const lo = opt.warmup, hi = n - maxE, split = lo + Math.floor((hi - lo) * opt.trainFrac), mid = split + Math.floor((hi - split) / 2)
@@ -944,15 +967,29 @@ function rankRows(candles: Candle[], rows: Row[], defaults: Record<string, MslIn
     }
   })
   const baseline = base ? { trades: base.tr.length, winRate: base.tr.length ? base.tr.filter((t) => t.win).length / base.tr.length : null, holdoutWinRate: (() => { const h = st(base.tr, split, hi); return h.trades ? h.wins / h.trades : null })() } : null
-  return { top, baseline, zDef, trainBars: split - lo, holdoutBars: hi - split }
+  const detail: RankDetail[] = picked.map((x) => ({ tr: x.c.tr, e: x.c.r.e, inputs: x.c.r.inputs, lo, split, hi }))
+  return { top, detail, baseline, zDef, trainBars: split - lo, holdoutBars: hi - split }
 }
 
 interface Sweepable { name: string; def: MslInputValue; draw: (rnd: () => number) => MslInputValue }
+
+/** a drawn setting where a 'fast' length lands above its 'slow' partner (fast/slow, fastLen/slowLen, fastP/slowP, fastMa/slowMa, ...) is the same setting with the two swapped - never waste a trial on the inverted one */
+function orderPairs(inputs: Record<string, MslInputValue>): void {
+  for (const k of Object.keys(inputs)) {
+    const m = /^fast(.*)$/i.exec(k)
+    if (!m) continue
+    const sk = Object.keys(inputs).find((x) => x.toLowerCase() === `slow${m[1]}`.toLowerCase())
+    if (!sk) continue
+    const a = inputs[k], b = inputs[sk]
+    if (typeof a === 'number' && typeof b === 'number' && a > b) { inputs[k] = b; inputs[sk] = a }
+  }
+}
 
 async function sampleAndRank(
   kind: 'msl' | 'strategy', candles: Candle[], decls: MslInputDecl[], sweep: Sweepable[], opt: MslFuzzOpts,
   runOne: (inputs: Record<string, MslInputValue>, e: number, tag: string) => RowTrade[] | null,
   hooks: { yieldNow?: () => Promise<void>; cancelled?: () => boolean; progress?: (p: FuzzProgress) => void },
+  tune?: (rep: MslFuzzReport, d: RankDetail, tr: { lo: number; split: number; hi: number }) => Promise<void>,
 ): Promise<MslFuzzResult> {
   const be = 1 / (1 + opt.payout)
   const fail = (error: string, extra: Partial<MslFuzzResult> = {}): MslFuzzResult => ({ ok: false, error, kind, inputs: decls, sweepable: sweep.map((d) => d.name), bars: candles.length, trainBars: 0, holdoutBars: 0, trialsRun: 0, trialsPlanned: 0, stoppedEarly: false, zDeflated: 0, breakeven: be, baseline: null, top: [], note: '', ...extra })
@@ -968,28 +1005,39 @@ async function sampleAndRank(
   const rows: Row[] = []
   const t0 = Date.now()
   const planned = opt.trials + 1
-  let run = 0, stoppedEarly = false
+  let run = 0, stoppedEarly = false, slowSkipped = 0
   for (let t = 0; t < planned; t++) {
     if (cancelled()) return fail('cancelled')
     if (Date.now() - t0 > opt.budgetMs) { stoppedEarly = true; break }
     const inputs: Record<string, MslInputValue> = {}
     for (const d of sweep) inputs[d.name] = t === 0 ? d.def : d.draw(rnd)
+    if (t !== 0) orderPairs(inputs)
     for (const e of opt.expiryBars) {
       let trades: RowTrade[] | null = null
-      try { trades = runOne(inputs, e, `${opt.seed}:${t}:${e}`) } catch (err) { if (t === 0) return fail(`it does not run on this data: ${err instanceof Error ? err.message : String(err)}`) }
+      try { trades = runOne(inputs, e, `${opt.seed}:${t}:${e}`) } catch (err) {
+        if (t === 0) return fail(err instanceof BudgetError ? `one run of this ${kind === 'msl' ? 'script' : 'strategy'} on ${n.toLocaleString()} bars takes longer than ${Math.round(TRIAL_BUDGET_MS / 1000)} s, so searching it would freeze the kernel. Use fewer bars (try ${Math.max(800, Math.floor(n / 3))}) or a lighter script.` : `it does not run on this data: ${err instanceof Error ? err.message : String(err)}`)
+        slowSkipped++
+      }
       if (!trades) { if (t === 0) return fail('it does not run on this data'); continue }
       rows.push({ inputs, e, trades })
     }
     run++
-    if (t % 3 === 0) { prog({ phase: 'trying settings', done: t, total: planned }); await yieldNow() }
+    prog({ phase: 'trying settings', done: t, total: planned }); await yieldNow() // every trial: a slow script must never hold the event loop for more than one run
   }
   const r = rankRows(candles, rows, defaults, opt, maxE, rows.length)
   if ('error' in r) return fail(r.error, { trialsRun: run, trialsPlanned: planned, stoppedEarly })
+  if (tune) {
+    for (let i = 0; i < r.top.length; i++) {
+      if (cancelled()) return fail('cancelled')
+      prog({ phase: 'writing the tuned script', done: i, total: r.top.length }); await yieldNow()
+      try { await tune(r.top[i], r.detail[i], { lo: r.detail[i].lo, split: r.detail[i].split, hi: r.detail[i].hi }) } catch { /* a report without a script is still a report */ }
+    }
+  }
   const K = Math.min(opt.keep, rows.length)
   return {
     ok: true, kind, inputs: decls, sweepable: sweep.map((d) => d.name), bars: n, trainBars: r.trainBars, holdoutBars: r.holdoutBars, trialsRun: run, trialsPlanned: planned, stoppedEarly,
     zDeflated: r.zDef, breakeven: be, baseline: r.baseline, top: r.top,
-    note: `The strategy's own defaults are the baseline. Settings were ranked on the first ${Math.round(opt.trainFrac * 100)}% of history, the best ${K} then scored on the unseen rest with a lower bound widened for ${K} candidates.`,
+    note: `${slowSkipped ? `${slowSkipped} trial(s) were skipped because one run went over the ${Math.round(TRIAL_BUDGET_MS / 1000)} s per-run limit. ` : ''}The strategy's own defaults are the baseline. Settings were ranked on the first ${Math.round(opt.trainFrac * 100)}% of history, the best ${K} then scored on the unseen rest with a lower bound widened for ${K} candidates.`,
   }
 }
 
@@ -1004,20 +1052,95 @@ export async function runMslFuzz(
   const decls = li.inputs
   // only inputs with a usable range are swept: numbers need min AND max, strings need options, booleans toggle
   const sweep: Sweepable[] = []
+  const inferred: string[] = []
   for (const d of decls) {
-    if (d.type === 'number' && d.min !== undefined && d.max !== undefined && d.max > d.min) {
-      const integral = Number.isInteger(d.min) && Number.isInteger(d.max) && Number.isInteger(Number(d.def))
-      sweep.push({ name: d.name, def: d.def, draw: (r) => { const x = d.min! + r() * (d.max! - d.min!); return integral ? Math.round(x) : Math.round(x * 100) / 100 } })
+    if (/^expir/i.test(d.name)) continue // the lab sweeps the expiry itself; an `expiry` input would only add meaningless trials
+    if (d.type === 'number') {
+      // an input with no min / max is still swept: a range of 0.4x - 2.5x around its default is inferred (reported in the note)
+      let lo = d.min, hi = d.max
+      const dv = Number(d.def)
+      if ((lo === undefined || hi === undefined || !(hi > lo)) && Number.isFinite(dv) && dv !== 0) {
+        const a = dv * 0.4, b = dv * 2.5
+        const isInt = Number.isInteger(dv)
+        lo = Math.min(a, b); hi = Math.max(a, b)
+        if (isInt) { lo = Math.max(dv > 0 ? 1 : -Infinity, Math.floor(lo)); hi = Math.ceil(hi) }
+        if (!(hi > lo)) continue
+        inferred.push(d.name)
+      }
+      if (lo === undefined || hi === undefined || !(hi > lo)) continue
+      const L = lo, H = hi
+      const integral = Number.isInteger(L) && Number.isInteger(H) && Number.isInteger(Number(d.def))
+      sweep.push({ name: d.name, def: d.def, draw: (r) => { const x = L + r() * (H - L); return integral ? Math.round(x) : Math.round(x * 100) / 100 } })
     } else if (d.type === 'boolean') sweep.push({ name: d.name, def: d.def, draw: (r) => r() < 0.5 })
     else if (d.type === 'string' && (d.options?.length ?? 0) > 1) sweep.push({ name: d.name, def: d.def, draw: (r) => d.options![Math.floor(r() * d.options!.length)] })
   }
-  if (!sweep.length) return { ok: false, error: 'this script declares no sweepable inputs - give numeric inputs a `min` and `max` (input len = 14 min 5 max 50), or booleans / `options`', kind: 'msl', inputs: decls, sweepable: [], bars: candles.length, trainBars: 0, holdoutBars: 0, trialsRun: 0, trialsPlanned: 0, stoppedEarly: false, zDeflated: 0, breakeven: 1 / (1 + opt.payout), baseline: null, top: [], note: '' }
-  return sampleAndRank('msl', candles, decls, sweep, opt, (inputs, e, tag) => {
-    const bt = backtestMslScript(candles, opt.script, { asset: opt.asset, expiryBars: e, warmupBars: opt.warmup, inputs, runId: `fuzzmsl:${tag}` })
-    if (!bt.ok) return null
-    return bt.trades.map((x) => ({ index: x.index, win: x.win, dir: x.direction }))
-  }, hooks)
+  if (!sweep.length) return { ok: false, error: 'this script declares no inputs to sweep - add some (input len = 14), booleans, or string inputs with `options`', kind: 'msl', inputs: decls, sweepable: [], bars: candles.length, trainBars: 0, holdoutBars: 0, trialsRun: 0, trialsPlanned: 0, stoppedEarly: false, zDeflated: 0, breakeven: 1 / (1 + opt.payout), baseline: null, top: [], note: '' }
+  const be = 1 / (1 + opt.payout), barSec = opt.barMinutes * 60
+  const thin = (a: RowTrade[], e: number) => { const out: RowTrade[] = []; let busy = -1; for (const x of a) { if (x.index <= busy) continue; out.push(x); busy = x.index + e - 1 } return out }
+  const runScript = (script: string, e: number, inputs: Record<string, MslInputValue> | undefined, tag: string): RowTrade[] | null => {
+    setBudget(TRIAL_BUDGET_MS)
+    try {
+      const bt = backtestMslScript(candles, script, { asset: opt.asset, expiryBars: e, warmupBars: opt.warmup, inputs, runId: `fuzzmsl:${tag}` })
+      if (!bt.ok) return null
+      return bt.trades.map((x) => ({ index: x.index, win: x.win, dir: x.direction }))
+    } finally { clearBudget() }
+  }
+  const stat = (a: RowTrade[], i0: number, i1: number) => { const q = a.filter((x) => x.index >= i0 && x.index < i1); return { trades: q.length, winRate: q.length ? q.filter((x) => x.win).length / q.length : null, wins: q.filter((x) => x.win).length } }
+  const tune = async (rep: MslFuzzReport, d: RankDetail, w: { lo: number; split: number; hi: number }): Promise<void> => {
+    const trainTrades = d.tr.filter((x) => x.index >= w.lo && x.index < w.split).map((x) => ({ time: candles[x.index].time + barSec, win: x.win }))
+    const plan = chooseSkips(trainTrades, be)
+    const expiryMin = Math.max(1, Math.round(d.e * opt.barMinutes))
+    const hasSkips = plan.windows.length > 0 || plan.dow !== null
+    const mk = (filterOn: boolean, header: string[]) => buildTunedScript({ script: opt.script, decls, inputs: d.inputs, expiryMin, plan, filterOn, header })
+    // 1) the tuned script with the filter OFF must reproduce what the search measured
+    const off = mk(false, [])
+    let verified: TunedScript['verified'] = null
+    let offTrades: RowTrade[] | null = null
+    try {
+      offTrades = runScript(off.script, d.e, undefined, `tune0:${rep.rank}`)
+      if (offTrades) {
+        const t = thin(offTrades, d.e), w0 = t.filter((x) => x.win).length
+        verified = { match: t.length === d.tr.length && w0 === d.tr.filter((x) => x.win).length, searchTrades: d.tr.length, scriptTrades: t.length, searchWins: d.tr.filter((x) => x.win).length, scriptWins: w0 }
+      }
+    } catch { /* too slow: reported below */ }
+    // 2) with the filter ON, judged on the unseen holdout by actually running the script
+    const hOff = stat(thin(offTrades ?? d.tr, d.e), w.split, w.hi)
+    let hOn: { trades: number; winRate: number | null } | null = null
+    let on = false
+    let why = hasSkips ? '' : `no 2-hour block or weekday lost clearly in the training trades (${plan.basis}), so the filter windows are all switched off`
+    if (hasSkips) {
+      try {
+        const onRun = runScript(mk(true, []).script, d.e, undefined, `tune1:${rep.rank}`)
+        if (onRun) {
+          const q = stat(thin(onRun, d.e), w.split, w.hi)
+          hOn = { trades: q.trades, winRate: q.winRate }
+          const kept = hOff.trades ? q.trades / hOff.trades : 0
+          on = q.winRate !== null && hOff.winRate !== null && kept >= 0.6 && q.winRate >= hOff.winRate + 0.02
+          why = on
+            ? `skipping the hours chosen on the training slice raised the UNSEEN holdout win rate from ${pct(hOff.winRate)} to ${pct(q.winRate)} (${hOff.trades} -> ${q.trades} trades), so the filter ships ON`
+            : `skipping the hours chosen on the training slice did not clearly help the unseen holdout (${pct(hOff.winRate)} on ${hOff.trades} trades without it, ${pct(q.winRate)} on ${q.trades} with it), so the filter ships OFF - it is still in the script as inputs`
+        } else why = 'the filtered script could not be run, so the filter ships OFF'
+      } catch { why = 'the filtered script ran over the time limit, so the filter ships OFF' }
+    }
+    const holdTxt = `holdout ${pct(rep.holdout.winRate)} on ${rep.holdout.trades} trades (lower bound ${pct(rep.holdout.low95)}), breakeven ${pct(be)}`
+    const header = [
+      'Fuzz Lab - tuned version of your script',
+      `asset ${opt.asset ?? '?'} | ${opt.barMinutes < 1 ? `${opt.barMinutes * 60}s` : `${opt.barMinutes}m`} bars | expiry ${expiryMin} min (${d.e} bar${d.e === 1 ? '' : 's'}) | history ${candles.length} bars (train ${w.split - w.lo}, holdout ${w.hi - w.split})`,
+      `verdict: ${rep.verdict.replace(/-/g, ' ')} | train ${pct(rep.train.winRate)} on ${rep.train.trades} trades | ${holdTxt}`,
+      Object.keys(rep.changedFromDefault).length ? `tuned inputs: ${Object.entries(rep.changedFromDefault).map(([k, v]) => `${k} ${fmtV(defaultsOf(decls)[k])} -> ${fmtV(v)}`).join(', ')}` : 'tuned inputs: none - your own defaults were already the best setting found',
+      `time filter: ${why || 'n/a'}`,
+      'Caveats: the hours / weekday were picked from the training trades only and checked once on the holdout - a thin sample. Run it in the Backtest Lab on OTHER pairs and days, then shadow-trade it, before trusting it.',
+    ]
+    const final = mk(on, header)
+    rep.tuned = { script: final.script, verified, changed: final.changed, filter: { plan, on, holdoutOff: { trades: hOff.trades, winRate: hOff.winRate }, holdoutOn: hOn, why }, signalLines: final.signalLines }
+    if (final.signalLines === 0) rep.tuned.error = 'your script has no `call when` / `put when` line, so the time filter could not be attached - add `and fzHourOk` to your signal conditions by hand'
+  }
+  const res = await sampleAndRank('msl', candles, decls, sweep, opt, (inputs, e, tag) => runScript(opt.script, e, inputs, tag), hooks, tune)
+  if (inferred.length && res.ok) res.note = `Inputs without a min / max were swept over 0.4x - 2.5x of their default: ${inferred.join(', ')}. ${res.note}`
+  return res
 }
+const fmtV = (v: MslInputValue | undefined) => (typeof v === 'string' ? `"${v}"` : String(v))
+const defaultsOf = (decls: MslInputDecl[]): Record<string, MslInputValue> => Object.fromEntries(decls.map((d) => [d.name, d.def]))
 
 /** Strategy Lab strategies (strategies/builtin.ts): sweep the strategy's own params within their declared min / max / step (or select options) */
 export async function runStrategyFuzz(
