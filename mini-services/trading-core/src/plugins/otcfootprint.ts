@@ -216,6 +216,13 @@ export class OtcFootprintService {
     return b.length > RECENT_TICKS ? b.slice(-RECENT_TICKS) : b
   }
 
+  /** Like ticksFor() but NEVER loads anything: only a pair whose buffer is already warm (charted, on a trader watchlist, recently opened) returns ticks, every other pair returns []. For whole-universe scans (script panels), where touching every pair would backfill and hold 60+ tick buffers and stall the kernel. */
+  warmTicksFor(asset: string): TickPoint[] {
+    if (!this.backfilled.has(asset)) return []
+    const b = this.buffers.get(asset) ?? []
+    return b.length > RECENT_TICKS ? b.slice(-RECENT_TICKS) : b
+  }
+
   /** the long history (archive + everything since): only for surfaces that draw it (tick chart, tick footprint) - never for per-second consumers */
   historyFor(asset: string, n = OTF_MAX_TICKS): TickPoint[] {
     this.backfill(asset)

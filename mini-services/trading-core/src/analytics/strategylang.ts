@@ -2252,11 +2252,16 @@ function requireTicks(ctx: EvalEnv): readonly { ts: number; price: number }[] {
  * signature). LIVE-ONLY, same contract as tick.* and foot.* (requireTicks()
  * fails closed outside the omni-trader). `offsetInto`'s own -1-is-latest
  * convention applies to every offset-indexed accessor below. */
+const pulseMemo = new WeakMap<object, { key: string; n: number; r: ReturnType<typeof computePulseBars> }>()
 function pulseMethod(name: string, args: MslValue[], ctx: EvalEnv, ticks: readonly { ts: number; price: number }[]): MslValue {
-  const r = computePulseBars(ticks, {
-    intervalSec: cfgNumLang(ctx, 'pulse.interval', undefined),
-    sparseFloor: cfgNumLang(ctx, 'pulse.sparseFloor', undefined),
-  })
+  const iv = cfgNumLang(ctx, 'pulse.interval', undefined)
+  const sf = cfgNumLang(ctx, 'pulse.sparseFloor', undefined)
+  // one script calls pulse.* several times on the same tape: compute the bars once per (tape, length, settings)
+  const mk = `${iv}|${sf}`
+  let r: ReturnType<typeof computePulseBars>
+  const hit = pulseMemo.get(ticks as object)
+  if (hit && hit.key === mk && hit.n === ticks.length) r = hit.r
+  else { r = computePulseBars(ticks, { intervalSec: iv, sparseFloor: sf }); pulseMemo.set(ticks as object, { key: mk, n: ticks.length, r }) }
   if (name === 'bars') return seriesValue(r.bars.map((b) => Math.sign(b.displacement)).slice(-seriesLookback(args, 50)))
   // ok / surge / side never throw (a panel scans pairs that have no ticks): the Kagi Overlay's own tick-velocity glow, as reads.
   //   pulse.ok()        true when at least one pulse bar has formed
