@@ -2258,6 +2258,20 @@ function pulseMethod(name: string, args: MslValue[], ctx: EvalEnv, ticks: readon
     sparseFloor: cfgNumLang(ctx, 'pulse.sparseFloor', undefined),
   })
   if (name === 'bars') return seriesValue(r.bars.map((b) => Math.sign(b.displacement)).slice(-seriesLookback(args, 50)))
+  // ok / surge / side never throw (a panel scans pairs that have no ticks): the Kagi Overlay's own tick-velocity glow, as reads.
+  //   pulse.ok()        true when at least one pulse bar has formed
+  //   pulse.surge([n])  newest bar's |velocity| / the mean |velocity| of the n bars before it (default 5; the chart glows at >= 1.3); 0 when there is not enough tape
+  //   pulse.side()      +1 / -1 = the newest bar moved up / down, 0 = flat or no bars
+  if (name === 'ok') return r.bars.length > 0
+  if (name === 'side') return r.bars.length ? Math.sign(r.bars[r.bars.length - 1].displacement) : 0
+  if (name === 'surge') {
+    const n = args.length ? Math.max(2, Math.min(30, Math.round(asNum(args[0])))) : 5
+    if (r.bars.length < n + 1) return 0
+    const last = Math.abs(r.bars[r.bars.length - 1].velocity)
+    const trail = r.bars.slice(-n - 1, -1)
+    const avg = trail.reduce((s, b) => s + Math.abs(b.velocity), 0) / trail.length
+    return avg > 1e-9 && Number.isFinite(last) ? last / avg : 0
+  }
   if (!r.bars.length) throw new MslRuntimeError('pulse.*(offset) - no pulse bars have formed yet (needs at least one real tick per micro-interval)')
   if (!args.length) throw new MslRuntimeError(`pulse.${name}(offset) needs an offset argument, e.g. pulse.${name}(-1)`)
   const b = offsetInto(r.bars, asNum(args[0]), `pulse.${name}`)
@@ -2280,7 +2294,7 @@ function pulseMethod(name: string, args: MslValue[], ctx: EvalEnv, ticks: readon
       return b.sparse
     default:
       throw new MslRuntimeError(
-        `unknown pulse method "pulse.${name}(...)" - use bars(n?)/ohlc(offset)/displacement(offset)/tickCount(offset)/velocity(offset)/acceleration(offset)/exhaustion(offset)/color(offset)/sparse(offset)`
+        `unknown pulse method "pulse.${name}(...)" - use ok()/surge(n?)/side()/bars(n?)/ohlc(offset)/displacement(offset)/tickCount(offset)/velocity(offset)/acceleration(offset)/exhaustion(offset)/color(offset)/sparse(offset)`
       )
   }
 }
@@ -7490,7 +7504,7 @@ function evalExpr(e: Expr, env: Record<string, MslValue>, ctx: EvalEnv): MslValu
       // same omni-trader-only contract (requireTicks() fails closed).
       if (e.obj.t === 'ident' && e.obj.name === 'pulse' && !(e.obj.name in env)) {
         const args = e.args.map((a) => evalExpr(a, env, ctx))
-        return pulseMethod(e.name, args, ctx, requireTicks(ctx))
+        return pulseMethod(e.name, args, ctx, e.name === 'ok' || e.name === 'surge' || e.name === 'side' ? (ctx.liveTicks ?? []) : requireTicks(ctx))
       }
       // `renko.bricks(...)`/`pf.boxes(...)`/`ha.bars(...)` etc - brick/box/
       // HA-candle-level primitives, same optional trailing TF-string

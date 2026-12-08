@@ -2900,7 +2900,7 @@ export class MetaStrategyService {
     const state = { keyPrefix: `${statePrefix ?? 'test'}|${asset}|${tf}`, barTimeSec: this.scriptBarTimeSec(asset, tf) }
     // Studio/test previews of a tick.* script read the real broker tick buffer (same one the omni-trader uses)
     let liveTk: { ticks: readonly { ts: number; price: number }[]; nowMs: number } | undefined
-    if (/\btick\./.test(script)) { try { liveTk = { ticks: this.ctx.use<OtcFootprintService>('otcFootprint').ticksFor(asset), nowMs: Date.now() } } catch { /* tick.* then reports its own clear error */ } }
+    if (/\b(tick|pulse|foot)\./.test(script)) { try { liveTk = { ticks: this.ctx.use<OtcFootprintService>('otcFootprint').ticksFor(asset), nowMs: Date.now() } } catch { /* tick.* then reports its own clear error */ } }
     const out = evaluateStrategyScript(parsed.ast, reads, this.scriptResolver(asset, tf), series, seriesFor, liveTk, state, undefined, inputs)
     if (out.error) return { ok: false, error: out.error }
     let final = out
