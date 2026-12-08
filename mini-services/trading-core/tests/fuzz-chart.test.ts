@@ -57,3 +57,16 @@ describe('Fuzz Lab chart-type family', () => {
     expect(new Set(two.map((x) => x.params.kind))).toEqual(new Set(['renko', 'kagi']))
   })
 })
+
+describe('Fuzz Lab search mode / combo trigger', () => {
+  const c = series(1800)
+  const fams = ['rsi', 'bb', 'macd', 'ema'] as any
+  it('singles only runs no combinations; combos only ranks only combinations; trigger restricts the first part', async () => {
+    const s = await runFuzz(c, { barMinutes: 1, expiryBars: [2], payout: 0.85, families: fams, searchMode: 'singles', verify: false } as any)
+    expect(s.combos).toBe(0)
+    const k = await runFuzz(c, { barMinutes: 1, expiryBars: [2], payout: 0.85, families: fams, searchMode: 'combos', verify: false } as any)
+    if (k.ok) { expect(k.combos).toBeGreaterThan(0); for (const t of k.top) expect(t.parts.length).toBeGreaterThan(1) }
+    const t = await runFuzz(c, { barMinutes: 1, expiryBars: [2], payout: 0.85, families: fams, triggerFamilies: ['rsi'], verify: false } as any)
+    if (t.ok) for (const x of t.top) if (x.parts.length > 1) expect(x.parts[0].family).toBe('rsi')
+  })
+})

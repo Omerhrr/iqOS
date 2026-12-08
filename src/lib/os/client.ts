@@ -6568,6 +6568,8 @@ export interface FuzzStartInput {
   payout: number
   families?: string[]
   chartKinds?: string[]
+  searchMode?: 'both' | 'singles' | 'combos'
+  triggerFamilies?: string[]
   thin?: number
   top?: number
   script?: string

@@ -44,6 +44,10 @@ export interface FuzzStartOpts {
   families?: string[]
   /** builtin mode: which chart kinds to fuzz (ha, renko, range, linebreak, kagi, pf). Non-empty also switches the chart-type family on; empty = every kind when the family is on */
   chartKinds?: string[]
+  /** builtin mode: 'both' (default) = singles and combinations, 'singles' = no combinations, 'combos' = only combinations are ranked */
+  searchMode?: 'both' | 'singles' | 'combos'
+  /** builtin mode: only these families may be the TRIGGER (first part) of a combination; empty = any */
+  triggerFamilies?: string[]
   thin?: number
   top?: number
   /** msl mode */
@@ -147,6 +151,8 @@ export class FuzzLabService {
     const chartKinds = (Array.isArray(o.chartKinds) ? o.chartKinds : []).map(String).filter((k) => kindOk.has(k))
     if (Array.isArray(o.chartKinds) && o.chartKinds.length && !chartKinds.length) return { ok: false, error: `unknown chart kinds - use ${[...kindOk].join(', ')}` }
     if (chartKinds.length && !families.includes('chart')) families.push('chart')
+    const searchMode = o.searchMode === 'singles' || o.searchMode === 'combos' ? o.searchMode : 'both'
+    const triggerFamilies = (Array.isArray(o.triggerFamilies) ? o.triggerFamilies : []).map(String).filter((f) => families.includes(f as FuzzFamilyId))
     if (mode === 'builtin' && !families.length) return { ok: false, error: `unknown families - use ${ALL_FAMILIES.join(', ')}` }
     const universe = this.market.listAssets().filter((a) => a.open)
     let list: { ticker: string; otc: boolean; label?: string; script?: string }[]
@@ -168,7 +174,7 @@ export class FuzzLabService {
     this.state = {
       ...this.fresh(), status: 'running', mode, startedAt: Date.now(),
       progress: { done: 0, total: list.length, current: null, phase: 'starting', phaseDone: 0, phaseTotal: 0 },
-      opts: { mode, tf, bars, expiryBars, payout, families: mode === 'builtin' ? families : undefined, chartKinds: mode === 'builtin' && chartKinds.length ? chartKinds : undefined, thin: o.thin, strategyId: mode === 'strategy' ? o.strategyId : undefined, utcOffsetHours, assets: list.map((l) => l.ticker) },
+      opts: { mode, tf, bars, expiryBars, payout, families: mode === 'builtin' ? families : undefined, chartKinds: mode === 'builtin' && chartKinds.length ? chartKinds : undefined, searchMode: mode === 'builtin' ? searchMode : undefined, triggerFamilies: mode === 'builtin' && triggerFamilies.length ? triggerFamilies : undefined, thin: o.thin, strategyId: mode === 'strategy' ? o.strategyId : undefined, utcOffsetHours, assets: list.map((l) => l.ticker) },
     }
     // start the work on a LATER macrotask, never inside this call: begin() answers the HTTP request first (a heavy first step must not delay that answer - that is how a start request ends in a 524), then the search runs in its own turns
     setTimeout(() => {
@@ -202,7 +208,7 @@ export class FuzzLabService {
         const candles = this.market.getCandlesDeep(ticker, tf, bars, true)
         if (!candles || candles.length < MIN_BARS) { skipped.push({ asset: ticker, reason: `only ${candles?.length ?? 0} closed bars (need ${MIN_BARS})` }); continue }
         if (this.state.mode === 'builtin') {
-          const r = await runFuzz(candles, { barMinutes, expiryBars, payout, families, chartKinds: this.state.opts.chartKinds as string[] | undefined, thin: o.thin, utcOffsetHours, top: Math.max(1, Math.min(25, Math.round(Number(o.top) || 10))), regimeSearch: o.regimeSearch !== false }, hooks(ticker))
+          const r = await runFuzz(candles, { barMinutes, expiryBars, payout, families, chartKinds: this.state.opts.chartKinds as string[] | undefined, searchMode: this.state.opts.searchMode as 'both' | 'singles' | 'combos' | undefined, triggerFamilies: this.state.opts.triggerFamilies as string[] | undefined, thin: o.thin, utcOffsetHours, top: Math.max(1, Math.min(25, Math.round(Number(o.top) || 10))), regimeSearch: o.regimeSearch !== false }, hooks(ticker))
           if (id !== this.runId) return
           if (!r.ok) skipped.push({ asset: ticker, reason: r.error ?? 'fuzz failed' })
           else results.push({ asset: ticker, otc, bars: candles.length, barsRequested: bars, builtin: r, ms: Date.now() - t0 })

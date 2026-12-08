@@ -5,31 +5,19 @@ export interface PanelTemplate { id: string; label: string; tf: Timeframe; sourc
 
 export const PANEL_TEMPLATES: PanelTemplate[] = [
   {
-    id: 'kagi-leader-velocity',
-    label: 'Kagi leader + velocity (green / red, tick surge)',
+    id: 'kagi-leader',
+    label: 'Kagi leader (green / red)',
     tf: '1m',
     source: 'open',
-    script: `# Which Kagi Overlay colour is IN FRONT on each pair, and where the tick-velocity glow is on.
-# Leader = the colour of the ribbon's current leg (green = up-leg, red = down-leg). Velocity = the newest 5s Pulse-Vector bar is running at
-# least "surgeMin" times faster than its own trailing 5-bar average (the same rule the chart's "velocity" glow uses). The side of the velocity
-# is the way that bar moved: it is WITH the leader when both point the same way, AGAINST it when the other colour is the one surging.
-# Velocity needs live ticks (the collector keeps ~16 pairs warm: the charted pair, trader watchlists, recently opened pairs); a pair with
-# no tape simply shows no velocity, it is never guessed. Descriptive read, not a signal.
-input surgeMin = 1.3 min 1 max 5 "Velocity: newest 5s bar vs its trailing average (chart glows at 1.3)"
-input onlyVel = false "Only pairs where velocity is on"
-panel.title("Kagi leader + velocity")
+    script: `# Which Kagi Overlay colour is IN FRONT on each pair: green = the ribbon's current leg is an up-leg, red = a down-leg.
+# Candle-derived (no live ticks), so it reads every open pair cheaply. Descriptive read, not a signal.
+panel.title("Kagi leader")
 panel.controls("tf", "otc", "filter")
 panel.tfs("30s", "1m", "2m", "5m", "15m")
 panel.layout("columns", 2)
 panel.limit(15)
 let dirv = kagi.lineDir()
-let surge = pulse.surge()
-let side = pulse.side()
-let vel = pulse.ok() and surge >= surgeMin
 if dirv == 0
-  panel.hide()
-end
-if onlyVel and not vel
   panel.hide()
 end
 let lead = kagi.lineLead()
@@ -37,37 +25,18 @@ let c = "green"
 if dirv == -1
   c = "red"
 end
-let vside = "none"
-let vc = "muted"
-if vel and side == 1
-  vside = "green"
-  vc = "green"
-elseif vel and side == -1
-  vside = "red"
-  vc = "red"
-end
-let grp = join(lead, " leading")
-if vel and side == dirv
-  grp = join(lead, " leading + velocity with it")
-elseif vel and side != 0
-  grp = join(lead, " leading, velocity against")
-end
-panel.group(grp, c)
+panel.group(join(lead, " leading"), c)
 panel.col("Leader", lead, "badge", c)
-panel.col("Velocity on", vside, "badge", vc)
-panel.col("Surge x", surge, "num", vc)
 panel.col("Leg age", kagi.lineSince(), "int")
 panel.col("Flipped now", kagi.lineFlip(), "badge", "amber")
 panel.col("Price vs ribbon", kagi.lineDist(), "signed")
 panel.col("Ribbon", ind.sma(1), "spark", c)
-panel.detail(join("Leader ", lead, " for ", kagi.lineSince(), " bars; velocity ", vside, " at ", surge, "x its trailing average"))
+panel.detail(join("Leader ", lead, " for ", kagi.lineSince(), " bars"))
 panel.rowbtn("Chart", "load")
-panel.sort(surge)
+panel.sort(kagi.lineSince(), "asc")
 panel.agg("Green leading", dirv == 1, "count", "int", "green")
 panel.agg("Red leading", dirv == -1, "count", "int", "red")
-panel.agg("Velocity on", vel, "count", "int", "amber")
-panel.agg("Green + velocity with it", vel and side == 1 and dirv == 1, "count", "int", "green")
-panel.agg("Red + velocity with it", vel and side == -1 and dirv == -1, "count", "int", "red")
+panel.agg("Flipped now", kagi.lineFlip(), "count", "int", "amber")
 `,
   },
   {

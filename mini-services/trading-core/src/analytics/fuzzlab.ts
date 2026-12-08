@@ -648,7 +648,7 @@ export interface FuzzProgress { phase: string; done: number; total: number }
 
 export async function runFuzz(
   candles: Candle[],
-  o: Partial<FuzzOpts> & { families?: FuzzFamilyId[]; thin?: number; verify?: boolean; regimeSearch?: boolean; regimeBudgetMs?: number; chartKinds?: string[] },
+  o: Partial<FuzzOpts> & { families?: FuzzFamilyId[]; thin?: number; verify?: boolean; regimeSearch?: boolean; regimeBudgetMs?: number; chartKinds?: string[]; searchMode?: 'both' | 'singles' | 'combos'; triggerFamilies?: string[] },
   hooks: { yieldNow?: () => Promise<void>; cancelled?: () => boolean; progress?: (p: FuzzProgress) => void } = {},
 ): Promise<FuzzResult> {
   const opt: FuzzOpts = { ...DEFAULT_FUZZ, ...o }
@@ -707,13 +707,17 @@ export async function runFuzz(
   const bestPerComp = new Map<string, Cand>()
   for (const c of cands) if (c.def.parts.length === 1) { const id = c.def.parts[0].id; const b = bestPerComp.get(id); if (!b || c.low > b.low) bestPerComp.set(id, c) }
   const seeds = [...bestPerComp.values()].sort((a, b) => b.low - a.low).slice(0, opt.comboFrom).map((c) => c.def.parts[0])
+  const searchMode = o.searchMode === 'singles' || o.searchMode === 'combos' ? o.searchMode : 'both'
+  // optional: only these families may be a combination's TRIGGER (first part); followers can be any family
+  const trigFam = new Set((o.triggerFamilies ?? []).map(String))
+  const trigSeeds = trigFam.size ? [...bestPerComp.values()].filter((c) => trigFam.has(c.def.parts[0].family)).sort((a, b) => b.low - a.low).slice(0, opt.comboFrom).map((c) => c.def.parts[0]) : seeds
   const comboDefs: { parts: Component[]; w: number }[] = []
-  for (const a of seeds) for (const b of seeds) {
+  if (searchMode !== 'singles') for (const a of trigSeeds) for (const b of seeds) {
     if (a.id === b.id || b.family === 'chart') continue // a chart-type signal can only be the trigger (its MSL form has no look-back)
     for (const w of opt.comboWindows) comboDefs.push({ parts: [a, b], w })
   }
   const tri = seeds.slice(0, 8)
-  for (const a of tri) for (const b of tri) for (const c of tri) {
+  if (searchMode !== 'singles') for (const a of trigSeeds.slice(0, 8)) for (const b of tri) for (const c of tri) {
     if (a.id === b.id || a.id === c.id || b.id >= c.id || b.family === 'chart' || c.family === 'chart') continue
     for (const w of opt.comboWindows) comboDefs.push({ parts: [a, b, c], w })
   }
@@ -730,7 +734,8 @@ export async function runFuzz(
     for (const e of opt.expiryBars) consider({ parts, window: w, expiryBars: e }, d)
     if (i % 40 === 0) { prog({ phase: 'combinations', done: i, total: chosen.length }); await yieldNow() }
   }
-  if (!cands.length) return empty('no setup produced enough trades on the training slice - try a longer history or a lower timeframe')
+  if (searchMode === 'combos') for (let i = cands.length - 1; i >= 0; i--) if (cands[i].def.parts.length < 2) cands.splice(i, 1)
+  if (!cands.length) return empty(searchMode === 'combos' ? 'no combination produced enough trades on the training slice - pick more indicators, allow more trigger families, or use a longer history' : 'no setup produced enough trades on the training slice - try a longer history or a lower timeframe')
 
   // carry the best K of the TRAIN ranking into the holdout
   cands.sort((a, b) => b.low - a.low || b.train.trades - a.train.trades)

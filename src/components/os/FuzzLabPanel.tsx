@@ -535,6 +535,8 @@ export default function FuzzLabPanel({ asset, assets, onError }: FuzzLabPanelPro
   const [famIds, setFamIds] = useState<string[]>([])
   const [famInit, setFamInit] = useState(false)
   const [chartIds, setChartIds] = useState<string[]>([])
+  const [searchMode, setSearchMode] = useState<'both' | 'singles' | 'combos'>('both')
+  const [trigIds, setTrigIds] = useState<string[]>([])
   const [thin, setThin] = useState(1)
   const [script, setScript] = useState('')
   const [scriptName, setScriptName] = useState('My strategy')
@@ -557,13 +559,15 @@ export default function FuzzLabPanel({ asset, assets, onError }: FuzzLabPanelPro
         if (j.mode) setMode(j.mode); if (j.tf) setTf(j.tf); if (j.bars) setBars(j.bars); if (Array.isArray(j.exp)) setExp(j.exp); if (j.payout) setPayout(j.payout)
         if (Array.isArray(j.pairIds) && j.pairIds.length) setPairIds(j.pairIds); if (Array.isArray(j.famIds) && j.famIds.length) { setFamIds(j.famIds); setFamInit(true) }
         if (Array.isArray(j.chartIds)) setChartIds(j.chartIds)
+        if (j.searchMode === 'singles' || j.searchMode === 'combos' || j.searchMode === 'both') setSearchMode(j.searchMode)
+        if (Array.isArray(j.trigIds)) setTrigIds(j.trigIds)
         if (j.trials) setTrials(j.trials); if (typeof j.utc === 'number') setUtc(j.utc)
       }
     } catch { /* storage blocked */ }
   }, [])
   useEffect(() => {
-    try { localStorage.setItem(STORAGE_KEY, JSON.stringify({ mode, tf, bars, exp, payout, pairIds, famIds, chartIds, trials, utc })) } catch { /* storage blocked */ }
-  }, [mode, tf, bars, exp, payout, pairIds, famIds, chartIds, trials, utc])
+    try { localStorage.setItem(STORAGE_KEY, JSON.stringify({ mode, tf, bars, exp, payout, pairIds, famIds, chartIds, searchMode, trigIds, trials, utc })) } catch { /* storage blocked */ }
+  }, [mode, tf, bars, exp, payout, pairIds, famIds, chartIds, searchMode, trigIds, trials, utc])
   useEffect(() => { if (asset && !pairIds.length) setPairIds([asset]) }, [asset, pairIds.length])
   useEffect(() => { getMetaStrategies().then((r) => setSaved(r.strategies.filter((s) => s.script))).catch(() => {}) }, [])
   useEffect(() => {
@@ -609,7 +613,7 @@ export default function FuzzLabPanel({ asset, assets, onError }: FuzzLabPanelPro
     try {
       const r = await startFuzz({
         mode, assets: pairIds, tf, bars, expiryBars: exp, payout: payout / 100, utcOffsetHours: utc,
-        ...(mode === 'builtin' ? { families: famIds, chartKinds: chartIds, thin } : mode === 'msl' ? (scriptIds.length ? { scripts: saved.filter((x) => scriptIds.includes(x.id) && x.script).map((x) => ({ name: x.name, script: x.script as string })), trials, budgetSec: budget } : { script, trials, budgetSec: budget }) : { strategyId: stratId[0], trials, budgetSec: budget }),
+        ...(mode === 'builtin' ? { families: famIds, chartKinds: chartIds, searchMode, triggerFamilies: searchMode === 'singles' ? [] : trigIds, thin } : mode === 'msl' ? (scriptIds.length ? { scripts: saved.filter((x) => scriptIds.includes(x.id) && x.script).map((x) => ({ name: x.name, script: x.script as string })), trials, budgetSec: budget } : { script, trials, budgetSec: budget }) : { strategyId: stratId[0], trials, budgetSec: budget }),
       })
       if (!r.ok) { setMsg(r.error ?? 'could not start'); return }
       setPairTab(null)
@@ -651,6 +655,15 @@ export default function FuzzLabPanel({ asset, assets, onError }: FuzzLabPanelPro
           <SearchSelect multi label="pairs" options={pairOpts} value={pairIds} onChange={setPairIds} placeholder="search and pick pairs…" max={MAX_PAIRS} />
           {asset && !pairIds.includes(asset) && <button type="button" className={chip(false)} onClick={() => setPairIds((a) => [...a, asset])}>+ {asset}</button>}
           {mode === 'builtin' && <SearchSelect multi label="indicators" options={famOpts} value={famIds} onChange={setFamIds} placeholder="search indicators…" width="w-72" />}
+          {mode === 'builtin' && (
+            <div className="flex items-center gap-1" title="singles = each indicator on its own; combos = a trigger plus followers that agreed within a few bars">
+              <span className="font-mono text-[9px] uppercase text-[#7c8aa5]">search</span>
+              <button type="button" className={chip(searchMode === 'both')} onClick={() => setSearchMode('both')}>singles + combos</button>
+              <button type="button" className={chip(searchMode === 'singles')} onClick={() => setSearchMode('singles')}>singles only</button>
+              <button type="button" className={chip(searchMode === 'combos')} onClick={() => setSearchMode('combos')}>combos only</button>
+            </div>
+          )}
+          {mode === 'builtin' && searchMode !== 'singles' && <SearchSelect multi label="combo trigger" options={famOpts} value={trigIds} onChange={setTrigIds} placeholder="any indicator can trigger…" width="w-64" />}
           {mode === 'builtin' && chartOpts.length > 0 && <SearchSelect multi label="chart types" options={chartOpts} value={chartIds} onChange={setChartIds} placeholder="pick chart types to fuzz…" width="w-64" />}
           {mode === 'strategy' && <SearchSelect label="strategy" options={stratOpts} value={stratId} onChange={setStratId} placeholder="search Strategy Lab…" width="w-72" />}
           <div className="ml-auto flex items-center gap-1.5">

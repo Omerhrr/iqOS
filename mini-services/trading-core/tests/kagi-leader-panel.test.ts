@@ -3,7 +3,7 @@ import { parseStrategyScript, evaluateStrategyScript } from '../src/analytics/st
 import { readFileSync } from 'node:fs'
 
 const tplSrc = readFileSync(new URL('../../../src/components/os/scriptPanelTemplates.ts', import.meta.url), 'utf8')
-const m = tplSrc.match(/id: 'kagi-leader-velocity'[\s\S]*?script: `([\s\S]*?)`,\n  \},/)
+const m = tplSrc.match(/id: 'kagi-leader'[\s\S]*?script: `([\s\S]*?)`,\n  \},/)
 const SCRIPT = m![1]
 
 function series(n: number, f: (i: number) => number) {
@@ -27,37 +27,17 @@ function tape(up: boolean) {
 const UP = series(200, (i) => 100 + i * 0.2)
 const DOWN = series(200, (i) => 140 - i * 0.2)
 
-describe('Kagi leader + velocity panel template', () => {
-  test('parses and runs with no live ticks: leader shown, velocity off, never an error', () => {
+describe('Kagi leader panel template', () => {
+  test('green leader on a rising series', () => {
     const o = run(UP)
     expect(o.error).toBeUndefined()
-    const col = (l: string) => o.panel!.cols.find((c) => c.label === l)!
-    expect(col('Leader').value).toBe('green')
-    expect(col('Velocity on').value).toBe('none')
-    expect(col('Surge x').value).toBe(0)
+    expect(o.panel!.cols.find((c) => c.label === 'Leader')!.value).toBe('green')
     expect(o.panel!.group?.name).toBe('green leading')
   })
   test('red leader on a falling series', () => {
     const o = run(DOWN)
     expect(o.error).toBeUndefined()
     expect(o.panel!.cols.find((c) => c.label === 'Leader')!.value).toBe('red')
-  })
-  test('a fast rising burst puts velocity on green; with a green leader it is "with it"', () => {
-    const o = run(UP, tape(true))
-    expect(o.error).toBeUndefined()
-    const col = (l: string) => o.panel!.cols.find((c) => c.label === l)!
-    expect(Number(col('Surge x').value)).toBeGreaterThanOrEqual(1.3)
-    expect(col('Velocity on').value).toBe('green')
-    expect(o.panel!.group?.name).toBe('green leading + velocity with it')
-  })
-  test('a fast falling burst on a green leader is velocity against it', () => {
-    const o = run(UP, tape(false))
-    expect(o.error).toBeUndefined()
-    expect(o.panel!.cols.find((c) => c.label === 'Velocity on')!.value).toBe('red')
-    expect(o.panel!.group?.name).toBe('green leading, velocity against')
-  })
-  test('onlyVel hides pairs without velocity', () => {
-    expect(run(UP, undefined, { onlyVel: true }).panel?.hide).toBe(true)
-    expect(run(UP, tape(true), { onlyVel: true }).panel?.hide).toBeFalsy()
+    expect(o.panel!.group?.name).toBe('red leading')
   })
 })
