@@ -6433,6 +6433,7 @@ export interface FuzzSetup {
 export interface FuzzBuiltinResult {
   ok: boolean; error?: string; bars: number; trainBars: number; holdoutBars: number; trialsTrain: number; trialsHoldout: number
   zDeflated: number; breakeven: number; components: number; combos: number; top: FuzzSetup[]; note: string
+  regime?: FuzzRegimeSection
 }
 export interface FuzzMslSetup {
   rank: number
@@ -6476,7 +6477,21 @@ export interface FuzzMslResult {
   top: FuzzMslSetup[]; note: string
   /** the best settings re-searched with ONE extra indicator filter each, with a replica script per kept combination */
   combos?: FuzzCombo[]; comboNote?: string
+  regime?: FuzzRegimeSection
 }
+export type FuzzRegimeId = 'up' | 'down' | 'range' | 'noise'
+export interface FuzzRegimePick {
+  rank: number; key: string; title: string; expiryBars: number
+  verdict: FuzzVerdict; verdictWhy: string
+  train: FuzzStatBlock; holdout: FuzzHoldout
+  all: { trades: number; wins: number; winRate: number | null }
+  overall: { holdoutTrades: number; holdoutWinRate: number | null }
+  script?: { script: string; verified: { match: boolean; searchTrades: number; scriptTrades: number; searchWins: number; scriptWins: number } | null; error?: string }
+  extra?: { parts?: { label: string }[]; inputs?: Record<string, number | boolean | string>; changedFromDefault?: Record<string, number | boolean | string> }
+}
+export interface FuzzRegimeReport { regime: FuzzRegimeId; title: string; share: { train: number; holdout: number }; qualified: number; picks: FuzzRegimePick[]; note: string }
+export interface FuzzRegimeProfile { title: string; rank: number; byRegime: { regime: FuzzRegimeId; all: { trades: number; winRate: number | null }; holdout: { trades: number; winRate: number | null } }[] }
+export interface FuzzRegimeSection { reports: FuzzRegimeReport[]; profiles: FuzzRegimeProfile[]; note: string; stoppedEarly: boolean }
 export interface FuzzCombo {
   rank: number; baseRank: number
   filter: { label: string; family: string; params: Record<string, number | string>; mode: string; window: number }

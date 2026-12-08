@@ -9,7 +9,7 @@
 // here places an order, and a survivor is a candidate to shadow-trade, not a promise.
 
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
-import type { AssetRow, FuzzCatalog, FuzzMslResult, FuzzMslSetup, FuzzPairResult, FuzzSetup, FuzzState, FuzzVerdict, FuzzWhen, FuzzWhenSlice, MetaStrategySpec } from '@/lib/os/client'
+import type { AssetRow, FuzzCatalog, FuzzMslResult, FuzzMslSetup, FuzzRegimeSection, FuzzPairResult, FuzzSetup, FuzzState, FuzzVerdict, FuzzWhen, FuzzWhenSlice, MetaStrategySpec } from '@/lib/os/client'
 import { cancelFuzz, getFuzz, getFuzzCatalog, getMetaStrategies, saveMetaStrategy, startFuzz } from '@/lib/os/client'
 
 interface FuzzLabPanelProps {
@@ -318,6 +318,81 @@ function TunedCard({ s, be, kind, script, name, onSave }: { s: FuzzMslSetup; be:
           {kind === 'strategy' && !s.tuned && <div className="font-mono text-[8.5px] text-[#7c8aa5]">This Strategy Lab strategy has no MSL form, so there is no script to give - enter these values in the Strategy Lab / the bot&apos;s params; the strategy itself is not changed.</div>}
         </Detail>
       )}
+    </div>
+  )
+}
+
+const REGIME_BLURB: Record<string, string> = { up: 'price drifting up', down: 'price drifting down', range: 'two-sided box', noise: 'no direction, no box' }
+/** the best setup for each market regime (uptrend / downtrend / ranging / noise) */
+function RegimeBoard({ r, be, name, onSave }: { r: FuzzRegimeSection; be: number; name: string; onSave: (name: string, script: string) => void }) {
+  const [openKey, setOpenKey] = useState<string | null>(null)
+  if (!r.reports.length) return <div className="font-mono text-[9px] text-amber-300">{r.note}</div>
+  return (
+    <div className="space-y-1 pt-1">
+      <div className="font-mono text-[10px] font-bold uppercase tracking-wide text-[#aab6cc]">Best setup in each market regime</div>
+      <div className="font-mono text-[9px] leading-snug text-[#7c8aa5]">{r.note}{r.stoppedEarly ? ' (stopped at the time limit)' : ''}</div>
+      {r.profiles.length > 0 && (
+        <div className="overflow-x-auto rounded border border-[#141d2e] bg-[#06090f] p-1.5">
+          <div className="mb-0.5 font-mono text-[8.5px] uppercase text-[#7c8aa5]">How the overall best setups do in each regime (holdout win rate · trades)</div>
+          <table className="w-full font-mono text-[9px] text-[#aab6cc]">
+            <thead><tr className="text-left text-[#4b5a72]"><th className="pr-2">setup</th>{r.reports.map((x) => <th key={x.regime} className="px-1">{x.title}</th>)}</tr></thead>
+            <tbody>
+              {r.profiles.map((p) => (
+                <tr key={p.rank}>
+                  <td className="max-w-[220px] truncate pr-2" title={p.title}>#{p.rank} {p.title}</td>
+                  {p.byRegime.map((b) => <td key={b.regime} className={`px-1 ${b.holdout.winRate !== null && b.holdout.winRate > be ? 'text-emerald-300' : ''}`}>{b.holdout.trades ? `${pct(b.holdout.winRate, 0)} · ${b.holdout.trades}` : '-'}</td>)}
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      )}
+      <div className="grid gap-1.5 md:grid-cols-2">
+        {r.reports.map((rep) => (
+          <div key={rep.regime} className="rounded border border-[#1c2739] bg-[#0a101b] px-2 py-1.5">
+            <div className="flex flex-wrap items-baseline gap-x-2">
+              <span className="font-mono text-[11px] font-bold text-[#dbe4f0]">{rep.title}</span>
+              <span className="font-mono text-[8.5px] text-[#7c8aa5]">{REGIME_BLURB[rep.regime]} · {pct(rep.share.train, 0)} of train bars · {pct(rep.share.holdout, 0)} of holdout bars</span>
+            </div>
+            {!rep.picks.length && <div className="mt-0.5 font-mono text-[9px] text-[#7c8aa5]">{rep.note}</div>}
+            {rep.picks.map((p) => {
+              const k = `${rep.regime}:${p.rank}`, open = openKey === k, v = p.script?.verified
+              return (
+                <div key={k} className="mt-1 rounded border border-[#141d2e] px-1.5 py-1">
+                  <button type="button" onClick={() => setOpenKey(open ? null : k)} className="flex w-full flex-wrap items-center gap-x-2 gap-y-0.5 text-left">
+                    <span className="font-mono text-[10px] font-bold text-[#4b5a72]">#{p.rank}</span>
+                    <span className="min-w-0 flex-1 truncate font-mono text-[10px] font-bold text-[#dbe4f0]" title={p.title}>{p.title}</span>
+                    <Badge v={p.verdict} />
+                    <span className="font-mono text-[9px] text-[#aab6cc]">holdout {pct(p.holdout.winRate)} · {p.holdout.trades}t</span>
+                    <span className="font-mono text-[9px] text-[#7c8aa5]">any regime {pct(p.overall.holdoutWinRate)} · exp {p.expiryBars}b</span>
+                  </button>
+                  {open && (
+                    <div className="mt-1 space-y-1">
+                      <div className="font-mono text-[8.5px] leading-snug text-[#aab6cc]">{p.verdictWhy}</div>
+                      <div className="font-mono text-[8.5px] text-[#7c8aa5]">train {pct(p.train.winRate)} on {p.train.trades} trades · all history in this regime {pct(p.all.winRate)} on {p.all.trades} · breakeven {pct(be)}</div>
+                      {p.script ? (
+                        <>
+                          {v ? (v.match
+                            ? <div className="font-mono text-[8.5px] text-emerald-300">checked: the gated script fires the same {v.scriptTrades} signals the search counted in this regime.</div>
+                            : <div className="font-mono text-[8.5px] text-amber-300">checked: the script fired {v.scriptTrades} ({v.scriptWins} wins) but the search counted {v.searchTrades} ({v.searchWins}) - read it before trusting it.</div>) : null}
+                          {p.script.error && <div className="font-mono text-[8.5px] text-amber-300">{p.script.error}</div>}
+                          {p.script.script && <>
+                            <pre className="max-h-56 overflow-auto rounded border border-[#141d2e] bg-[#06090f] p-1.5 font-mono text-[8.5px] leading-snug text-[#aab6cc]">{p.script.script}</pre>
+                            <div className="flex gap-1.5">
+                              <button type="button" onClick={() => copy(p.script!.script)} className="rounded border border-[#2a3750] px-2 py-0.5 font-mono text-[9px] uppercase text-[#aab6cc] hover:border-cyan-500/50 hover:text-cyan-300">copy MSL</button>
+                              <button type="button" onClick={() => onSave(`${name} [${rep.title}]`.slice(0, 60), p.script!.script)} className="rounded border border-[#2a3750] px-2 py-0.5 font-mono text-[9px] uppercase text-[#aab6cc] hover:border-cyan-500/50 hover:text-cyan-300">save as script</button>
+                            </div>
+                          </>}
+                        </>
+                      ) : p.rank === 1 ? <div className="font-mono text-[8.5px] text-[#7c8aa5]">No script for this one (this strategy has no MSL form).</div> : <div className="font-mono text-[8.5px] text-[#7c8aa5]">Only the best setup of each regime gets a script.</div>}
+                    </div>
+                  )}
+                </div>
+              )
+            })}
+          </div>
+        ))}
+      </div>
     </div>
   )
 }
@@ -633,6 +708,7 @@ export default function FuzzLabPanel({ asset, assets, onError }: FuzzLabPanelPro
             {cur.builtin.trialsTrain.toLocaleString()} setup/expiry trials searched ({cur.builtin.components} single ideas, {cur.builtin.combos} combinations) on {cur.builtin.trainBars} train bars; the best {cur.builtin.trialsHoldout} were scored on {cur.builtin.holdoutBars} unseen bars. Breakeven {pct(cur.builtin.breakeven)}. {cur.builtin.note}
           </div>
           {cur.builtin.top.map((s) => <BuiltinCard key={`${cur.asset}-${s.rank}`} s={s} be={cur.builtin!.breakeven} onSave={save} />)}
+          {cur.builtin.regime && <RegimeBoard r={cur.builtin.regime} be={cur.builtin.breakeven} name={cur.label ?? 'Fuzz setup'} onSave={save} />}
         </div>
       )}
 
@@ -642,6 +718,7 @@ export default function FuzzLabPanel({ asset, assets, onError }: FuzzLabPanelPro
             {cur.msl.trialsRun} settings tried{cur.msl.stoppedEarly ? ' (stopped at the time cap)' : ''} over {cur.msl.sweepable.join(', ')}, on {cur.msl.trainBars} train bars and {cur.msl.holdoutBars} unseen bars. The defaults: {cur.msl.baseline ? `${cur.msl.baseline.trades} trades, ${pct(cur.msl.baseline.winRate)} overall, ${pct(cur.msl.baseline.holdoutWinRate)} on unseen data` : 'n/a'}. Breakeven {pct(cur.msl.breakeven)}. {cur.msl.note}
           </div>
           {cur.msl.top.map((s) => <TunedCard key={`${cur.asset}-${s.rank}`} s={s} be={cur.msl!.breakeven} kind={cur.msl!.kind} script={cur.script ?? script} name={cur.label ?? scriptName} onSave={save} />)}
+          {cur.msl.regime && <RegimeBoard r={cur.msl.regime} be={cur.msl.breakeven} name={cur.label ?? scriptName} onSave={save} />}
           {cur.msl.combos && cur.msl.combos.length > 0 && (
             <div className="space-y-1 pt-1">
               <div className="font-mono text-[10px] font-bold uppercase tracking-wide text-[#aab6cc]">Best settings + one extra filter</div>

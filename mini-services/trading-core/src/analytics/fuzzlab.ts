@@ -21,6 +21,8 @@ import { backtestMslScript } from './mslbacktest'
 import { chooseSkips, buildTunedScript, type SkipPlan } from './fuzzlab-tune'
 import { buildStructuredMsl, canStructure } from './fuzzlab-msl'
 import { searchFilters, composeComboScript, type ComboReport } from './fuzzlab-combo'
+import { regimeSeries, regimeSeriesSync, regimeChampions, composeRegimeScript, profileOf, REGIME_IDS, REGIME_KIND, type RegimeSection, type RegimePick, type RegimeCand, type RegTrade, type RegimeId } from './fuzzlab-regime'
+export type { RegimeSection } from './fuzzlab-regime'
 export type { ComboReport } from './fuzzlab-combo'
 import { strategyToMsl, MSL_CONVERTIBLE } from '../strategies/tomsl'
 import { setBudget, clearBudget, BudgetError } from '../lib/budget'
@@ -473,6 +475,8 @@ export interface FuzzResult {
   components: number
   combos: number
   top: SetupReport[]
+  /** the best setup for each market regime (uptrend / downtrend / ranging / noise), re-ranked from the same candidates */
+  regime?: RegimeSection
   /** Indicator Lab indicators that were selected but could not be fuzzed, with the reason (e.g. repaints) */
   labSkipped?: { id: string; name: string; why: string }[]
   note: string
@@ -622,7 +626,7 @@ export interface FuzzProgress { phase: string; done: number; total: number }
 
 export async function runFuzz(
   candles: Candle[],
-  o: Partial<FuzzOpts> & { families?: FuzzFamilyId[]; thin?: number; verify?: boolean },
+  o: Partial<FuzzOpts> & { families?: FuzzFamilyId[]; thin?: number; verify?: boolean; regimeSearch?: boolean; regimeBudgetMs?: number },
   hooks: { yieldNow?: () => Promise<void>; cancelled?: () => boolean; progress?: (p: FuzzProgress) => void } = {},
 ): Promise<FuzzResult> {
   const opt: FuzzOpts = { ...DEFAULT_FUZZ, ...o }
@@ -800,9 +804,54 @@ export async function runFuzz(
       entryNote: `${e} bar(s) = ${(e * opt.barMinutes).toFixed(opt.barMinutes < 1 ? 2 : 0)} min nominal expiry. The broker sets the real expiry from ITS clock (a 1-min order can become 1:30), so enter right after a bar opens and check the planned expiry before trusting the numbers.`,
     })
   }
+  let regime: RegimeSection | undefined
+  if (o.regimeSearch !== false) {
+    try {
+      prog({ phase: 'finding the best setup per market regime', done: 0, total: 1 }); await yieldNow()
+      const reg = await regimeSeries(candles, yieldNow, cancelled)
+      if (cancelled()) return empty('cancelled')
+      const rawOf = (dir: ArrayLike<number>, e: number): RegTrade[] => { const out: RegTrade[] = []; for (let i = lo; i < hi; i++) { const d = dir[i]; if (d === 0) continue; out.push({ index: i, win: (cx.close[i + e] - cx.close[i]) * d > 0, dir: d === 1 ? 'call' : 'put' }) } return out }
+      const titleOf = (d: SetupDef) => d.parts.map((p) => p.label).join(d.parts.length > 1 ? ` + (within ${d.window} bars) ` : '')
+      const rc: RegimeCand[] = cands.map((c, k) => ({ key: String(k), label: () => titleOf(c.def), e: c.def.expiryBars, raw: () => rawOf(c.dir, c.def.expiryBars) }))
+      const win = { lo, split, hi }
+      const rr = await regimeChampions(reg, rc, win, { payout: opt.payout, keep: opt.keep, minTrainTrades: opt.minTrainTrades, minHoldoutTrades: opt.minHoldoutTrades, budgetMs: o.regimeBudgetMs ?? 10_000 }, { yieldNow, cancelled })
+      const profiles = picked.slice(0, 3).map((x, i) => profileOf(reg, rawOf(x.c.dir, x.c.def.expiryBars), x.c.def.expiryBars, win, titleOf(x.c.def), i + 1))
+      // parts of each pick (for the UI) and a regime-gated replica script for the best pick of each regime
+      for (const rep of rr.reports) for (const pk of rep.picks) {
+        const c = cands[Number(pk.key)]
+        pk.extra = { parts: c.def.parts.map((p) => ({ label: p.label, family: p.family, params: p.params, mode: p.mode })), window: c.def.window }
+        if (pk.rank !== 1 || o.verify === false) continue
+        const def = c.def
+        const exportable = !def.parts.some((p) => (p.family === 'fractal' && p.params.how === 'break') || p.family === 'lab')
+        if (!exportable) { pk.script = { script: '', verified: null, error: 'this setup uses a generic Indicator Lab indicator, which has no MSL form' }; continue }
+        await yieldNow()
+        try {
+          const title = titleOf(def)
+          const base = canStructure(def) ? buildStructuredMsl(def, title, opt.barMinutes).script : exportMsl(def, title, opt.barMinutes)
+          const g = composeRegimeScript({ script: base, regime: rep.regime, header: [
+            `Fuzz Lab - best setup for the ${rep.title.toUpperCase()} regime`,
+            `${title} | expiry ${def.expiryBars * opt.barMinutes} min (${def.expiryBars} bar${def.expiryBars === 1 ? '' : 's'}) | verdict ${pk.verdict.replace(/-/g, ' ')} | holdout ${pct(pk.holdout.winRate)} on ${pk.holdout.trades} trades (same setup in every regime: ${pct(pk.overall.holdoutWinRate)} on ${pk.overall.holdoutTrades}), breakeven ${pct(be)}`,
+            'The signal only counts while the Regime tab classifier reads this regime on the signal bar (input regimeOnly; "any" = off). Run it on OTHER pairs and days, then shadow-trade it, before trusting it.',
+          ] })
+          let verified: NonNullable<RegimePick['script']>['verified'] = null
+          try {
+            const sl = candles.slice(-1200), cx2 = mkCtx(sl), regSl = regimeSeriesSync(sl), ridx = REGIME_IDS.indexOf(rep.regime)
+            const dir = combineDir(def.parts.map((p) => ({ dir: computeDir(cx2, p) })), def.window)
+            const e = def.expiryBars
+            let nt = 0, nw = 0
+            for (let i = opt.warmup; i <= sl.length - 1 - e; i++) { const d = dir[i]; if (d === 0 || regSl[i] !== ridx) continue; nt++; if ((cx2.close[i + e] - cx2.close[i]) * d > 0) nw++ }
+            const bt = backtestMslScript(sl, g.script, { expiryBars: e, warmupBars: opt.warmup, runId: `fuzz:rg:${Date.now()}:${Math.random()}` })
+            if (bt.ok) verified = { match: bt.trades.length === nt && bt.wins === nw, searchTrades: nt, scriptTrades: bt.trades.length, searchWins: nw, scriptWins: bt.wins }
+          } catch { verified = null }
+          pk.script = { script: g.script, verified, ...(g.signalLines === 0 ? { error: 'no signal line found to attach the regime gate to' } : {}) }
+        } catch { /* a pick without a script is still a result */ }
+      }
+      regime = { reports: rr.reports, profiles, stoppedEarly: rr.stoppedEarly, note: `Every bar is labelled by the Regime tab's classifier using only the bars up to it (so the label is known when the signal candle closes). A setup counts in a regime only when its signal bar was in it. Same procedure as the main search: ranked on training, best ${Math.min(opt.keep, cands.length)} carried to the unseen holdout. Fewer trades fall inside one regime, so the minimums are scaled down to ${rr.thresholds.train} training and ${rr.thresholds.holdout} holdout trades. A regime label describes the last 40 bars; it can flip on the next candle.` }
+    } catch (err) { regime = { reports: [], profiles: [], stoppedEarly: false, note: `the regime search failed: ${err instanceof Error ? err.message : String(err)}` } }
+  }
   prog({ phase: 'done', done: 1, total: 1 })
   return {
-    ok: true, bars: n, trainBars: split - lo, holdoutBars: hi - split, trialsTrain, trialsHoldout: K, zDeflated: zDef, breakeven: be,
+    ok: true, regime, bars: n, trainBars: split - lo, holdoutBars: hi - split, trialsTrain, trialsHoldout: K, zDeflated: zDef, breakeven: be,
     components: comps.length, combos, top, labSkipped,
     note: `Ranked on the first ${Math.round(opt.trainFrac * 100)}% of the history, then the best ${K} were scored on the unseen remainder with a lower bound widened for ${K} candidates (z=${zDef.toFixed(2)}). Archived history only; a setup that survives is a candidate to shadow-trade, not a promise.`,
   }
@@ -896,6 +945,9 @@ export interface MslFuzzOpts {
   warmup: number
   /** after ranking, also try each best setting with ONE extra indicator filter (default on) */
   filterSearch?: boolean
+  /** after ranking, also pick the best setting for each market regime (default on) */
+  regimeSearch?: boolean
+  regimeBudgetMs?: number
   /** time allowed for that filter search, ms (default 12 s) */
   filterBudgetMs?: number
   /** stop sampling after this many ms and report what was tried */
@@ -963,6 +1015,8 @@ export interface MslFuzzResult {
   /** the best settings re-searched with ONE extra indicator filter each (a base signal is kept only when the filter agrees), with a replica script per combination */
   combos?: ComboReport[]
   comboNote?: string
+  /** the best setting for each market regime (uptrend / downtrend / ranging / noise), re-ranked from the same tried settings */
+  regime?: RegimeSection
   note: string
 }
 
@@ -1162,9 +1216,53 @@ async function sampleAndRank(
       }
     } catch (err) { comboNote = `the extra-filter search failed: ${err instanceof Error ? err.message : String(err)}` }
   }
+  let regime: RegimeSection | undefined
+  if (opt.regimeSearch !== false && r.detail.length) {
+    try {
+      prog({ phase: 'finding the best setting per market regime', done: 0, total: 1 }); await yieldNow()
+      const reg = await regimeSeries(candles, yieldNow, cancelled)
+      if (cancelled()) return fail('cancelled')
+      const win = { lo: r.detail[0].lo, split: r.detail[0].split, hi: r.detail[0].hi }
+      const labelOf = (row: Row) => { const ch = Object.entries(row.inputs).filter(([k, v]) => v !== defaults[k]).map(([k, v]) => `${k}=${v}`); return `${ch.length ? ch.join(', ') : 'defaults'} · exp ${row.e}` }
+      const rc: RegimeCand[] = rows.map((row, k) => ({ key: String(k), label: () => labelOf(row), e: row.e, raw: () => row.trades }))
+      const rr = await regimeChampions(reg, rc, win, { payout: opt.payout, keep: opt.keep, minTrainTrades: opt.minTrainTrades, minHoldoutTrades: opt.minHoldoutTrades, budgetMs: opt.regimeBudgetMs ?? 10_000 }, { yieldNow, cancelled })
+      const profiles = r.detail.slice(0, 3).map((d, i) => profileOf(reg, d.raw, d.e, win, `#${i + 1}: ${Object.keys(r.top[i].changedFromDefault).length ? Object.entries(r.top[i].changedFromDefault).map(([k, v]) => `${k}=${v}`).join(', ') : 'defaults'} · exp ${d.e}`, i + 1))
+      for (const rep of rr.reports) for (const pk of rep.picks) {
+        const row = rows[Number(pk.key)]
+        pk.extra = { inputs: row.inputs, changedFromDefault: Object.fromEntries(Object.entries(row.inputs).filter(([k, v]) => v !== defaults[k])) }
+        if (pk.rank !== 1 || !comboCtx) continue
+        const sf = comboCtx.scriptFor({ tr: [], raw: row.trades, e: row.e, inputs: row.inputs, lo: win.lo, split: win.split, hi: win.hi })
+        if (!sf) continue
+        await yieldNow()
+        try {
+          const expiryMin = Math.max(1, Math.round(row.e * opt.barMinutes))
+          const g = composeRegimeScript({ script: sf.script, decls: sf.decls, inputs: sf.inputs, expiryMin, regime: rep.regime, header: [
+            `Fuzz Lab - best setting for the ${rep.title.toUpperCase()} regime`,
+            `asset ${opt.asset ?? '?'} | expiry ${expiryMin} min (${row.e} bar${row.e === 1 ? '' : 's'}) | ${labelOf(row)} | verdict ${pk.verdict.replace(/-/g, ' ')} | holdout ${pct(pk.holdout.winRate)} on ${pk.holdout.trades} trades (same setting in every regime: ${pct(pk.overall.holdoutWinRate)} on ${pk.overall.holdoutTrades}), breakeven ${pct(be)}`,
+            'The signal only counts while the Regime tab classifier reads this regime on the signal bar (input regimeOnly; "any" = off). Run it on OTHER pairs and days, then shadow-trade it, before trusting it.',
+          ] })
+          let verified: NonNullable<RegimePick['script']>['verified'] = null
+          let error: string | undefined
+          if (g.signalLines === 0) error = 'the script has no `call when` / `put when` line, so the regime gate could not be attached'
+          else {
+            try {
+              const run = comboCtx.runScript(g.script, row.e, undefined, `regime:${rep.regime}`)
+              if (run) {
+                const t = comboCtx.thin(run, row.e), w1 = t.filter((x) => x.win).length
+                const kept = rr.kept.get(`${rep.regime}:1`) ?? [], nw = kept.filter((x) => x.win).length
+                verified = { match: t.length === kept.length && w1 === nw, searchTrades: kept.length, scriptTrades: t.length, searchWins: nw, scriptWins: w1 }
+              } else error = 'the gated script did not run'
+            } catch { error = 'the gated script ran over the time limit, so it could not be verified' }
+          }
+          pk.script = { script: g.script, verified, ...(error ? { error } : {}) }
+        } catch { /* a pick without a script is still a result */ }
+      }
+      regime = { reports: rr.reports, profiles, stoppedEarly: rr.stoppedEarly, note: `Every bar is labelled by the Regime tab's classifier using only the bars up to it (known when the signal candle closes). A setting counts in a regime only when its signal bar was in it. Same procedure as the main search over the ${rows.length} settings tried: ranked on training, best ${Math.min(opt.keep, rows.length)} carried to the unseen holdout; minimums scaled down to ${rr.thresholds.train} training and ${rr.thresholds.holdout} holdout trades because fewer trades fall inside one regime. A regime label describes the last 40 bars; it can flip on the next candle.` }
+    } catch (err) { regime = { reports: [], profiles: [], stoppedEarly: false, note: `the regime search failed: ${err instanceof Error ? err.message : String(err)}` } }
+  }
   const K = Math.min(opt.keep, rows.length)
   return {
-    ok: true, kind, combos, comboNote, inputs: decls, sweepable: sweep.map((d) => d.name), bars: n, trainBars: r.trainBars, holdoutBars: r.holdoutBars, trialsRun: run, trialsPlanned: planned, stoppedEarly,
+    ok: true, kind, combos, comboNote, regime, inputs: decls, sweepable: sweep.map((d) => d.name), bars: n, trainBars: r.trainBars, holdoutBars: r.holdoutBars, trialsRun: run, trialsPlanned: planned, stoppedEarly,
     zDeflated: r.zDef, breakeven: be, baseline: r.baseline, top: r.top,
     note: `${slowSkipped ? `${slowSkipped} trial(s) were skipped because one run went over the ${Math.round(TRIAL_BUDGET_MS / 1000)} s per-run limit. ` : ''}The strategy's own defaults are the baseline. Settings were ranked on the first ${Math.round(opt.trainFrac * 100)}% of history, the best ${K} then scored on the unseen rest with a lower bound widened for ${K} candidates.`,
   }

@@ -52,6 +52,8 @@ export interface FuzzStartOpts {
   trials?: number
   /** msl / strategy modes: also try each best setting with one extra indicator filter (default on) */
   filterSearch?: boolean
+  /** all modes: also pick the best setup for each market regime (default on) */
+  regimeSearch?: boolean
   budgetSec?: number
   /** the clock the day / session / time report is shown on, hours from UTC (IQ Option shows UTC+1). Default 0 */
   utcOffsetHours?: number
@@ -184,7 +186,7 @@ export class FuzzLabService {
         const candles = this.market.getCandlesDeep(ticker, tf, bars, true)
         if (!candles || candles.length < MIN_BARS) { skipped.push({ asset: ticker, reason: `only ${candles?.length ?? 0} closed bars (need ${MIN_BARS})` }); continue }
         if (this.state.mode === 'builtin') {
-          const r = await runFuzz(candles, { barMinutes, expiryBars, payout, families, thin: o.thin, utcOffsetHours, top: Math.max(1, Math.min(25, Math.round(Number(o.top) || 10))), filterSearch: o.filterSearch !== false }, hooks(ticker))
+          const r = await runFuzz(candles, { barMinutes, expiryBars, payout, families, thin: o.thin, utcOffsetHours, top: Math.max(1, Math.min(25, Math.round(Number(o.top) || 10))), regimeSearch: o.regimeSearch !== false }, hooks(ticker))
           if (id !== this.runId) return
           if (!r.ok) skipped.push({ asset: ticker, reason: r.error ?? 'fuzz failed' })
           else results.push({ asset: ticker, otc, bars: candles.length, barsRequested: bars, builtin: r, ms: Date.now() - t0 })
@@ -193,7 +195,7 @@ export class FuzzLabService {
           const wanted = Math.max(10, Math.min(900, Number(o.budgetSec) || 120)) * 1000
           const share = (TOTAL_BUDGET_MS - (Date.now() - runStart)) / (list.length - i)
           if (share < 8_000) { skipped.push({ asset: tag, reason: 'the 30 minute cap for one fuzz run was reached before this one' }); continue }
-          const common = { asset: ticker, barMinutes, expiryBars, payout, utcOffsetHours, trials: Math.max(10, Math.min(1000, Math.round(Number(o.trials) || 200))), budgetMs: Math.min(wanted, share), top: Math.max(1, Math.min(25, Math.round(Number(o.top) || 10))) }
+          const common = { asset: ticker, barMinutes, expiryBars, payout, utcOffsetHours, trials: Math.max(10, Math.min(1000, Math.round(Number(o.trials) || 200))), budgetMs: Math.min(wanted, share), top: Math.max(1, Math.min(25, Math.round(Number(o.top) || 10))), filterSearch: o.filterSearch !== false, regimeSearch: o.regimeSearch !== false }
           const r = this.state.mode === 'strategy'
             ? await runStrategyFuzz(candles, { ...common, strategyId: o.strategyId!, tf }, hooks(ticker))
             : await runMslFuzz(candles, { ...common, script: itemScript ?? o.script! }, hooks(ticker))
