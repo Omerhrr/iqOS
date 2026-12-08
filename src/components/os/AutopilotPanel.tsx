@@ -1758,6 +1758,61 @@ function ExpiryMinutes({ value, onChange }: { value: number | null | undefined; 
 }
 
 /** Small tab strip used inside the three trader config dialogs so a long form is split by topic instead of one scroll. */
+/** HOW THIS TRADER FINDS PAIRS - the same three modes Meta Trader uses: every open pair in rotating windows, only pairs the Trading Plan scan rates favourable, or the Signal tab's Best Pairs board. */
+function PairFinding({ d, p, defaultBatch, showGuard }: {
+  d: { poolMode?: 'all' | 'setups' | 'best'; scanBatch?: number; setupScanSec?: number; setupMinQuality?: number; correlationGuard?: boolean }
+  p: (patch: { poolMode?: 'all' | 'setups' | 'best'; scanBatch?: number; setupScanSec?: number; setupMinQuality?: number; correlationGuard?: boolean }) => void
+  defaultBatch: number
+  showGuard: boolean
+}) {
+  const mode = d.poolMode ?? 'all'
+  const num = (v: string, lo: number, hi: number, fb: number) => { const n = Math.round(Number(v)); return Number.isFinite(n) ? Math.min(hi, Math.max(lo, n)) : fb }
+  return (
+    <div className="col-span-2 space-y-2 rounded border border-[#1c2739] bg-[#0a101b] p-2">
+      <Segmented
+        label="How pairs are found"
+        options={[
+          { v: 'all', label: 'All open pairs' },
+          { v: 'setups', label: 'Plan setups' },
+          { v: 'best', label: 'Best pairs' },
+        ]}
+        value={mode}
+        onChange={(v) => p({ poolMode: v as 'all' | 'setups' | 'best' })}
+      />
+      <p className="text-[8px] leading-relaxed text-[#3d4c66]">
+        {mode === 'all'
+          ? 'every open pair (inside the feed family / watchlist), visited in shuffled windows so each one gets looked at over successive ticks.'
+          : mode === 'setups'
+            ? 'only pairs the Trading Plan scan finds in a favourable setup (trend not overextended, away from avoid zones), best first, minus pairs already held and anything that duplicates their exposure. Rescanned every few seconds and right after a trade.'
+            : "the Signal tab's Best Pairs board: the Regime scan's best trending / range-edge pairs, each run through the Signal clock, actionable first. The watchlist is ignored in this mode."}
+      </p>
+      <div className="grid grid-cols-3 gap-2">
+        <div>
+          <Label className="text-[9px] uppercase tracking-wider text-[#4b5a72]" title="pairs evaluated per tick (10-150)">Scan batch</Label>
+          <Input type="number" min={10} max={150} value={d.scanBatch ?? defaultBatch} onChange={(e) => p({ scanBatch: num(e.target.value, 10, 150, defaultBatch) })} className="mt-1 h-8 border-[#1c2739] bg-[#101828] font-mono text-[11px] text-[#e2e8f0]" />
+        </div>
+        <div>
+          <Label className="text-[9px] uppercase tracking-wider text-[#4b5a72]" title="how often the Trading Plan scan is redone (5-600 s)">Plan rescan (s)</Label>
+          <Input type="number" min={5} max={600} disabled={mode !== 'setups'} value={d.setupScanSec ?? 30} onChange={(e) => p({ setupScanSec: num(e.target.value, 5, 600, 30) })} className="mt-1 h-8 border-[#1c2739] bg-[#101828] font-mono text-[11px] text-[#e2e8f0] disabled:opacity-40" />
+        </div>
+        <div>
+          <Label className="text-[9px] uppercase tracking-wider text-[#4b5a72]" title="minimum plan-setup quality, 0-100">Min quality</Label>
+          <Input type="number" min={0} max={100} disabled={mode !== 'setups'} value={d.setupMinQuality ?? 0} onChange={(e) => p({ setupMinQuality: num(e.target.value, 0, 100, 0) })} className="mt-1 h-8 border-[#1c2739] bg-[#101828] font-mono text-[11px] text-[#e2e8f0] disabled:opacity-40" />
+        </div>
+      </div>
+      {showGuard && (
+        <div className="flex items-center justify-between gap-2">
+          <div>
+            <p className="text-[10px] text-[#c7d2e3]">Correlation guard</p>
+            <p className="text-[8px] leading-relaxed text-[#3d4c66]">won&apos;t open a 2nd position in a pair correlated with one already open</p>
+          </div>
+          <Switch checked={d.correlationGuard ?? true} onCheckedChange={(v) => p({ correlationGuard: v })} />
+        </div>
+      )}
+    </div>
+  )
+}
+
 function DialogTabs({ tabs, value, onChange }: { tabs: [string, string][]; value: string; onChange: (k: string) => void }) {
   return (
     <div className="sticky top-0 z-10 col-span-2 -mx-1 flex flex-wrap gap-1 border-b border-[#1c2739] bg-[#0b111c] px-1 pb-1.5 pt-1">
@@ -2567,6 +2622,7 @@ function AutoTraderDialog({
             </p>
           </div>
 
+          <PairFinding d={d} p={p} defaultBatch={40} showGuard={false} />
             </>
           )}
           {tab === 'trade' && (
@@ -3212,6 +3268,7 @@ function MetaTraderDialog({
               these tickers instead - same override Omni Trader's own watchlist field already gives you.
             </p>
           </div>
+          <PairFinding d={d} p={p} defaultBatch={50} showGuard />
             </>
           )}
           {tab === 'trade' && (
@@ -3595,10 +3652,11 @@ function OmniTraderDialog({
               className="mt-1 h-8 border-[#1c2739] bg-[#101828] font-mono text-[11px] text-[#e2e8f0]"
             />
             <p className="mt-1 text-[8px] leading-relaxed text-[#3d4c66]">
-              Leave blank for the same liquid-first default pool Meta Trader uses, capped tighter (12 assets) since
-              this engine's whole point is a tight poll loop.
+              Leave blank for the same liquid-first default pool Meta Trader uses, scanned in windows of the Scan batch
+              below (default 24) since this engine's whole point is a tight poll loop.
             </p>
           </div>
+          <PairFinding d={d} p={p} defaultBatch={24} showGuard />
             </>
           )}
           {tab === 'trade' && (

@@ -5712,6 +5712,14 @@ export interface AutoTraderConfig {
    * open (same FX-major/metals/crypto group), not just raw maxOpen count.
    * Default true. */
   correlationGuard?: boolean
+  /** how pairs are found: 'all' = every open pair in rotating windows; 'setups' = only pairs the Trading Plan scan rates favourable; 'best' = the Signal tab's Best Pairs board */
+  poolMode?: 'all' | 'setups' | 'best'
+  /** pairs evaluated per tick (10-150) */
+  scanBatch?: number
+  /** how often the Trading Plan scan is redone, seconds (5-600) */
+  setupScanSec?: number
+  /** minimum plan-setup quality 0-100 for poolMode 'setups' */
+  setupMinQuality?: number
   /** Benches a (strategy, pair) combo after 3+ consecutive losses, cooldown
    * growing with streak length. Default true. */
   streakBreaker?: boolean
@@ -5861,6 +5869,15 @@ export interface MetaTraderConfig {
    * default pool, market-wide. Set = scan ONLY these tickers. Same
    * override Omni Trader's own `assets` field already has. */
   assets?: string[]
+  /** how pairs are found: 'all' = every open pair in rotating windows; 'setups' = only pairs the Trading Plan scan rates favourable; 'best' = the Signal tab's Best Pairs board */
+  poolMode?: 'all' | 'setups' | 'best'
+  /** pairs evaluated per tick (10-150) */
+  scanBatch?: number
+  /** how often the Trading Plan scan is redone, seconds (5-600) */
+  setupScanSec?: number
+  /** minimum plan-setup quality 0-100 for poolMode 'setups' */
+  setupMinQuality?: number
+  correlationGuard?: boolean
 }
 
 export interface MetaTraderRuntime {
@@ -5933,6 +5950,15 @@ export interface OmniTraderConfig {
   /** explicit watchlist override - undefined = the same liquid-first
    * default pool Meta Trader uses. */
   assets?: string[]
+  /** how pairs are found: 'all' = every open pair in rotating windows; 'setups' = only pairs the Trading Plan scan rates favourable; 'best' = the Signal tab's Best Pairs board */
+  poolMode?: 'all' | 'setups' | 'best'
+  /** pairs evaluated per tick (10-150) */
+  scanBatch?: number
+  /** how often the Trading Plan scan is redone, seconds (5-600) */
+  setupScanSec?: number
+  /** minimum plan-setup quality 0-100 for poolMode 'setups' */
+  setupMinQuality?: number
+  correlationGuard?: boolean
 }
 
 export interface OmniTraderRuntime {
