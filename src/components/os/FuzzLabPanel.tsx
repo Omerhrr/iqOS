@@ -9,8 +9,8 @@
 // here places an order, and a survivor is a candidate to shadow-trade, not a promise.
 
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
-import type { AssetRow, FuzzCatalog, FuzzMslResult, FuzzMslSetup, FuzzRegimeSection, FuzzPairResult, FuzzSetup, FuzzState, FuzzVerdict, FuzzWhen, FuzzWhenSlice, MetaStrategySpec } from '@/lib/os/client'
-import { cancelFuzz, getFuzz, getFuzzCatalog, getMetaStrategies, saveMetaStrategy, startFuzz } from '@/lib/os/client'
+import type { AssetRow, FuzzCatalog, FuzzMslResult, FuzzMslSetup, FuzzRegimeId, FuzzRegimeSection, FuzzPairResult, FuzzSetup, FuzzState, FuzzVerdict, FuzzWhen, FuzzWhenSlice, MetaStrategySpec } from '@/lib/os/client'
+import { combineRegimeScripts, cancelFuzz, getFuzz, getFuzzCatalog, getMetaStrategies, saveMetaStrategy, startFuzz } from '@/lib/os/client'
 
 interface FuzzLabPanelProps {
   /** the pair currently on the chart, used as the default */
@@ -326,6 +326,9 @@ const REGIME_BLURB: Record<string, string> = { up: 'price drifting up', down: 'p
 /** the best setup for each market regime (uptrend / downtrend / ranging / noise) */
 function RegimeBoard({ r, be, name, onSave }: { r: FuzzRegimeSection; be: number; name: string; onSave: (name: string, script: string) => void }) {
   const [openKey, setOpenKey] = useState<string | null>(null)
+  const [sel, setSel] = useState<FuzzRegimeId[]>([])
+  const [merged, setMerged] = useState<{ ok: boolean; script?: string; error?: string } | null>(null)
+  const [busy, setBusy] = useState(false)
   if (!r.reports.length) return <div className="font-mono text-[9px] text-amber-300">{r.note}</div>
   return (
     <div className="space-y-1 pt-1">
@@ -353,6 +356,12 @@ function RegimeBoard({ r, be, name, onSave }: { r: FuzzRegimeSection; be: number
             <div className="flex flex-wrap items-baseline gap-x-2">
               <span className="font-mono text-[11px] font-bold text-[#dbe4f0]">{rep.title}</span>
               <span className="font-mono text-[8.5px] text-[#7c8aa5]">{REGIME_BLURB[rep.regime]} · {pct(rep.share.train, 0)} of train bars · {pct(rep.share.holdout, 0)} of holdout bars</span>
+              {r.combine?.available.includes(rep.regime) && (
+                <label className="ml-auto flex cursor-pointer items-center gap-1 font-mono text-[9px] text-[#aab6cc]" title="Include this regime's best setup in the merged script">
+                  <input type="checkbox" checked={sel.includes(rep.regime)} onChange={(e) => { setMerged(null); setSel((c) => (e.target.checked ? [...c, rep.regime] : c.filter((x) => x !== rep.regime))) }} />
+                  trade this regime
+                </label>
+              )}
             </div>
             {!rep.picks.length && <div className="mt-0.5 font-mono text-[9px] text-[#7c8aa5]">{rep.note}</div>}
             {rep.picks.map((p) => {
@@ -393,6 +402,50 @@ function RegimeBoard({ r, be, name, onSave }: { r: FuzzRegimeSection; be: number
           </div>
         ))}
       </div>
+      {r.combine && r.combine.available.length > 0 && (() => {
+        const order: FuzzRegimeId[] = ['up', 'down', 'range', 'noise']
+        const chosen = order.filter((x) => sel.includes(x))
+        const sub = r.combine!.subsets.find((x) => x.regimes.length === chosen.length && x.regimes.every((id, i) => id === chosen[i]))
+        const left = order.filter((x) => !chosen.includes(x))
+        const build = async () => {
+          setBusy(true); setMerged(null)
+          try {
+            const parts = chosen.map((id) => ({ regime: id, script: r.reports.find((x) => x.regime === id)?.picks[0]?.script?.script ?? '' }))
+            setMerged(await combineRegimeScripts(parts))
+          } catch (e) { setMerged({ ok: false, error: e instanceof Error ? e.message : String(e) }) } finally { setBusy(false) }
+        }
+        const btn = 'rounded border border-[#2a3750] px-2 py-0.5 font-mono text-[9px] uppercase text-[#aab6cc] hover:border-cyan-500/50 hover:text-cyan-300 disabled:opacity-40'
+        return (
+          <div className="space-y-1 rounded border border-[#1c2739] bg-[#0a101b] px-2 py-1.5">
+            <div className="flex flex-wrap items-center gap-2">
+              <span className="font-mono text-[10px] font-bold uppercase tracking-wide text-[#aab6cc]">One script, each regime its own best setup</span>
+              <button type="button" className={btn} onClick={() => { setMerged(null); setSel([...r.combine!.available]) }}>all</button>
+              <button type="button" className={btn} onClick={() => { setMerged(null); setSel([]) }}>none</button>
+            </div>
+            <div className="font-mono text-[9px] leading-snug text-[#7c8aa5]">Tick "trade this regime" on the cards above. The merged script trades the ticked regimes with their own setup and does NOT trade {left.length ? left.map((x) => ({ up: 'uptrend', down: 'downtrend', range: 'ranging', noise: 'noise' })[x]).join(', ') : 'nothing is left out'} {left.length ? '(no section for them, so nothing can fire there)' : ''}.</div>
+            {chosen.length === 0 ? <div className="font-mono text-[9px] text-[#7c8aa5]">Nothing ticked yet.</div> : sub ? (
+              <div className="font-mono text-[9px] text-[#aab6cc]">
+                together, on the history: train {pct(sub.train.winRate)} on {sub.train.trades} trades · holdout <span className={sub.holdout.low95 !== null && sub.holdout.low95 > be ? 'text-emerald-300' : ''}>{pct(sub.holdout.winRate)}</span> on {sub.holdout.trades} (lower bound {pct(sub.holdout.low95)}, breakeven {pct(be)}) · all {pct(sub.all.winRate)} on {sub.all.trades}
+              </div>
+            ) : null}
+            <div className="font-mono text-[8.5px] leading-snug text-[#4b5a72]">{r.combine.note}</div>
+            {r.combine.verified && <div className={`font-mono text-[8.5px] ${r.combine.verified.match ? 'text-emerald-300' : 'text-amber-300'}`}>{r.combine.verified.match ? `checked: the merge of ALL ${r.combine.available.length} regimes fires the same ${r.combine.verified.scriptTrades} signals as the separate setups.` : `checked: the merge fired ${r.combine.verified.scriptTrades} signals (${r.combine.verified.scriptWins} wins) but the separate setups give ${r.combine.verified.searchTrades} (${r.combine.verified.searchWins}) - read the script before trusting it.`}</div>}
+            <div className="flex gap-1.5">
+              <button type="button" className={btn} disabled={busy || chosen.length === 0} onClick={() => void build()}>{busy ? 'building...' : 'build merged script'}</button>
+            </div>
+            {merged && !merged.ok && <div className="font-mono text-[9px] text-amber-300">{merged.error}</div>}
+            {merged?.ok && merged.script && (
+              <>
+                <pre className="max-h-72 overflow-auto rounded border border-[#141d2e] bg-[#06090f] p-1.5 font-mono text-[8.5px] leading-snug text-[#aab6cc]">{merged.script}</pre>
+                <div className="flex gap-1.5">
+                  <button type="button" className={btn} onClick={() => copy(merged.script!)}>copy MSL</button>
+                  <button type="button" className={btn} onClick={() => onSave(`${name} [${chosen.join('+')}]`.slice(0, 60), merged.script!)}>save as script</button>
+                </div>
+              </>
+            )}
+          </div>
+        )
+      })()}
     </div>
   )
 }

@@ -86,6 +86,7 @@ import { computeMslIndicator, computeMslChartType, readMslIndicatorMeta } from '
 import { pvScanPlugin, PvScanService } from './src/plugins/pvscan'
 import { rangeMapPlugin, RangeMapService } from './src/plugins/rangemap'
 import { fuzzLabPlugin, FuzzLabService } from './src/plugins/fuzzlab'
+import { combineRegimeScripts } from './src/analytics/fuzzlab-regime-combine'
 import { strategyToMsl } from './src/strategies/tomsl'
 import { smtScanPlugin, SmtScanService } from './src/plugins/smtscan'
 import { otcWatchPlugin, OtcWatchService } from './src/plugins/otcwatch'
@@ -5922,6 +5923,18 @@ const httpServer = createServer(async (req, res) => {
       if (path === '/job_cancel') {
         const r = cancelJob(String((body as { id?: unknown }).id ?? ''))
         return json(r === 'unknown' ? 404 : 200, { ok: r !== 'unknown', result: r })
+      }
+      // POST /regime_combine {parts:[{regime:'up'|'down'|'range'|'noise', script}]} -> ONE script that trades each chosen regime with its own best setup (nothing in the regimes left out)
+      if (path === '/regime_combine') {
+        try {
+          const b = body as { parts?: { regime?: string; script?: string }[] }
+          const ids = ['up', 'down', 'range', 'noise']
+          const parts = (Array.isArray(b.parts) ? b.parts : []).filter((x) => ids.includes(String(x.regime)) && typeof x.script === 'string' && x.script.length < 200_000).map((x) => ({ regime: x.regime as 'up' | 'down' | 'range' | 'noise', script: String(x.script) }))
+          const out = combineRegimeScripts(parts)
+          return json(out.error ? 422 : 200, { ok: !out.error, ...out })
+        } catch (err) {
+          return json(400, { ok: false, error: String(err instanceof Error ? err.message : err) })
+        }
       }
       // POST /strategy_msl {id, params?, expiryBars?} -> a native MSL version of a Strategy Lab strategy (checked bar by bar against the strategy), or an honest "no MSL form" error
       if (path === '/strategy_msl') {

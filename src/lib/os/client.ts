@@ -6491,7 +6491,23 @@ export interface FuzzRegimePick {
 }
 export interface FuzzRegimeReport { regime: FuzzRegimeId; title: string; share: { train: number; holdout: number }; qualified: number; picks: FuzzRegimePick[]; note: string }
 export interface FuzzRegimeProfile { title: string; rank: number; byRegime: { regime: FuzzRegimeId; all: { trades: number; winRate: number | null }; holdout: { trades: number; winRate: number | null } }[] }
-export interface FuzzRegimeSection { reports: FuzzRegimeReport[]; profiles: FuzzRegimeProfile[]; note: string; stoppedEarly: boolean }
+export interface FuzzRegimeSubset {
+  regimes: FuzzRegimeId[]
+  train: FuzzStatBlock
+  holdout: FuzzStatBlock & { folds: (number | null)[] }
+  all: { trades: number; winRate: number | null; netPnlPer1: number | null }
+}
+export interface FuzzRegimeCombine {
+  available: FuzzRegimeId[]
+  subsets: FuzzRegimeSubset[]
+  verified: { match: boolean; searchTrades: number; scriptTrades: number; searchWins: number; scriptWins: number } | null
+  note: string
+}
+export interface FuzzRegimeSection { reports: FuzzRegimeReport[]; profiles: FuzzRegimeProfile[]; note: string; stoppedEarly: boolean; combine?: FuzzRegimeCombine }
+/** merge the best-setup scripts of the chosen regimes into ONE script (regimes left out have no section, so they never trade) */
+export async function combineRegimeScripts(parts: { regime: FuzzRegimeId; script: string }[]): Promise<{ ok: boolean; script?: string; error?: string }> {
+  return osPost<{ ok: boolean; script?: string; error?: string }>('/regime_combine', { parts })
+}
 export interface FuzzCombo {
   rank: number; baseRank: number
   filter: { label: string; family: string; params: Record<string, number | string>; mode: string; window: number }

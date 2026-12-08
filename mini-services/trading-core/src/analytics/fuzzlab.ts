@@ -21,7 +21,8 @@ import { backtestMslScript } from './mslbacktest'
 import { chooseSkips, buildTunedScript, type SkipPlan } from './fuzzlab-tune'
 import { buildStructuredMsl, canStructure } from './fuzzlab-msl'
 import { searchFilters, composeComboScript, type ComboReport } from './fuzzlab-combo'
-import { regimeSeries, regimeSeriesSync, regimeChampions, composeRegimeScript, profileOf, REGIME_IDS, REGIME_KIND, type RegimeSection, type RegimePick, type RegimeCand, type RegTrade, type RegimeId } from './fuzzlab-regime'
+import { combineRegimeScripts, subsetStats } from './fuzzlab-regime-combine'
+import { regimeSeries, regimeSeriesSync, regimeChampions, composeRegimeScript, profileOf, REGIME_IDS, REGIME_KIND, type RegimeSection, type RegimeCombine, type RegimePick, type RegimeCand, type RegTrade, type RegimeId } from './fuzzlab-regime'
 export type { RegimeSection } from './fuzzlab-regime'
 export type { ComboReport } from './fuzzlab-combo'
 import { strategyToMsl, MSL_CONVERTIBLE } from '../strategies/tomsl'
@@ -846,7 +847,33 @@ export async function runFuzz(
           pk.script = { script: g.script, verified, ...(g.signalLines === 0 ? { error: 'no signal line found to attach the regime gate to' } : {}) }
         } catch { /* a pick without a script is still a result */ }
       }
-      regime = { reports: rr.reports, profiles, stoppedEarly: rr.stoppedEarly, note: `Every bar is labelled by the Regime tab's classifier using only the bars up to it (so the label is known when the signal candle closes). A setup counts in a regime only when its signal bar was in it. Same procedure as the main search: ranked on training, best ${Math.min(opt.keep, cands.length)} carried to the unseen holdout. Fewer trades fall inside one regime, so the minimums are scaled down to ${rr.thresholds.train} training and ${rr.thresholds.holdout} holdout trades. A regime label describes the last 40 bars; it can flip on the next candle.` }
+      let combine: RegimeCombine | undefined
+      try {
+        const have = REGIME_IDS.filter((id) => rr.rawIn.has(`${id}:1`)).map((id) => { const pk = rr.reports.find((x) => x.regime === id)!.picks[0]; return { regime: id, e: rr.rawIn.get(`${id}:1`)!.e, rawIn: rr.rawIn.get(`${id}:1`)!.raw, script: pk?.script?.script ?? '', def: cands[Number(pk.key)].def } })
+        const avail = have.filter((h) => h.script)
+        let verified: RegimeCombine['verified'] = null
+        if (avail.length >= 1 && o.verify !== false) {
+          const cm = combineRegimeScripts(avail.map((h) => ({ regime: h.regime, script: h.script })))
+          if (!cm.error) {
+            try {
+              const sl = candles.slice(-1200), cx2 = mkCtx(sl), regSl = regimeSeriesSync(sl)
+              let nt = 0, nw = 0
+              const maxE = Math.max(...avail.map((h) => h.e))
+              for (const h of avail) {
+                const dir = combineDir(h.def.parts.map((p) => ({ dir: computeDir(cx2, p) })), h.def.window), ridx = REGIME_IDS.indexOf(h.regime), e = h.e
+                for (let i = opt.warmup; i < sl.length - maxE; i++) { const d = dir[i]; if (d === 0 || regSl[i] !== ridx) continue; nt++; if ((cx2.close[i + e] - cx2.close[i]) * d > 0) nw++ }
+              }
+              setBudget(TRIAL_BUDGET_MS)
+              try {
+                const bt = backtestMslScript(sl, cm.script, { expiryBars: avail[0].e, warmupBars: opt.warmup, scriptExpiry: { barSeconds: opt.barMinutes * 60, maxBars: maxE }, runId: `fuzz:rgc:${Date.now()}:${Math.random()}` })
+                if (bt.ok) verified = { match: bt.trades.length === nt && bt.wins === nw, searchTrades: nt, scriptTrades: bt.trades.length, searchWins: nw, scriptWins: bt.wins }
+              } finally { clearBudget() }
+            } catch { verified = null }
+          }
+        }
+        combine = { available: avail.map((h) => h.regime), subsets: subsetStats(have, win, opt.payout), verified, note: COMBINE_NOTE }
+      } catch { combine = undefined }
+      regime = { combine, reports: rr.reports, profiles, stoppedEarly: rr.stoppedEarly, note: `Every bar is labelled by the Regime tab's classifier using only the bars up to it (so the label is known when the signal candle closes). A setup counts in a regime only when its signal bar was in it. Same procedure as the main search: ranked on training, best ${Math.min(opt.keep, cands.length)} carried to the unseen holdout. Fewer trades fall inside one regime, so the minimums are scaled down to ${rr.thresholds.train} training and ${rr.thresholds.holdout} holdout trades. A regime label describes the last 40 bars; it can flip on the next candle.` }
     } catch (err) { regime = { reports: [], profiles: [], stoppedEarly: false, note: `the regime search failed: ${err instanceof Error ? err.message : String(err)}` } }
   }
   prog({ phase: 'done', done: 1, total: 1 })
@@ -1096,6 +1123,7 @@ function rankRows(candles: Candle[], rows: Row[], defaults: Record<string, MslIn
   return { top, detail, baseline, zDef, trainBars: split - lo, holdoutBars: hi - split }
 }
 
+const COMBINE_NOTE = 'Numbers for every mix of regimes, from the same picks the cards show, one trade at a time across them. The picks were each chosen on this same history (and the holdout helped choose among the best of each), so a mix is judged on data that already shaped it - read these as a ceiling, not as proof. Regimes you leave out have no section in the merged script, so nothing trades in them.'
 interface ComboCtx {
   scriptFor: (d: RankDetail) => ScriptFor | null
   runScript: (script: string, e: number, inputs: Record<string, MslInputValue> | undefined, tag: string) => RowTrade[] | null
@@ -1257,7 +1285,26 @@ async function sampleAndRank(
           pk.script = { script: g.script, verified, ...(error ? { error } : {}) }
         } catch { /* a pick without a script is still a result */ }
       }
-      regime = { reports: rr.reports, profiles, stoppedEarly: rr.stoppedEarly, note: `Every bar is labelled by the Regime tab's classifier using only the bars up to it (known when the signal candle closes). A setting counts in a regime only when its signal bar was in it. Same procedure as the main search over the ${rows.length} settings tried: ranked on training, best ${Math.min(opt.keep, rows.length)} carried to the unseen holdout; minimums scaled down to ${rr.thresholds.train} training and ${rr.thresholds.holdout} holdout trades because fewer trades fall inside one regime. A regime label describes the last 40 bars; it can flip on the next candle.` }
+      let combine: RegimeCombine | undefined
+      try {
+        const have = REGIME_IDS.filter((id) => rr.rawIn.has(`${id}:1`)).map((id) => ({ regime: id, e: rr.rawIn.get(`${id}:1`)!.e, rawIn: rr.rawIn.get(`${id}:1`)!.raw, script: rr.reports.find((x) => x.regime === id)?.picks[0]?.script?.script ?? '' }))
+        const avail = have.filter((h) => h.script)
+        let verified: RegimeCombine['verified'] = null
+        if (avail.length >= 1 && comboCtx) {
+          const cm = combineRegimeScripts(avail.map((h) => ({ regime: h.regime, script: h.script })))
+          if (!cm.error) {
+            setBudget(TRIAL_BUDGET_MS)
+            try {
+              // the backtester stops evaluating `maxBars` before the end, so the native side is cut at the same place
+              const maxE = Math.max(...avail.map((h) => h.e))
+              const bt = backtestMslScript(candles, cm.script, { asset: opt.asset, expiryBars: avail[0].e, warmupBars: opt.warmup, scriptExpiry: { barSeconds: opt.barMinutes * 60, maxBars: maxE }, runId: `fuzzmsl:rgc:${Date.now()}` })
+              if (bt.ok) { const nat = avail.flatMap((h) => h.rawIn).filter((t) => t.index < candles.length - maxE); verified = { match: bt.trades.length === nat.length && bt.wins === nat.filter((t) => t.win).length, searchTrades: nat.length, scriptTrades: bt.trades.length, searchWins: nat.filter((t) => t.win).length, scriptWins: bt.wins } }
+            } catch { verified = null } finally { clearBudget() }
+          }
+        }
+        combine = { available: avail.map((h) => h.regime), subsets: subsetStats(have, win, opt.payout), verified, note: COMBINE_NOTE }
+      } catch { combine = undefined }
+      regime = { combine, reports: rr.reports, profiles, stoppedEarly: rr.stoppedEarly, note: `Every bar is labelled by the Regime tab's classifier using only the bars up to it (known when the signal candle closes). A setting counts in a regime only when its signal bar was in it. Same procedure as the main search over the ${rows.length} settings tried: ranked on training, best ${Math.min(opt.keep, rows.length)} carried to the unseen holdout; minimums scaled down to ${rr.thresholds.train} training and ${rr.thresholds.holdout} holdout trades because fewer trades fall inside one regime. A regime label describes the last 40 bars; it can flip on the next candle.` }
     } catch (err) { regime = { reports: [], profiles: [], stoppedEarly: false, note: `the regime search failed: ${err instanceof Error ? err.message : String(err)}` } }
   }
   const K = Math.min(opt.keep, rows.length)

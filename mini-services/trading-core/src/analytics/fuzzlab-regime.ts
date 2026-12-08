@@ -76,7 +76,16 @@ export interface RegimeProfile {
   rank: number
   byRegime: { regime: RegimeId; all: { trades: number; winRate: number | null }; holdout: { trades: number; winRate: number | null } }[]
 }
-export interface RegimeSection { reports: RegimeReport[]; profiles: RegimeProfile[]; note: string; stoppedEarly: boolean }
+export interface RegimeCombine {
+  /** the regimes whose best setup has a script (the only ones that can be merged) */
+  available: RegimeId[]
+  /** native numbers for every combination of the regimes that have a best setup (one-trade-at-a-time across them) */
+  subsets: import('./fuzzlab-regime-combine').SubsetStat[]
+  /** the merge of every available regime's script, re-run and compared with the native signals of those setups */
+  verified: { match: boolean; searchTrades: number; scriptTrades: number; searchWins: number; scriptWins: number } | null
+  note: string
+}
+export interface RegimeSection { reports: RegimeReport[]; profiles: RegimeProfile[]; note: string; stoppedEarly: boolean; combine?: RegimeCombine }
 
 /** per-regime one-at-a-time thinning: a signal is dropped when a trade of the SAME regime is still open */
 function thinInRegime(raw: RegTrade[], reg: Int8Array, r: number, e: number): RegTrade[] {
@@ -103,7 +112,7 @@ export function profileOf(reg: Int8Array, raw: RegTrade[], e: number, win: { lo:
 export async function regimeChampions(
   reg: Int8Array, cands: RegimeCand[], win: { lo: number; split: number; hi: number }, opt: RegimeOpts,
   hooks: { yieldNow?: () => Promise<void>; cancelled?: () => boolean } = {},
-): Promise<{ reports: RegimeReport[]; kept: Map<string, RegTrade[]>; stoppedEarly: boolean; thresholds: { train: number; holdout: number } }> {
+): Promise<{ reports: RegimeReport[]; kept: Map<string, RegTrade[]>; rawIn: Map<string, { e: number; raw: RegTrade[] }>; stoppedEarly: boolean; thresholds: { train: number; holdout: number } }> {
   const { lo, split, hi } = win
   const mid = split + Math.floor((hi - split) / 2)
   const be = 1 / (1 + opt.payout)
@@ -134,6 +143,7 @@ export async function regimeChampions(
     for (let r = 0; r < 4; r++) if (tt[r] >= minTrain) { const low = wilsonLowZ(ww[r], tt[r], 1.96); if (low !== null) qual[r].push({ ci, low, train: { trades: tt[r], wins: ww[r] } }) }
   }
   const kept = new Map<string, RegTrade[]>()
+  const rawIn = new Map<string, { e: number; raw: RegTrade[] }>()
   const reports: RegimeReport[] = []
   const perRegime = opt.perRegime ?? 2
   for (let r = 0; r < 4; r++) {
@@ -153,7 +163,7 @@ export async function regimeChampions(
       const hold = st(tr, split, hi), f1 = st(tr, split, mid), f2 = st(tr, mid, hi)
       const fr = (s: Stat) => (s.trades >= 5 ? s.wins / s.trades : null)
       const allH = st(thinAll(raw.filter((t) => t.index >= lo && t.index < hi), c.e), split, hi)
-      return { x, c, tr, hold, folds: [fr(f1), fr(f2)] as (number | null)[], allH, score: hold.trades >= minHold ? wilsonLowZ(hold.wins, hold.trades, zDef) ?? -1 : -1 }
+      return { x, c, raw, tr, hold, folds: [fr(f1), fr(f2)] as (number | null)[], allH, score: hold.trades >= minHold ? wilsonLowZ(hold.wins, hold.trades, zDef) ?? -1 : -1 }
     }).sort((a, b) => b.score - a.score || (b.hold.wins / Math.max(1, b.hold.trades)) - (a.hold.wins / Math.max(1, a.hold.trades)))
     const picked: typeof scored = []
     for (const s of scored) {
@@ -175,6 +185,7 @@ export async function regimeChampions(
       const wins = s.tr.filter((t) => t.win).length
       const key = `${id}:${i + 1}`
       kept.set(key, s.tr)
+      rawIn.set(key, { e: s.c.e, raw: s.raw.filter((t) => reg[t.index] === r) })
       return {
         rank: i + 1, key: s.c.key, title: s.c.label(), expiryBars: s.c.e, verdict, verdictWhy: why,
         train: { trades: s.x.train.trades, winRate: s.x.train.trades ? s.x.train.wins / s.x.train.trades : null, low95: wilsonLowZ(s.x.train.wins, s.x.train.trades, 1.96) },
@@ -185,7 +196,7 @@ export async function regimeChampions(
     })
     reports.push({ regime: id, title: REGIME_TITLE[id], share, qualified: q.length, picks, note: `${q.length} setups had enough training trades in this regime (${pct(share.train)} of training bars, ${pct(share.holdout)} of holdout bars); the best ${K} were carried to the holdout.` })
   }
-  return { reports, kept, stoppedEarly, thresholds: { train: minTrain, holdout: minHold } }
+  return { reports, kept, rawIn, stoppedEarly, thresholds: { train: minTrain, holdout: minHold } }
 }
 
 /** the setup's script gated to ONE regime: `input regimeOnly` ("any" = no gate) + `let fzRegimeOk = regimeOnly == "any" or regime.kind() == regimeOnly`, ANDed onto every signal line.
