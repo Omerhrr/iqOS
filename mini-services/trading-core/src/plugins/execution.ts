@@ -1574,6 +1574,7 @@ export class ExecutionService {
   // ---------- live account ops ----------
 
   async connectLive(url: string, email: string, password: string, balanceMode: string): Promise<{ ok: boolean; error?: string }> {
+    this.pendingIqRestore = false
     const res = await this.market.connectLive(url, email, password, balanceMode)
     if (res.ok) {
       this.liveReady = true
@@ -1632,19 +1633,46 @@ export class ExecutionService {
       this.ctx.log('execution', 'boot restore: PAPER source - sim feed (warm sidecar session left untouched)')
       return
     }
-    for (let attempt = 1; attempt <= 3; attempt++) {
+    // THE "KERNEL RESTARTED, NOW I MUST LOG IN AGAIN" BUG: this used to try 3 times over ~12 s and then PERSIST paper - but a sidecar that is busy or still resuming its
+    // IQ session after a host-wide restart / rebuild takes 20-60 s to answer, so a healthy session was dropped for good. Now: patient retries (~2.5 min), the persisted source
+    // stays IQ (so the next boot retries too), and a background loop re-adopts the session the moment the sidecar reports it connected.
+    this.pendingIqRestore = true
+    const waits = [3, 5, 8, 10, 15, 15, 15, 15, 15, 15, 15, 15]
+    for (let attempt = 0; attempt < waits.length; attempt++) {
+      if (!this.pendingIqRestore) return // the operator took over (switched source / connected by hand)
       const r = await this.adoptLive()
       if (r.ok) {
+        this.pendingIqRestore = false
         this.ctx.log('execution', 'boot restore: IQ source - sidecar session adopted, feed live')
         return
       }
-      await new Promise((res) => setTimeout(res, 5000))
+      await new Promise((res) => setTimeout(res, waits[attempt] * 1000))
     }
-    this.accountSource = 'paper'
-    this.store.setSource('paper')
-    this.lastLiveError = 'IQ session lost (sidecar restarted?) - reverted to PAPER, reconnect in Settings'
-    this.ctx.bus.emit('alert', { level: 'danger', message: this.lastLiveError, ts: this.now() })
+    if (!this.pendingIqRestore) return
+    this.accountSource = 'paper' // runtime only - the persisted source stays IQ
+    this.lastLiveError = 'IQ session not answering after the restart - showing PAPER for now and re-checking every 30 s; if it never comes back, log in again in Settings'
+    this.ctx.bus.emit('alert', { level: 'warn', message: this.lastLiveError, ts: this.now() })
     this.ctx.bus.emit('account', { account: this.account() })
+    this.scheduleRestoreRetry()
+  }
+
+  /** true from a boot that restored IQ until the session is adopted or the operator takes over */
+  private pendingIqRestore = false
+  private restoreTimer: ReturnType<typeof setTimeout> | null = null
+  private scheduleRestoreRetry(): void {
+    if (this.restoreTimer) clearTimeout(this.restoreTimer)
+    this.restoreTimer = setTimeout(() => {
+      this.restoreTimer = null
+      if (!this.pendingIqRestore) return
+      void this.adoptLive().then((r) => {
+        if (r.ok) {
+          this.pendingIqRestore = false
+          this.ctx.log('execution', 'IQ session re-adopted after the restart')
+          this.ctx.bus.emit('alert', { level: 'success', message: 'IQ session is back - resumed on the IQ account', ts: this.now() })
+          this.ctx.bus.emit('account', { account: this.account() })
+        } else this.scheduleRestoreRetry()
+      }).catch(() => this.scheduleRestoreRetry())
+    }, 30_000)
   }
 
   /**
@@ -1656,6 +1684,7 @@ export class ExecutionService {
    * on the sidecar so switching back needs no re-auth).
    */
   async switchSource(source: 'paper' | 'iq', balanceMode = 'PRACTICE'): Promise<{ ok: boolean; account?: AccountState; error?: string }> {
+    this.pendingIqRestore = false
     if (source === 'iq') {
       if (this.market.mode !== 'live') {
         const adopted = await this.market.adoptSidecarSession()
@@ -1699,6 +1728,7 @@ export class ExecutionService {
   }
 
   disconnectLive(): void {
+    this.pendingIqRestore = false
     this.liveReady = false
     this.accountSource = 'paper'
     this.store.setSource('paper')

@@ -766,12 +766,27 @@ _connect_pending_since = None
 
 
 def _try_resume_session():
+    """Boot-time resume with a few patient retries. A single failure used to mean
+    "manual login required" forever: right after a host-wide restart / rebuild IQ
+    (or the box) can answer slowly or refuse one early attempt although the saved
+    ssid is fine. Three attempts (now, +20 s, +60 s); the saved ssid is never
+    deleted by a failed attempt."""
     global _resume_pending_since
-    _resume_pending_since = time.time()
-    try:
-        return _try_resume_session_inner()
-    finally:
-        _resume_pending_since = None
+    for delay in (0, 20, 60):
+        if delay:
+            time.sleep(delay)
+        if _client is not None:
+            return True  # a manual /connect already established a session meanwhile
+        if not os.path.exists(SESSION_FILE):
+            return False  # nothing saved - nothing to resume
+        _resume_pending_since = time.time()
+        try:
+            if _try_resume_session_inner():
+                return True
+        finally:
+            _resume_pending_since = None
+        print(f"[sidecar] session resume attempt failed - {'retrying' if delay != 60 else 'giving up'}")
+    return False
 
 
 def _try_resume_session_inner():

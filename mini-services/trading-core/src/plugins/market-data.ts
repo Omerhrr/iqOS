@@ -452,7 +452,7 @@ export class MarketDataService {
     if (this.mode === 'live') return true
     const base = url.replace(/\/$/, '')
     try {
-      const res = await fetch(`${base}/health`, { signal: AbortSignal.timeout(2000) })
+      const res = await fetch(`${base}/health`, { signal: AbortSignal.timeout(6000) }) // a busy sidecar (global lock, session resume) can take several seconds to answer /health
       const data = (await res.json()) as { ok?: boolean; connected?: boolean }
       if (!data?.connected) return false
       this.liveUrl = url

@@ -10,6 +10,8 @@ services:
         # server-side API routes evaluated per-request. Both must match.
         KERNEL_URL: http://iqos-kernel:47312
     container_name: iqos-web
+    # host runs out of RAM during a rebuild -> the OS kills THIS stack first, never the isolated iqos2 stack that shares the server's memory
+    oom_score_adj: 500
     restart: unless-stopped
     environment:
       - PORT=47311
@@ -49,6 +51,8 @@ services:
       context: ./mini-services/trading-core
       dockerfile: Dockerfile
     container_name: iqos-kernel
+    # host runs out of RAM during a rebuild -> the OS kills THIS stack first, never the isolated iqos2 stack that shares the server's memory
+    oom_score_adj: 500
     restart: unless-stopped
     environment:
       - KERNEL_PORT=47312
@@ -76,6 +80,8 @@ services:
       context: ./live
       dockerfile: Dockerfile
     container_name: iqos-sidecar
+    # host runs out of RAM during a rebuild -> the OS kills THIS stack first, never the isolated iqos2 stack that shares the server's memory
+    oom_score_adj: 500
     restart: unless-stopped
     environment:
       - SIDECAR_HOST=0.0.0.0
