@@ -10,7 +10,7 @@
 
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import type { AssetRow, FuzzCatalog, FuzzMslResult, FuzzMslSetup, FuzzRegimeId, FuzzRegimeSection, FuzzPairResult, FuzzSetup, FuzzState, FuzzVerdict, FuzzWhen, FuzzWhenSlice, MetaStrategySpec } from '@/lib/os/client'
-import { combineRegimeScripts, cancelFuzz, getFuzz, getFuzzCatalog, getMetaStrategies, saveMetaStrategy, startFuzz } from '@/lib/os/client'
+import { combineRegimeScripts, cancelFuzz, clearFuzz, getFuzz, getFuzzCatalog, getMetaStrategies, saveMetaStrategy, startFuzz } from '@/lib/os/client'
 
 interface FuzzLabPanelProps {
   /** the pair currently on the chart, used as the default */
@@ -534,6 +534,7 @@ export default function FuzzLabPanel({ asset, assets, onError }: FuzzLabPanelPro
   const [utc, setUtc] = useState(0)
   const [famIds, setFamIds] = useState<string[]>([])
   const [famInit, setFamInit] = useState(false)
+  const [chartIds, setChartIds] = useState<string[]>([])
   const [thin, setThin] = useState(1)
   const [script, setScript] = useState('')
   const [scriptName, setScriptName] = useState('My strategy')
@@ -555,13 +556,14 @@ export default function FuzzLabPanel({ asset, assets, onError }: FuzzLabPanelPro
       if (j) {
         if (j.mode) setMode(j.mode); if (j.tf) setTf(j.tf); if (j.bars) setBars(j.bars); if (Array.isArray(j.exp)) setExp(j.exp); if (j.payout) setPayout(j.payout)
         if (Array.isArray(j.pairIds) && j.pairIds.length) setPairIds(j.pairIds); if (Array.isArray(j.famIds) && j.famIds.length) { setFamIds(j.famIds); setFamInit(true) }
+        if (Array.isArray(j.chartIds)) setChartIds(j.chartIds)
         if (j.trials) setTrials(j.trials); if (typeof j.utc === 'number') setUtc(j.utc)
       }
     } catch { /* storage blocked */ }
   }, [])
   useEffect(() => {
-    try { localStorage.setItem(STORAGE_KEY, JSON.stringify({ mode, tf, bars, exp, payout, pairIds, famIds, trials, utc })) } catch { /* storage blocked */ }
-  }, [mode, tf, bars, exp, payout, pairIds, famIds, trials, utc])
+    try { localStorage.setItem(STORAGE_KEY, JSON.stringify({ mode, tf, bars, exp, payout, pairIds, famIds, chartIds, trials, utc })) } catch { /* storage blocked */ }
+  }, [mode, tf, bars, exp, payout, pairIds, famIds, chartIds, trials, utc])
   useEffect(() => { if (asset && !pairIds.length) setPairIds([asset]) }, [asset, pairIds.length])
   useEffect(() => { getMetaStrategies().then((r) => setSaved(r.strategies.filter((s) => s.script))).catch(() => {}) }, [])
   useEffect(() => {
@@ -588,6 +590,8 @@ export default function FuzzLabPanel({ asset, assets, onError }: FuzzLabPanelPro
   const pairOpts: Opt[] = useMemo(() => (assets ?? []).map((a) => ({ id: a.ticker, label: a.ticker, sub: a.name, badge: `${a.otc ? 'otc ' : ''}${a.payout ? `${Math.round(a.payout * 100)}%` : ''}`.trim() || undefined })), [assets])
   const pairLabels = useMemo(() => new Map(pairOpts.map((o) => [o.id, o.label])), [pairOpts])
   const famOpts: Opt[] = useMemo(() => (catalog?.families ?? []).map((f) => ({ id: f.id, label: f.label, sub: f.desc, group: f.group })), [catalog])
+  const chartOpts: Opt[] = useMemo(() => (catalog?.chartKinds ?? []).map((k) => ({ id: k.id, label: k.label, sub: k.desc })), [catalog])
+  const chartLabels = useMemo(() => new Map(chartOpts.map((o) => [o.id, o.label])), [chartOpts])
   const famLabels = useMemo(() => new Map(famOpts.map((o) => [o.id, o.label])), [famOpts])
   const stratOpts: Opt[] = useMemo(() => (catalog?.strategies ?? []).filter((x) => x.sweepable).map((x) => ({ id: x.id, label: x.name, sub: `${x.mslConvertible ? 'has an MSL version · ' : ''}${x.description.slice(0, 70)}` })), [catalog])
   const picked = catalog?.strategies.find((x) => x.id === stratId[0])
@@ -601,16 +605,20 @@ export default function FuzzLabPanel({ asset, assets, onError }: FuzzLabPanelPro
     if (!exp.length) { setMsg('Pick at least one expiry.'); return }
     if (mode === 'msl' && !scriptIds.length && !script.trim()) { setMsg('Load or paste an MSL strategy first.'); return }
     if (mode === 'strategy' && !stratId.length) { setMsg('Pick a Strategy Lab strategy first.'); return }
-    if (mode === 'builtin' && !famIds.length) { setMsg('Pick at least one indicator.'); return }
+    if (mode === 'builtin' && !famIds.length && !chartIds.length) { setMsg('Pick at least one indicator.'); return }
     try {
       const r = await startFuzz({
         mode, assets: pairIds, tf, bars, expiryBars: exp, payout: payout / 100, utcOffsetHours: utc,
-        ...(mode === 'builtin' ? { families: famIds, thin } : mode === 'msl' ? (scriptIds.length ? { scripts: saved.filter((x) => scriptIds.includes(x.id) && x.script).map((x) => ({ name: x.name, script: x.script as string })), trials, budgetSec: budget } : { script, trials, budgetSec: budget }) : { strategyId: stratId[0], trials, budgetSec: budget }),
+        ...(mode === 'builtin' ? { families: famIds, chartKinds: chartIds, thin } : mode === 'msl' ? (scriptIds.length ? { scripts: saved.filter((x) => scriptIds.includes(x.id) && x.script).map((x) => ({ name: x.name, script: x.script as string })), trials, budgetSec: budget } : { script, trials, budgetSec: budget }) : { strategyId: stratId[0], trials, budgetSec: budget }),
       })
       if (!r.ok) { setMsg(r.error ?? 'could not start'); return }
       setPairTab(null)
       await poll()
     } catch (e) { setMsg(e instanceof Error ? e.message : String(e)) }
+  }
+  const clearAll = async () => {
+    setMsg(null)
+    try { await clearFuzz(); setState(null); setPairTab(null); await poll() } catch (e) { setMsg(e instanceof Error ? e.message : String(e)) }
   }
   const cancel = async () => { try { await cancelFuzz(); await poll() } catch (e) { setMsg(e instanceof Error ? e.message : String(e)) } }
   const save = async (name: string, src: string) => {
@@ -643,8 +651,10 @@ export default function FuzzLabPanel({ asset, assets, onError }: FuzzLabPanelPro
           <SearchSelect multi label="pairs" options={pairOpts} value={pairIds} onChange={setPairIds} placeholder="search and pick pairs…" max={MAX_PAIRS} />
           {asset && !pairIds.includes(asset) && <button type="button" className={chip(false)} onClick={() => setPairIds((a) => [...a, asset])}>+ {asset}</button>}
           {mode === 'builtin' && <SearchSelect multi label="indicators" options={famOpts} value={famIds} onChange={setFamIds} placeholder="search indicators…" width="w-72" />}
+          {mode === 'builtin' && chartOpts.length > 0 && <SearchSelect multi label="chart types" options={chartOpts} value={chartIds} onChange={setChartIds} placeholder="pick chart types to fuzz…" width="w-64" />}
           {mode === 'strategy' && <SearchSelect label="strategy" options={stratOpts} value={stratId} onChange={setStratId} placeholder="search Strategy Lab…" width="w-72" />}
           <div className="ml-auto flex items-center gap-1.5">
+            {!running && results.length > 0 && <button type="button" onClick={clearAll} title="remove every result of the last run" className="rounded border border-[#2a3750] bg-[#141d2e] px-3 py-0.5 font-mono text-[10px] font-bold uppercase text-[#9fb0cc] hover:text-rose-300">clear results</button>}
             {running ? (
               <button type="button" onClick={cancel} className="rounded border border-rose-500/40 bg-rose-500/10 px-3 py-0.5 font-mono text-[10px] font-bold uppercase text-rose-300">cancel</button>
             ) : (
@@ -652,6 +662,7 @@ export default function FuzzLabPanel({ asset, assets, onError }: FuzzLabPanelPro
             )}
           </div>
         </div>
+        {mode === 'builtin' && chartIds.length > 0 && <Chips ids={chartIds} labels={chartLabels} onRemove={(id) => setChartIds((a) => a.filter((x) => x !== id))} />}
         <Chips ids={pairIds} labels={pairLabels} onRemove={(id) => setPairIds((a) => a.filter((x) => x !== id))} />
         {pairIds.length > MAX_PAIRS && <div className="font-mono text-[9px] text-amber-300">{pairIds.length} pairs picked - a run takes at most {MAX_PAIRS}.</div>}
         {mode === 'builtin' && famIds.length > 0 && famIds.length < famOpts.length && <Chips ids={famIds} labels={famLabels} onRemove={(id) => setFamIds((a) => a.filter((x) => x !== id))} />}

@@ -6000,6 +6000,13 @@ const httpServer = createServer(async (req, res) => {
           return json(400, { ok: false, error: String(err instanceof Error ? err.message : err) })
         }
       }
+      if (path === '/fuzz_clear') {
+        try {
+          return json(200, { ok: true, wasRunning: kernel.context().use<FuzzLabService>('fuzzlab').clear() })
+        } catch (err) {
+          return json(400, { ok: false, error: String(err instanceof Error ? err.message : err) })
+        }
+      }
       if (path === '/fuzz_cancel') {
         try {
           return json(200, { ok: true, cancelled: kernel.context().use<FuzzLabService>('fuzzlab').cancel() })

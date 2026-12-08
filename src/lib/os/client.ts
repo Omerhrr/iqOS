@@ -6567,6 +6567,7 @@ export interface FuzzStartInput {
   expiryBars: number[]
   payout: number
   families?: string[]
+  chartKinds?: string[]
   thin?: number
   top?: number
   script?: string
@@ -6579,6 +6580,7 @@ export interface FuzzStartInput {
 export interface FuzzCatalog {
   ok: boolean
   families: { id: string; label: string; group: string; desc: string }[]
+  chartKinds?: { id: string; label: string; desc: string }[]
   strategies: { id: string; name: string; description: string; sweepable: boolean; mslConvertible?: boolean; params: { key: string; label: string; type: string; min?: number; max?: number; step?: number; default: number | string }[] }[]
 }
 export async function getFuzzCatalog(): Promise<FuzzCatalog> {
@@ -6589,6 +6591,9 @@ export async function getFuzz(): Promise<FuzzState> {
 }
 export async function startFuzz(input: FuzzStartInput): Promise<{ ok: boolean; total?: number; error?: string }> {
   return osPost('/fuzz_start', input)
+}
+export async function clearFuzz(): Promise<{ ok: boolean; wasRunning: boolean }> {
+  return osPost('/fuzz_clear', {})
 }
 export async function cancelFuzz(): Promise<{ ok: boolean; cancelled: boolean }> {
   return osPost('/fuzz_cancel', {})

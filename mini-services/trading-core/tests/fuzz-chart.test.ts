@@ -49,4 +49,11 @@ describe('Fuzz Lab chart-type family', () => {
       if (t.structured?.verified) expect(t.structured.verified.match).toBe(true)
     }
   }, 240000)
+  it('chartKinds filters the grid to the picked kinds', () => {
+    const all = generateComponents({ families: ['chart'], unit: 0.001 })
+    const two = generateComponents({ families: ['chart'], unit: 0.001, chartKinds: ['renko', 'kagi'] })
+    expect(two.length).toBeGreaterThan(0)
+    expect(two.length).toBeLessThan(all.length)
+    expect(new Set(two.map((x) => x.params.kind))).toEqual(new Set(['renko', 'kagi']))
+  })
 })

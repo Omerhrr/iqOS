@@ -299,6 +299,8 @@ export interface SpaceOpts {
   families: FuzzFamily[]
   /** the pair's average true range - brick / box sizes of the chart-type family are multiples of it (family skipped without it) */
   unit?: number
+  /** which chart kinds the chart-type family tries (ha, renko, range, linebreak, kagi, pf); empty / unset = all of them */
+  chartKinds?: string[]
   /** thin the grid (1 = full, 2 = every 2nd value ...) */
   thin?: number
 }
@@ -326,7 +328,7 @@ export function generateComponents(o: SpaceOpts): Component[] {
       if (fam === 'psar') for (const step of [0.01, 0.02, 0.03]) for (const max of [0.1, 0.2]) add(fam, `PSAR ${step},${max} flip`, { step, max }, mode)
       if (fam === 'stochrsi') for (const rsiLen of [7, 14]) for (const stochLen of [7, 14]) for (const os of [20, 30]) add(fam, `StochRSI ${rsiLen},${stochLen} cross <${os}/>${100 - os}`, { rsiLen, stochLen, os }, mode)
       if (fam === 'smi') for (const len of pick([5, 10, 14])) for (const zone of [20, 40]) add(fam, `SMI ${len} cross beyond +-${zone}`, { len, zone }, mode)
-      if (fam === 'chart' && o.unit) for (const g of chartGrid(o.unit, thin)) add(fam, g.label, { kind: g.kind, ...g.params }, mode)
+      if (fam === 'chart' && o.unit) for (const g of chartGrid(o.unit, thin)) if (!o.chartKinds?.length || o.chartKinds.includes(g.kind)) add(fam, g.label, { kind: g.kind, ...g.params }, mode)
       if (fam === 'fractal') for (const len of [2, 3, 4]) for (const how of ['reversal', 'break']) add(fam, `Fractal ${len} ${how}`, { len, how }, mode)
     }
   }
@@ -646,7 +648,7 @@ export interface FuzzProgress { phase: string; done: number; total: number }
 
 export async function runFuzz(
   candles: Candle[],
-  o: Partial<FuzzOpts> & { families?: FuzzFamilyId[]; thin?: number; verify?: boolean; regimeSearch?: boolean; regimeBudgetMs?: number },
+  o: Partial<FuzzOpts> & { families?: FuzzFamilyId[]; thin?: number; verify?: boolean; regimeSearch?: boolean; regimeBudgetMs?: number; chartKinds?: string[] },
   hooks: { yieldNow?: () => Promise<void>; cancelled?: () => boolean; progress?: (p: FuzzProgress) => void } = {},
 ): Promise<FuzzResult> {
   const opt: FuzzOpts = { ...DEFAULT_FUZZ, ...o }
@@ -665,7 +667,7 @@ export async function runFuzz(
   const cx = mkCtx(candles)
   const lo = opt.warmup, hi = n - maxE, split = lo + Math.floor((hi - lo) * opt.trainFrac)
   cx.warm = opt.warmup
-  const comps = generateComponents({ families, thin: o.thin, unit: families.includes('chart') ? trUnit(candles) : undefined })
+  const comps = generateComponents({ families, thin: o.thin, unit: families.includes('chart') ? trUnit(candles) : undefined, chartKinds: o.chartKinds })
   const labSkipped: { id: string; name: string; why: string }[] = []
   for (let li = 0; li < labIds.length; li++) {
     if (cancelled()) return empty('cancelled')

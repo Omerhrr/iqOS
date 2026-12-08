@@ -8,7 +8,8 @@
 import type { KernelContext, Plugin } from '../kernel'
 import type { Timeframe } from '../types'
 import { ALL_TIMEFRAMES, TIMEFRAME_SECONDS } from '../types'
-import { mkdirSync, writeFileSync, readFileSync, renameSync } from 'node:fs'
+import { mkdirSync, writeFileSync, readFileSync, renameSync, rmSync } from 'node:fs'
+import { CHART_KINDS } from '../analytics/fuzzlab-chart'
 import { join } from 'node:path'
 import { tmpdir } from 'node:os'
 
@@ -41,6 +42,8 @@ export interface FuzzStartOpts {
   expiryBars?: number[]
   payout?: number
   families?: string[]
+  /** builtin mode: which chart kinds to fuzz (ha, renko, range, linebreak, kagi, pf). Non-empty also switches the chart-type family on; empty = every kind when the family is on */
+  chartKinds?: string[]
   thin?: number
   top?: number
   /** msl mode */
@@ -97,6 +100,7 @@ export class FuzzLabService {
   catalog() {
     return {
       families: [...FAMILY_CATALOG, ...labCatalog()],
+      chartKinds: CHART_KINDS,
       strategies: STRATEGIES.map((x) => ({
         id: x.id, name: x.name, description: x.description,
         params: x.params.map((p) => ({ key: p.key, label: p.label, type: p.type, min: p.min, max: p.max, step: p.step, default: p.default })),
@@ -107,6 +111,14 @@ export class FuzzLabService {
   }
   stop(): void { this.runId++ }
   status(): FuzzState { return this.state }
+  /** wipe every result (and the saved copy); a running search is stopped first */
+  clear(): boolean {
+    const was = this.state.status === 'running'
+    this.runId++
+    this.state = this.fresh()
+    try { rmSync(LAST_PATH, { force: true }) } catch { /* nothing saved */ }
+    return was
+  }
   cancel(): boolean {
     if (this.state.status !== 'running') return false
     this.runId++
@@ -131,6 +143,10 @@ export class FuzzLabService {
     const payout = Number.isFinite(Number(o.payout)) && Number(o.payout) > 0 && Number(o.payout) <= 2 ? Number(o.payout) : 0.85
     const labOk = new Set(labCatalog().map((x) => x.id))
     const families = (Array.isArray(o.families) && o.families.length ? o.families : ALL_FAMILIES).filter((f): f is FuzzFamilyId => (ALL_FAMILIES as string[]).includes(f) || labOk.has(f))
+    const kindOk = new Set(CHART_KINDS.map((k) => k.id as string))
+    const chartKinds = (Array.isArray(o.chartKinds) ? o.chartKinds : []).map(String).filter((k) => kindOk.has(k))
+    if (Array.isArray(o.chartKinds) && o.chartKinds.length && !chartKinds.length) return { ok: false, error: `unknown chart kinds - use ${[...kindOk].join(', ')}` }
+    if (chartKinds.length && !families.includes('chart')) families.push('chart')
     if (mode === 'builtin' && !families.length) return { ok: false, error: `unknown families - use ${ALL_FAMILIES.join(', ')}` }
     const universe = this.market.listAssets().filter((a) => a.open)
     let list: { ticker: string; otc: boolean; label?: string; script?: string }[]
@@ -152,7 +168,7 @@ export class FuzzLabService {
     this.state = {
       ...this.fresh(), status: 'running', mode, startedAt: Date.now(),
       progress: { done: 0, total: list.length, current: null, phase: 'starting', phaseDone: 0, phaseTotal: 0 },
-      opts: { mode, tf, bars, expiryBars, payout, families: mode === 'builtin' ? families : undefined, thin: o.thin, strategyId: mode === 'strategy' ? o.strategyId : undefined, utcOffsetHours, assets: list.map((l) => l.ticker) },
+      opts: { mode, tf, bars, expiryBars, payout, families: mode === 'builtin' ? families : undefined, chartKinds: mode === 'builtin' && chartKinds.length ? chartKinds : undefined, thin: o.thin, strategyId: mode === 'strategy' ? o.strategyId : undefined, utcOffsetHours, assets: list.map((l) => l.ticker) },
     }
     // start the work on a LATER macrotask, never inside this call: begin() answers the HTTP request first (a heavy first step must not delay that answer - that is how a start request ends in a 524), then the search runs in its own turns
     setTimeout(() => {
@@ -186,7 +202,7 @@ export class FuzzLabService {
         const candles = this.market.getCandlesDeep(ticker, tf, bars, true)
         if (!candles || candles.length < MIN_BARS) { skipped.push({ asset: ticker, reason: `only ${candles?.length ?? 0} closed bars (need ${MIN_BARS})` }); continue }
         if (this.state.mode === 'builtin') {
-          const r = await runFuzz(candles, { barMinutes, expiryBars, payout, families, thin: o.thin, utcOffsetHours, top: Math.max(1, Math.min(25, Math.round(Number(o.top) || 10))), regimeSearch: o.regimeSearch !== false }, hooks(ticker))
+          const r = await runFuzz(candles, { barMinutes, expiryBars, payout, families, chartKinds: this.state.opts.chartKinds as string[] | undefined, thin: o.thin, utcOffsetHours, top: Math.max(1, Math.min(25, Math.round(Number(o.top) || 10))), regimeSearch: o.regimeSearch !== false }, hooks(ticker))
           if (id !== this.runId) return
           if (!r.ok) skipped.push({ asset: ticker, reason: r.error ?? 'fuzz failed' })
           else results.push({ asset: ticker, otc, bars: candles.length, barsRequested: bars, builtin: r, ms: Date.now() - t0 })
