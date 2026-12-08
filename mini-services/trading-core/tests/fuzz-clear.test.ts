@@ -10,3 +10,16 @@ describe('Fuzz Lab clear + chart kinds', () => {
     expect(s.status().status).toBe('idle')
   })
 })
+
+describe('chart-only run', () => {
+  it('empty families + chartKinds does not fall back to every indicator', async () => {
+    const s: any = new FuzzLabService()
+    s.market = { listAssets: () => [{ ticker: 'EURUSD', open: true }] }
+    s.run = async () => {}
+    const r = s.begin({ families: [], chartKinds: ['kagi'], assets: ['EURUSD'] })
+    expect(r.ok).toBe(true)
+    expect(s.state.opts.families).toEqual(['chart'])
+    expect(s.state.opts.chartKinds).toEqual(['kagi'])
+    s.clear()
+  })
+})

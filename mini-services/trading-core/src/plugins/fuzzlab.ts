@@ -142,7 +142,7 @@ export class FuzzLabService {
     if (!expiryBars.length) return { ok: false, error: 'expiryBars must hold whole numbers between 1 and 60' }
     const payout = Number.isFinite(Number(o.payout)) && Number(o.payout) > 0 && Number(o.payout) <= 2 ? Number(o.payout) : 0.85
     const labOk = new Set(labCatalog().map((x) => x.id))
-    const families = (Array.isArray(o.families) && o.families.length ? o.families : ALL_FAMILIES).filter((f): f is FuzzFamilyId => (ALL_FAMILIES as string[]).includes(f) || labOk.has(f))
+    const families = (Array.isArray(o.families) && (o.families.length || (Array.isArray(o.chartKinds) && o.chartKinds.length)) ? o.families : ALL_FAMILIES).filter((f): f is FuzzFamilyId => (ALL_FAMILIES as string[]).includes(f) || labOk.has(f))
     const kindOk = new Set(CHART_KINDS.map((k) => k.id as string))
     const chartKinds = (Array.isArray(o.chartKinds) ? o.chartKinds : []).map(String).filter((k) => kindOk.has(k))
     if (Array.isArray(o.chartKinds) && o.chartKinds.length && !chartKinds.length) return { ok: false, error: `unknown chart kinds - use ${[...kindOk].join(', ')}` }
