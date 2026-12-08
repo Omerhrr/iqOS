@@ -2358,12 +2358,6 @@ class Handler(BaseHTTPRequestHandler):
                                 # ("ActiveId is not nullable")
                                 fallback_expiry = max(1, min(5, round(blitz_duration_sec / 60))) if requested_group == "blitz" else expiry
                                 check, order_id, expired = _buy_fast(amount, int(tb_id), direction, fallback_expiry, symbol=asset, expired_epoch=(expired_epoch_raw if requested_group != "blitz" else None))
-                                # tb_group may differ from requested_group when
-                                # the account only carries this ticker in the
-                                # OTHER turbo/binary group - say so, same as
-                                # the digital fallback above, so the caller's
-                                # own duration validation matches what was
-                                # actually bought rather than what was asked for
                                 mode = tb_group
                             elif dig_id is not None:
                                 # requested turbo/binary, account only offers
@@ -2395,6 +2389,9 @@ class Handler(BaseHTTPRequestHandler):
                         return self._send(_err(f"unsupported mode {mode}"), 400)
 
                     if not check:
+                        # say WHICH instrument the broker refused (the rejection itself only names a numeric active id): requested ticker, what it resolved to, the id and group used
+                        _lv = locals()
+                        print(f"[sidecar] order rejected detail: asked={_lv.get('_req_asset', asset)} resolved={asset} mode={mode} tb_id={_lv.get('tb_id')} tb_group={_lv.get('tb_group')} dig_id={_lv.get('dig_id')} id_owner={_lv.get('_owner')} expiry={expiry}m -> {order_id}")
                         return self._send(_err(f"order rejected: {order_id}"), 502)
                     return self._send(_ok({"order_id": order_id, "mode": mode, "asset": asset, "expired": expired, "timing": dict(_last_buy_timing)}))
 
