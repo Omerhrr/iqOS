@@ -6928,7 +6928,7 @@ function requireSeries(ctx: EvalEnv, tf?: string): MslSeriesCtx {
  * installed by the kernel (plugins/mslcustom.ts) - registry.ts must not be imported here (it imports the engines this file already imports). */
 /** the MSL field name of an engine line key: + / - spelled out (so vi+ and vi- stay apart), other non-word characters -> _, never starting with a digit */
 export function bridgeField(key: string): string { return key.replace(/\+/g, 'plus').replace(/-/g, 'minus').replace(/\W+/g, '_').replace(/^(\d)/, '_$1') }
-export type BuiltinIndicatorResolver = (id: string, params: number[], s: MslSeriesCtx) => { lines: { key: string; values: number[] }[]; hist?: number[] } | undefined
+export type BuiltinIndicatorResolver = (id: string, params: number[], s: MslSeriesCtx) => { lines: { key: string; values: number[] }[]; hist?: number[]; markUp?: number[]; markDown?: number[] } | undefined
 let builtinResolver: BuiltinIndicatorResolver | undefined
 export function setBuiltinIndicatorResolver(fn: BuiltinIndicatorResolver | undefined): void { builtinResolver = fn }
 /** `ind.mood(["ASSET"])`: IQ Option traders sentiment (share of traders on CALL / PUT), recorded by the kernel; per-bar series so backtests read what the crowd was doing then */
@@ -7000,6 +7000,9 @@ function builtinCall(args: MslValue[], s: MslSeriesCtx): MslValue {
   const fields: Record<string, MslValue> = {}
   r.lines.forEach((ln, i) => { const k = bridgeField(ln.key); fields[k] = seriesValue(ln.values); if (i === 0) fields.value = fields[k] })
   if (r.hist) fields.hist = seriesValue(r.hist)
+  // arrow markers of the indicator as 1/0 series (markUp = a call arrow on that bar, markDown = a put arrow): lets a script read indicators that only draw arrows
+  if (r.markUp) fields.markUp = seriesValue(r.markUp)
+  if (r.markDown) fields.markDown = seriesValue(r.markDown)
   return bundleValue(fields)
 }
 

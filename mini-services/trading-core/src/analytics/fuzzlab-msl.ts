@@ -6,6 +6,7 @@
 import type { Component, SetupDef } from './fuzzlab'
 import { MA_FUZZ_TYPES } from './fuzzlab'
 import { chartMsl, type ChartKind } from './fuzzlab-chart'
+import { labMslCore, fmtN } from './fuzzlab-lab'
 
 const cap = (s: string) => s.charAt(0).toUpperCase() + s.slice(1)
 const TAGS = ['a', 'b', 'c']
@@ -140,6 +141,16 @@ export function part(comp: Component, tag: string, off: 0 | string): PartOut {
       })
       return { inputs, lets: m.lets, call: m.call, put: m.put, configs: m.configs }
     }
+    case 'lab': {
+      // generic Indicator Lab indicator: ind.builtin("<id>", <its params as inputs>) + the rule derived from its output shape
+      const fmt = fmtN
+      const m = labMslCore(p, tag, ix, C, (key, v, lo, hi, label) => {
+        inputs.push(`input ${name(key)} = ${fmt(v)} min ${fmt(lo)} max ${fmt(hi)} "${label}"`)
+        return name(key)
+      })
+      if (m) return { inputs, lets: m.lets, call: m.call, put: m.put }
+      break
+    }
     case 'fractal': {
       // the fractal rule is expanded bar by bar, so its length is part of the script's structure (fixed at the tuned value)
       const L = Number(p.len)
@@ -161,7 +172,7 @@ export interface StructuredMsl { script: string; inputNames: string[] }
 
 /** true when the setup can be written as a structured script (generic Indicator Lab parts and fractal "break" have no closed MSL form) */
 export function canStructure(def: SetupDef): boolean {
-  return def.parts.every((c) => c.family !== 'lab' && !(c.family === 'fractal' && c.params.how === 'break'))
+  return def.parts.every((c) => !(c.family === 'fractal' && c.params.how === 'break'))
 }
 
 export function buildStructuredMsl(def: SetupDef, title: string, barMinutes: number): StructuredMsl {

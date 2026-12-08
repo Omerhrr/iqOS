@@ -118,7 +118,20 @@ export function installBuiltinResolver(svc?: MslCustomService): void {
       const cs: Candle[] = s.close.map((c, i) => ({ time: s.time ? s.time[i] : i, open: s.open[i], high: s.high[i], low: s.low[i], close: c, volume: s.volume[i] }) as Candle)
       out = def.compute(cs, p)
     }
-    return { lines: out.lines.map((l) => ({ key: l.key, values: l.values.slice(0, L) })), ...(out.hist ? { hist: out.hist.values.slice(0, L) } : {}) }
+    // arrow markers -> per-bar 1/0 series (same up / down reading as the Fuzz Lab's marker rule)
+    let markUp: number[] | undefined, markDown: number[] | undefined
+    if (out.markers?.some((m) => m.shape === 'arrowUp' || m.shape === 'arrowDown') && s.time) {
+      const at = new Map<number, number>()
+      for (let i = 0; i < L; i++) at.set(s.time[i], i)
+      markUp = new Array<number>(L).fill(0); markDown = new Array<number>(L).fill(0)
+      for (const m of out.markers) {
+        const i = at.get(m.time)
+        if (i === undefined) continue
+        if (m.shape === 'arrowUp' || (m.position === 'belowBar' && m.shape !== 'arrowDown')) markUp[i] = 1
+        else if (m.shape === 'arrowDown' || m.position === 'aboveBar') markDown[i] = 1
+      }
+    }
+    return { lines: out.lines.map((l) => ({ key: l.key, values: l.values.slice(0, L) })), ...(out.hist ? { hist: out.hist.values.slice(0, L) } : {}), ...(markUp ? { markUp, markDown } : {}) }
   }
 }
 /** reads (other timeframes / partner pairs) the NEXT custom-indicator compute may use - set by withCtx() around computeIndicator() */

@@ -27,7 +27,7 @@ export type { RegimeSection } from './fuzzlab-regime'
 export type { ComboReport } from './fuzzlab-combo'
 import { strategyToMsl, MSL_CONVERTIBLE } from '../strategies/tomsl'
 import { setBudget, clearBudget, BudgetError } from '../lib/budget'
-import { labPrepare, labDir, type LabCache } from './fuzzlab-lab'
+import { labPrepare, labDir, labMslCore, type LabCache } from './fuzzlab-lab'
 import { listRegistry } from './registry'
 import { chartDirs, chartMsl, chartGrid, trUnit, type ChartKind } from './fuzzlab-chart'
 
@@ -499,7 +499,7 @@ export interface FuzzResult {
 // ---------------------------------------------------------------- MSL export (so a result can be pasted straight into MSL)
 function sma0(x: string): string { return x }
 /** MSL boolean expression: the component's CALL / PUT event on the bar `off` bars before the latest closed bar */
-export function mslEvent(comp: Component, off: number): { call: string; put: string } {
+export function mslEvent(comp: Component, off: number, tag = 'lb0'): { call: string; put: string } {
   const a = (name: string, o: number) => `${name}[-${1 + off + o}]`
   const p = comp.params
   let call = 'false', put = 'false'
@@ -589,6 +589,12 @@ export function mslEvent(comp: Component, off: number): { call: string; put: str
       call = m.call; put = m.put
       break
     }
+    case 'lab': {
+      // generic Indicator Lab indicator: read through ind.builtin() (its `let` lines come from exportMsl, one per part)
+      const m = labMslCore(p, tag, (n) => `-${n + off}`, (n) => `ohlc(-${n + off}).c`)
+      if (m) { call = m.call; put = m.put }
+      break
+    }
     case 'fractal': {
       // only the reversal form has a compact closed expression; 'break' needs the running last-fractal level (not exportable as one line)
       const L = Number(p.len), j = L + off // the pivot bar is L bars before the signal bar
@@ -609,15 +615,17 @@ export function mslEvent(comp: Component, off: number): { call: string; put: str
 }
 export function exportMsl(setup: SetupDef, title: string, barMinutes = 1): string {
   const [first, ...rest] = setup.parts
-  const ev0 = mslEvent(first, 0)
+  const tagOf = (c: Component) => `lb${setup.parts.indexOf(c)}`
+  const ev0 = mslEvent(first, 0, tagOf(first))
   const within = (c: Component, side: 'call' | 'put') => {
     const terms: string[] = []
-    for (let b = 0; b < setup.window; b++) terms.push(`(${mslEvent(c, b)[side]})`)
+    for (let b = 0; b < setup.window; b++) terms.push(`(${mslEvent(c, b, tagOf(c))[side]})`)
     return terms.join(' or ')
   }
   const callTerms = [`(${ev0.call})`, ...rest.map((c) => `(${within(c, 'call')})`)]
   const putTerms = [`(${ev0.put})`, ...rest.map((c) => `(${within(c, 'put')})`)]
   const pre = first.family === 'chart' ? (() => { const m = chartMsl(first.params.kind as ChartKind, first.params, 'ct', true); return [...m.configs, ...m.lets] })() : []
+  setup.parts.forEach((c) => { if (c.family === 'lab') { const m = labMslCore(c.params, tagOf(c), (n) => `-${n}`, (n) => `ohlc(-${n}).c`); if (m) pre.push(...m.lets) } })
   return [
     `# Fuzz Lab setup: ${title}`,
     `# expiry ${setup.expiryBars} bar(s) = ${setup.expiryBars * barMinutes} min (set by the expiry line below)`,
@@ -799,10 +807,8 @@ export async function runFuzz(
     else if (low95h !== null && low95h > be) { verdict = 'borderline'; why = `holdout clears breakeven at plain 95% (${pct(low95h)}) but not once ${K} candidates are accounted for (${pct(lowDef)})` }
     else why = `holdout win rate ${pct(hw)} on ${s.hold.trades} trades; lower bound ${pct(low95h)} does not clear breakeven ${pct(be)}`
     const title = def.parts.map((p) => p.label).join(def.parts.length > 1 ? ` + (within ${def.window} bars) ` : '')
-    const exportable = !def.parts.some((p) => (p.family === 'fractal' && p.params.how === 'break') || p.family === 'lab')
-    const msl = def.parts.some((p) => p.family === 'lab')
-      ? `# Indicator Lab setup: ${title}\n# This setup uses a generic Indicator Lab indicator, so it was measured natively and has no auto-generated MSL.\n# Rebuild it by hand in MSL from the indicator and rule named in the title, then check it in the Backtest tab.`
-      : exportMsl(def, title, opt.barMinutes)
+    const exportable = !def.parts.some((p) => p.family === 'fractal' && p.params.how === 'break')
+    const msl = exportMsl(def, title, opt.barMinutes)
     let verified: SetupReport['verifiedWithMsl'] = null
     if (o.verify !== false && exportable) {
       await yieldNow()
@@ -850,7 +856,7 @@ export async function runFuzz(
         pk.extra = { parts: c.def.parts.map((p) => ({ label: p.label, family: p.family, params: p.params, mode: p.mode })), window: c.def.window }
         if (pk.rank !== 1 || o.verify === false) continue
         const def = c.def
-        const exportable = !def.parts.some((p) => (p.family === 'fractal' && p.params.how === 'break') || p.family === 'lab')
+        const exportable = !def.parts.some((p) => (p.family === 'fractal' && p.params.how === 'break'))
         if (!exportable) { pk.script = { script: '', verified: null, error: 'this setup uses a generic Indicator Lab indicator, which has no MSL form' }; continue }
         await yieldNow()
         try {
