@@ -78,6 +78,7 @@ import type { Candle } from '../types'
 import { renkoBricks } from '../analytics/renko'
 import { SweepEdgeMemory } from '../analytics/edge'
 import { correlatedWith, ScanRotation } from '../analytics/correlation'
+import { AMBIGUOUS_LOCK_SEC, finiteOr, isAmbiguousOrder, staleFeedReason } from '../analytics/traderguard'
 import { scanSetups, excludeHeld, SetupCache } from '../analytics/setupscan'
 import type { SignalService } from './signal'
 
@@ -981,6 +982,7 @@ export class MetaTraderService {
       this.rt.lastRejection = `global cooldown: ${this.config.globalCooldownSec - (this.now() - this.rt.lastTradeTs)}s left before the next trade on any pair`
       return
     }
+    this.rebuildOpenCount() // the store is the truth (missed close event / restart / manual close must never skew maxOpen)
     if (this.rt.openCount >= this.config.maxOpen) {
       this.rt.lastRejection = `max open meta-trader positions (${this.rt.openCount}/${this.config.maxOpen})`
       return
@@ -1024,6 +1026,13 @@ export class MetaTraderService {
       }
       const reason = out.error ?? 'order rejected'
       this.rt.lastRejection = reason
+      if (isAmbiguousOrder(reason)) {
+        // outcome unknown (may be live at the broker): lock the pair 10 min, end the tick, never retry or fall through to another candidate
+        this.rejectedUntil.set(row.asset, this.now() + AMBIGUOUS_LOCK_SEC)
+        this.assetCooldownUntil.set(row.asset, this.now() + AMBIGUOUS_LOCK_SEC)
+        this.ctx.log('meta-trader', `ambiguous order on ${row.asset}: ${reason}`)
+        return
+      }
       if (HARD_STOP_RE.test(reason)) return // account/risk-level - no point trying the next candidate
       // Per-asset broker rejection (closed/suspended/stale active_id, etc.) -
       // take THIS asset off the table for a while so the next tick doesn't
@@ -1445,10 +1454,13 @@ export class MetaTraderService {
     const working = this.rt.pot >= 0.01 ? this.rt.pot : plan.base
     const rollPct = plan.rollPct ?? 100
     const raw = (working * rollPct) / 100
-    return Math.max(1, Math.round(raw * 100) / 100)
+    const out = Math.max(1, Math.round(raw * 100) / 100)
+    return Number.isFinite(out) ? out : finiteOr(this.config.stake, 1) // a NaN pot/base must never become a NaN stake
   }
 
   private async place(row: MetaTraderRow): Promise<{ ok: boolean; error?: string }> {
+    const stale = staleFeedReason(this.market, row.asset, this.config.tf, this.now())
+    if (stale) return { ok: false, error: stale }
     try {
       const exec = this.ctx.use<{
         accountSource: 'paper' | 'iq'
@@ -1496,8 +1508,9 @@ export class MetaTraderService {
         }
       }
       return out
-    } catch {
-      return { ok: false, error: 'execution service unavailable' }
+    } catch (err) {
+      this.ctx.log('meta-trader', `place(${row.asset}) threw: ${err instanceof Error ? err.message : String(err)}`)
+      return { ok: false, error: `execution service unavailable: ${err instanceof Error ? err.message : String(err)}` }
     }
   }
 }

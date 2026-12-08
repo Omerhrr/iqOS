@@ -432,6 +432,16 @@ export class ExecutionService {
     /** per-order override of the entry-timing mode (turbo/binary 1-5 min, live only) */
     entryTiming?: Partial<EntryTimingConfig>
   }): Promise<{ ok: boolean; position?: Position; error?: string }> {
+    // TRADE-TICKET HARDENING: NaN / Infinity / non-positive / absurd numbers used to flow into riskCheck, the sidecar body (JSON.stringify turns NaN into null) and adjustBalance(-NaN), which poisons the paper ledger permanently
+    const bad = (v: unknown, lo: number, hi: number) => v !== undefined && (typeof v !== 'number' || !Number.isFinite(v) || v < lo || v > hi)
+    if (typeof req.asset !== 'string' || !req.asset || req.asset.length > 40) return { ok: false, error: 'invalid asset' }
+    if (req.side !== 'call' && req.side !== 'put') return { ok: false, error: `invalid side ${String(req.side)} (call or put)` }
+    if (bad(req.amount, 0.000001, 1_000_000) || req.amount === undefined) return { ok: false, error: `invalid amount ${String(req.amount)} - must be a positive number` }
+    if (bad(req.expiryBars, 1, 100_000)) return { ok: false, error: 'invalid expiryBars' }
+    if (bad(req.expirySec, 1, 7 * 86_400)) return { ok: false, error: 'invalid expirySec' }
+    if (bad(req.strikeOffsetPct, -50, 50)) return { ok: false, error: 'invalid strike offset' }
+    if (bad(req.leverage, 1, 1000)) return { ok: false, error: 'invalid leverage' }
+    if (bad(req.tp, 0, 100_000) || bad(req.sl, 0, 100_000)) return { ok: false, error: 'invalid tp/sl' }
     const isOtcTicker = req.asset.toUpperCase().includes('-OTC')
     if (req.marketScope === 'real' && isOtcTicker) return { ok: false, error: `market scope is REAL only - ${req.asset} is an OTC feed, skipped` }
     if (req.marketScope === 'otc' && !isOtcTicker) return { ok: false, error: `market scope is OTC only - ${req.asset} is a real feed, skipped` }
@@ -454,7 +464,15 @@ export class ExecutionService {
     const check = this.riskCheck(req.asset, req.amount)
     if (!check.ok) return { ok: false, error: check.reason }
     if (mode === 'live') return this.placeLiveOrder(req)
+    try {
+      return this.placePaperOrder(req)
+    } catch (e) {
+      this.ctx.log('execution', `paper order ${req.asset} threw: ${(e as Error).message}`)
+      return { ok: false, error: `paper order failed: ${(e as Error).message}` }
+    }
+  }
 
+  private placePaperOrder(req: Parameters<ExecutionService['placeOrder']>[0]): { ok: boolean; position?: Position; error?: string } {
     const assetInfo = this.market.assets.find((a) => a.ticker === req.asset)
     if (!assetInfo) return { ok: false, error: `unknown asset ${req.asset}` }
     const price = this.market.getPrice(req.asset)
@@ -668,6 +686,8 @@ export class ExecutionService {
     // Task 58 (P2): count this placement toward maxOpen while the /trade
     // round-trip is in flight (see riskCheck's TOCTOU note)
     this.liveOrdersInFlight++
+    const placeStartedAt = Date.now()
+    let sentToBroker = false
     try {
       // ENTRY TIMING (analytics/entrytiming.ts). A turbo/binary option expires on a minute boundary > 30 s after the order lands on the BROKER's clock, so "1 min" really runs 31-90 s depending on the
       // second it lands on. In 'wait' mode the order is held until it lands where the option runs exactly the wanted length (e.g. 33 s: wait for :27, expiry :00) and the exact expiry is sent to the broker.
@@ -698,10 +718,12 @@ export class ExecutionService {
           timingNote = `broker rule: a ${expiryMin} min order landing now runs ~${pr.remainingSec} s${pr.boundaryJumped ? ' (it jumps a boundary: entered in the last 30 s of the minute)' : ''}`
         }
       }
+      sentToBroker = true
       const res = await fetch(`${this.liveUrl()}/trade`, {
         method: 'POST',
         headers: { 'content-type': 'application/json' },
-        signal: AbortSignal.timeout(90_000), // digital resolve + server wait can legitimately take ~40s
+        // the HTTP route's watchdog is 85 s and the entry-timing wait already ate part of it: keep wait + fetch inside ~80 s so the caller gets a real answer, not a 504 with an order that may have landed
+        signal: AbortSignal.timeout(Math.max(15_000, 80_000 - (Date.now() - placeStartedAt))), // digital resolve + server wait can legitimately take ~40s
         body: JSON.stringify({
           asset: symbol,
           amount: req.amount,
@@ -718,7 +740,7 @@ export class ExecutionService {
           ...(isCfd ? { leverage: req.leverage ?? info?.leverage ?? 10, tp: req.tp, sl: req.sl } : {}),
         }),
       })
-      const data = (await res.json()) as {
+      const data = (await res.json().catch(() => ({ ok: false, error: `sidecar answered HTTP ${res.status} with an unreadable body - CHECK the IQ trades page before sending again (the order may have landed)` }))) as {
         ok: boolean
         order_id?: number
         error?: string
@@ -825,7 +847,15 @@ export class ExecutionService {
         note: req.note,
       }
       Object.assign(position, this.snapshotSignal(req.asset, req.tf ?? '1m'))
-      this.store.insertPosition(position)
+      try {
+        this.store.insertPosition(position)
+      } catch (e) {
+        // the order IS on the broker - never report a plain failure (the operator would resend = double position)
+        const m = `LIVE order ${orderId} landed on IQ but could not be recorded (${(e as Error).message}) - it is OPEN on the broker, do NOT resend; check the IQ trades page`
+        this.ctx.log('execution', m)
+        this.ctx.bus.emit('alert', { level: 'error', message: m, ts: this.now() })
+        return { ok: false, error: m }
+      }
       this.ctx.bus.emit('positionOpened', { position })
       // what the option REALLY runs: the broker's echoed expiry minus the second it actually landed (the sidecar reports it) - logged next to the plan so a drift shows up
       const sentS = typeof data.timing?.sentServerMs === 'number' ? data.timing.sentServerMs / 1000 : undefined
@@ -844,6 +874,15 @@ export class ExecutionService {
       return { ok: true, position }
     } catch (err) {
       this.lastLiveError = (err as Error).message
+      const nm = (err as Error).name
+      // a timeout / dropped connection AFTER the request left means the order may or may not exist at the broker
+      const ambiguous = sentToBroker && (nm === 'TimeoutError' || nm === 'AbortError' || /timed out|aborted|socket|ECONNRESET|terminated|other side closed/i.test(this.lastLiveError))
+      if (ambiguous) {
+        const m = `live trade ${req.asset} ${req.side} $${req.amount}: no answer from the broker (${this.lastLiveError}) - the order MAY have landed. CHECK the IQ trades page before sending again`
+        this.ctx.log('execution', m)
+        this.ctx.bus.emit('alert', { level: 'warn', message: m, ts: this.now() })
+        return { ok: false, error: m }
+      }
       return { ok: false, error: `live trade failed: ${this.lastLiveError}` }
     } finally {
       this.liveOrdersInFlight--

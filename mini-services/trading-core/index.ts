@@ -1047,6 +1047,7 @@ const httpServer = createServer(async (req, res) => {
     res.writeHead(code, { 'content-type': 'application/json' })
     res.end(JSON.stringify(data))
   }
+  const manualTradeGuard = new Map<string, number>() // /trade duplicate-click guard
   const tf = (name: string | null): Timeframe => {
     const v = (name ?? '1m') as Timeframe
     return (ALL_TIMEFRAMES as string[]).includes(v) ? v : '1m'
@@ -5781,20 +5782,55 @@ const httpServer = createServer(async (req, res) => {
       }
 
       if (path === '/trade') {
-        const asset = String(body.asset ?? market.activeAsset)
-        const kind = (body.kind as 'binary' | 'turbo' | 'blitz' | 'digital' | 'cfd') ?? 'binary'
+        const asset = String(body.asset ?? market.activeAsset).slice(0, 40)
+        // TRADE-TICKET HARDENING: strict, finite, bounded inputs - garbage used to reach the broker body / paper ledger
+        const KINDS = ['binary', 'turbo', 'blitz', 'digital', 'cfd']
+        const kind = String(body.kind ?? 'binary') as 'binary' | 'turbo' | 'blitz' | 'digital' | 'cfd'
+        if (!KINDS.includes(kind)) return json(400, { ok: false, error: `invalid kind ${String(body.kind).slice(0, 20)}` })
+        const sideRaw = String(body.side ?? 'call')
+        if (sideRaw !== 'call' && sideRaw !== 'put') return json(400, { ok: false, error: `invalid side ${sideRaw.slice(0, 20)} (call or put)` })
+        const num = (v: unknown, name: string, lo: number, hi: number): number | undefined | { err: string } => {
+          if (v === undefined || v === null || v === '') return undefined
+          const n = typeof v === 'number' ? v : Number(v)
+          if (!Number.isFinite(n) || n < lo || n > hi) return { err: `invalid ${name}` }
+          return n
+        }
+        const amtN = num(body.amount ?? 10, 'amount', 0.000001, 1_000_000)
+        const nums = {
+          expiryBars: num(body.expiryBars, 'expiryBars', 1, 100_000),
+          expirySec: num(body.expirySec, 'expirySec', 1, 7 * 86_400),
+          strikeOffsetPct: num(body.strikeOffsetPct, 'strikeOffsetPct', -50, 50),
+          tp: num(body.tp, 'tp', 0, 100_000),
+          sl: num(body.sl, 'sl', 0, 100_000),
+          leverage: num(body.leverage, 'leverage', 1, 1000),
+        }
+        for (const v of [amtN, ...Object.values(nums)]) if (v && typeof v === 'object') return json(400, { ok: false, error: v.err })
+        if (typeof body.tf === 'string' && !ALL_TIMEFRAMES.includes(body.tf as never)) return json(400, { ok: false, error: `invalid tf ${body.tf.slice(0, 10)}` })
+        if (typeof body.expiryTf === 'string' && !ALL_TIMEFRAMES.includes(body.expiryTf as never)) return json(400, { ok: false, error: `invalid expiryTf ${body.expiryTf.slice(0, 10)}` })
+        // DUPLICATE-ORDER GUARD: a double-click / retry-after-timeout used to place two real orders. Same asset+side+kind+amount is refused while one is in flight and for 3 s after it was accepted
+        const dupKey = `${asset}|${sideRaw}|${kind}|${amtN}`
+        const nowMs = Date.now()
+        for (const [k, t] of manualTradeGuard) if (nowMs - t > 30_000) manualTradeGuard.delete(k)
+        const lastT = manualTradeGuard.get(dupKey)
+        if (lastT !== undefined && (lastT === Infinity || nowMs - lastT < 3000))
+          return json(409, { ok: false, error: 'duplicate order ignored - the same trade was just sent (wait a few seconds, or check Positions)' })
+        manualTradeGuard.set(dupKey, Infinity)
         const inst = getInstrument(asset)
         // on IQ the account's own instruments are valid even when unknown to
         // the sim universe (exotics, OTC variants) - the sidecar validates
-        if (!inst && !(exec.accountSource === 'iq' && market.isIQAsset(asset)))
+        if (!inst && !(exec.accountSource === 'iq' && market.isIQAsset(asset))) {
+          manualTradeGuard.delete(dupKey)
           return json(400, { ok: false, error: `unknown asset ${asset}` })
-        const out = await exec.placeOrder({
+        }
+        let out: Awaited<ReturnType<typeof exec.placeOrder>>
+        try {
+          out = await exec.placeOrder({
           asset,
           tf: tf(String(body.tf ?? '1m') as string),
-          side: (body.side as 'call' | 'put') ?? 'call',
+          side: sideRaw,
           kind,
-          amount: Number(body.amount ?? 10),
-          expiryBars: body.expiryBars !== undefined ? Number(body.expiryBars) : undefined,
+          amount: amtN as number,
+          expiryBars: nums.expiryBars as number | undefined,
           // BUG FIX: manual trades used to have no independent expiry unit -
           // expiryBars alone meant "bars of body.tf", so changing the chart's
           // tf silently changed a manual trade's real duration without the
@@ -5803,17 +5839,27 @@ const httpServer = createServer(async (req, res) => {
           // resolveExpiryBars(), same conversion the autotrader's own
           // expiryTf field already uses in os-mode.ts.
           expiryTf: body.expiryTf !== undefined ? tf(String(body.expiryTf)) : undefined,
-          expirySec: body.expirySec !== undefined ? Number(body.expirySec) : undefined,
-          strikeOffsetPct: body.strikeOffsetPct !== undefined ? Number(body.strikeOffsetPct) : undefined,
+          expirySec: nums.expirySec as number | undefined,
+          strikeOffsetPct: nums.strikeOffsetPct as number | undefined,
           // account source is the single routing truth: on IQ every order is
           // live, on paper everything stays simulated - ignore body.mode
           mode: exec.accountSource === 'iq' ? 'live' : 'paper',
-          tp: body.tp !== undefined ? Number(body.tp) : undefined,
-          sl: body.sl !== undefined ? Number(body.sl) : undefined,
-          leverage: body.leverage !== undefined ? Number(body.leverage) : undefined,
-          strategy: body.strategy !== undefined ? String(body.strategy) : undefined,
-          note: body.note !== undefined ? String(body.note) : undefined,
-        })
+          tp: nums.tp as number | undefined,
+          sl: nums.sl as number | undefined,
+          leverage: nums.leverage as number | undefined,
+          strategy: body.strategy !== undefined ? String(body.strategy).slice(0, 80) : undefined,
+          note: body.note !== undefined ? String(body.note).slice(0, 200) : undefined,
+          })
+        } catch (e) {
+          // never let a thrown placeOrder drop the connection / look like a dead kernel
+          manualTradeGuard.delete(dupKey)
+          console.error('[trade] placeOrder threw:', e)
+          return json(500, { ok: false, error: `trade failed inside the kernel: ${(e as Error).message}` })
+        }
+        // success keeps the 3 s duplicate window; a rejection frees the key so the operator can fix and resend at once
+        if (out.ok) manualTradeGuard.set(dupKey, Date.now())
+        else if (/CHECK the IQ|MAY have landed|do NOT resend/i.test(out.error ?? '')) manualTradeGuard.set(dupKey, Date.now() + 27_000) // ambiguous: block resend 30 s
+        else manualTradeGuard.delete(dupKey)
         return json(200, out)
       }
 

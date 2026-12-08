@@ -59,6 +59,7 @@ import { classifyRegime } from '../analytics/regime'
 import { classifySession } from '../analytics/session'
 import { SweepEdgeMemory } from '../analytics/edge'
 import { relatedAssets, ScanRotation } from '../analytics/correlation'
+import { AMBIGUOUS_LOCK_SEC, isAmbiguousOrder, staleFeedReason } from '../analytics/traderguard'
 import { scanSetups, excludeHeld, SetupCache } from '../analytics/setupscan'
 import type { SignalService } from './signal'
 import { fitLeadLag, projectLeadLagSignal, LEADLAG_GROUPS, LEADLAG_MIN_ABS_CORRELATION, LEADLAG_MIN_TRIGGER_Z, LEADLAG_LOOKBACK_BARS } from '../analytics/leadlag'
@@ -876,6 +877,7 @@ export class ModeService {
       return this.standDown(`profit target reached (+$${this.rt.pnlToday.toFixed(2)})`)
     if (this.config.dailyLossLimit > 0 && this.rt.pnlToday <= -this.config.dailyLossLimit)
       return this.standDown(`daily loss limit hit (-$${Math.abs(this.rt.pnlToday).toFixed(2)})`)
+    try { this.rt.openCount = this.store.listPositions('open', 500).filter((p) => p.note?.startsWith('auto:')).length } catch { /* keep the counter */ } // the store is the truth
     if (this.rt.openCount >= this.config.maxOpen)
       return this.standDown(`max open auto positions (${this.rt.openCount}/${this.config.maxOpen})`)
     // Task 59: this used to be a SILENT return - the trader looked armed but
@@ -1028,6 +1030,12 @@ export class ModeService {
         // THIS asset down and move on to the next-ranked candidate right
         // now, rather than aborting the whole tick on an unrecognized
         // string (see HARD_STOP_RE's doc comment for why the default flipped).
+        if (isAmbiguousOrder(reason)) {
+          // outcome unknown (may be live at the broker): lock this pair 10 min and end the tick - never retry it or place on another pair in the same breath
+          this.assetRejectedUntil.set(row.asset, this.now() + AMBIGUOUS_LOCK_SEC)
+          this.ctx.log('mode', `ambiguous order on ${row.asset}: ${reason}`)
+          return this.standDown(reason)
+        }
         if (!ModeService.HARD_STOP_RE.test(reason)) {
           // IQ itself just said this pair isn't tradable right now (closed,
           // suspended, stale active_id, ...) - our own open/closed cache
@@ -3216,6 +3224,12 @@ export class ModeService {
   }
 
   private async place(row: ScreenRow, side: 'call' | 'put', amount: number): Promise<{ ok: boolean; error?: string }> {
+    if (!(amount > 0) || !Number.isFinite(amount)) return { ok: false, error: `amount must be positive (got ${String(amount)})` }
+    try {
+      const mk = this.ctx.use<MarketDataService>('market')
+      const stale = staleFeedReason(mk, row.asset, this.config.tf, this.now())
+      if (stale) return { ok: false, error: stale }
+    } catch { /* market plugin missing - nothing to check */ }
     try {
       const exec = this.ctx.use<{
         accountSource: 'paper' | 'iq'
@@ -3290,8 +3304,9 @@ export class ModeService {
                     : 'auto-trader',
         note: AUTOTRADER_NOTE,
       })
-    } catch {
-      return { ok: false, error: 'execution service unavailable' }
+    } catch (err) {
+      this.ctx.log('mode', `place(${row.asset}) threw: ${err instanceof Error ? err.message : String(err)}`)
+      return { ok: false, error: `execution service unavailable: ${err instanceof Error ? err.message : String(err)}` }
     }
   }
 

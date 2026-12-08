@@ -1,7 +1,7 @@
 'use client'
 
 // IQAIR//OS - Trade ticket: Binary / Turbo / Digital / CFD (paper + LIVE via iqair)
-import { useEffect, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
 import type { AccountState, AssetRow, Position, Timeframe, TradeKind } from '@/lib/os/client'
@@ -116,7 +116,12 @@ export default function TradeTicket({ asset, tf, price, account, prefill, kinds,
   const win = kind === 'cfd' ? notional * (Number(tp) / 100) : kind === 'binary' || kind === 'turbo' || kind === 'blitz' || kind === 'digital' ? amt * payout : amt * (Number(tp) / 100)
   const riskAmt = kind === 'cfd' ? Math.min(amt, notional * (Number(sl) / 100)) : amt
 
+  const placing = useRef(false) // sync lock: state-based busy lags a fast double-click
   const place = async (s: 'call' | 'put') => {
+    if (placing.current) return
+    if (!asset?.ticker) return onError('no asset selected')
+    if (!(amt > 0) || !Number.isFinite(amt)) return onError('enter a stake above 0')
+    placing.current = true
     setSide(s)
     setBusy(true)
     try {
@@ -142,6 +147,7 @@ export default function TradeTicket({ asset, tf, price, account, prefill, kinds,
     } catch (err) {
       onError((err as Error).message)
     } finally {
+      placing.current = false
       setBusy(false)
       setTimeout(() => setSide(null), 700)
     }

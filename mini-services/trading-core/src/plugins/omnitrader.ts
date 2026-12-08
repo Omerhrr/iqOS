@@ -42,13 +42,14 @@
 import type { Plugin, KernelContext } from '../kernel'
 import type { Store } from '../store'
 import type { Timeframe, TradeKind } from '../types'
-import { TIMEFRAME_SECONDS } from '../types'
+import { ALL_TIMEFRAMES, TIMEFRAME_SECONDS } from '../types'
 import type { MarketDataService } from './market-data'
 import type { MetaStrategyService } from './metastrategy'
 import type { MslBarValue } from '../analytics/strategylang'
 import type { OsMode } from './os-mode'
 import { SweepEdgeMemory } from '../analytics/edge'
 import { correlatedWith, ScanRotation } from '../analytics/correlation'
+import { AMBIGUOUS_LOCK_SEC, finiteOr, isAmbiguousOrder, staleFeedReason } from '../analytics/traderguard'
 import { scanSetups, excludeHeld, SetupCache } from '../analytics/setupscan'
 import type { SignalService } from './signal'
 
@@ -65,6 +66,7 @@ const MAX_TICK_ASSETS = 24 // default scan window; configurable (`scanBatch`, 6-
 /** Up to this many ranked candidates get a REAL placeOrder attempt per
  * tick, same reasoning as Meta Trader's MAX_PLACE_ATTEMPTS_PER_TICK. */
 const MAX_PLACE_ATTEMPTS_PER_TICK = 3
+const SWEEP_BUDGET_MS = 4000 // max wall time one tick may spend evaluating pairs
 const HARD_STOP_RE =
   /kill switch engaged|market closed for|amount must be positive|exceeds max stake|insufficient balance|live balance unknown|live broker not connected|unknown asset |no price feed|execution service unavailable/i
 /** Floor on the poll interval - below this, the loop risks hammering the
@@ -305,6 +307,20 @@ export class OmniTraderService {
     const sourceChanged = patch.metaStrategyId !== undefined && patch.metaStrategyId !== this.config.metaStrategyId
     const before = this.config
     this.config = { ...this.config, ...patch }
+    // validate everything the patch could have corrupted (restore() does this for saved rows; a live patch used to skip it)
+    this.config.enabled = Boolean(this.config.enabled)
+    if (!(ALL_TIMEFRAMES as string[]).includes(this.config.tf)) this.config.tf = before.tf
+    if (this.config.direction !== 'call' && this.config.direction !== 'put') this.config.direction = 'both'
+    if (!(['binary', 'turbo', 'blitz', 'digital', 'cfd'] as string[]).includes(this.config.kind)) this.config.kind = before.kind
+    if (this.config.marketScope !== 'real' && this.config.marketScope !== 'otc') this.config.marketScope = 'all'
+    this.config.minConfidence = Math.min(100, Math.max(0, finiteOr(this.config.minConfidence, before.minConfidence)))
+    this.config.stake = Math.min(5000, Math.max(1, finiteOr(this.config.stake, before.stake)))
+    this.config.maxOpen = Math.min(50, Math.max(1, Math.round(finiteOr(this.config.maxOpen, before.maxOpen))))
+    if (this.config.expiryTf !== undefined && !(ALL_TIMEFRAMES as string[]).includes(this.config.expiryTf as string)) this.config.expiryTf = undefined
+    if (this.config.expirySec !== undefined) {
+      const sec = finiteOr(this.config.expirySec, NaN)
+      this.config.expirySec = Number.isFinite(sec) ? Math.round(Math.min(this.config.kind === 'blitz' ? 60 : 86400, Math.max(this.config.kind === 'blitz' ? 1 : 60, sec))) : undefined
+    }
     this.config.cooldownSec = Math.max(0, Math.round(Number(this.config.cooldownSec) || 0))
     this.config.globalCooldownSec = Math.max(0, Math.round(Number(this.config.globalCooldownSec) || 0))
     this.config.useScriptExpiry = this.config.useScriptExpiry === true
@@ -398,7 +414,7 @@ export class OmniTraderService {
   /** assets looked at since the last (re)arm: a rotated-in asset's FIRST look only baselines a signal that is already standing (it predates us), exactly like the cold sweep does for the first ones */
   private seen = new Set<string>()
   private lastTradedAt = new Map<string, number>()
-  private advanceCursor(): void { this.rotation.advance(this.orderedPool(), this.scanBatch()) }
+  private advanceCursor(n?: number): void { this.rotation.advance(this.orderedPool(), n ?? this.scanBatch()) }
   /** the open position (this trader's own) a candidate would duplicate, if any */
   private correlatedOpen(asset: string, side: string): ReturnType<typeof correlatedWith> {
     if (this.config.correlationGuard === false) return null
@@ -499,6 +515,11 @@ export class OmniTraderService {
       this.rt.lastRejection = `global cooldown: ${this.config.globalCooldownSec - (this.now() - this.rt.lastTradeTs)}s left before the next trade on any pair`
       return
     }
+    this.rebuildOpenCount() // the store is the truth: a drifted counter (missed close event, restart, manual close) must never block or over-allow trades
+    if (!(this.config.stake > 0) || !Number.isFinite(this.config.stake)) {
+      this.rt.lastRejection = `invalid stake ${String(this.config.stake)} - set a stake above 0`
+      return
+    }
     if (this.rt.openCount >= this.config.maxOpen) {
       this.rt.lastRejection = `max open omni-trader positions (${this.rt.openCount}/${this.config.maxOpen})`
       return
@@ -523,7 +544,13 @@ export class OmniTraderService {
     this.sweepEdge.beginSweep(`omni:${this.config.metaStrategyId}`)
     if (this.sweepEdge.armedCold) this.seen.clear()
 
+    const sweepStart = Date.now()
+    let processed = 0
+    let budgetHit = false
     for (const asset of assets) {
+      // many pairs x heavy scripts must never starve the event loop (UI, other traders, settlement): stop the sweep at the budget and resume from here next tick
+      if (Date.now() - sweepStart > SWEEP_BUDGET_MS && processed > 0) { budgetHit = true; break }
+      processed++
       const bar = this.liveBar(asset)
       if (!bar) continue // market closed / no forming candle right now - nothing live to feed
       const ticks = this.liveTicks(asset)
@@ -549,7 +576,7 @@ export class OmniTraderService {
     }
 
     this.sweepEdge.endSweep(evaluated, qualifying, this.now())
-    this.advanceCursor()
+    this.advanceCursor(budgetHit ? processed : undefined)
 
     if (!rows.length) {
       this.rt.lastRejection = evaluated.size ? `no fresh ${this.config.metaStrategyId} live edge right now (${evaluated.size} asset(s) checked)` : 'no asset has a forming candle / live tick feed right now'
@@ -577,12 +604,21 @@ export class OmniTraderService {
       }
       const reason = out.error ?? 'order rejected'
       this.rt.lastRejection = reason
+      if (isAmbiguousOrder(reason)) {
+        // outcome unknown (the order MAY be live at the broker): lock this pair for 10 min and end the tick - NEVER retry it or fall through to another candidate
+        this.rejectedUntil.set(row.asset, this.now() + AMBIGUOUS_LOCK_SEC)
+        this.assetCooldownUntil.set(row.asset, this.now() + AMBIGUOUS_LOCK_SEC)
+        this.ctx.log('omni-trader', `ambiguous order on ${row.asset}: ${reason}`)
+        return
+      }
       if (HARD_STOP_RE.test(reason)) return
       this.rejectedUntil.set(row.asset, this.now() + 30)
     }
   }
 
   private async place(row: OmniCandidate): Promise<{ ok: boolean; error?: string }> {
+    const stale = staleFeedReason(this.market, row.asset, this.config.tf, this.now())
+    if (stale) return { ok: false, error: stale }
     try {
       const exec = this.ctx.use<{
         accountSource: 'paper' | 'iq'
@@ -624,8 +660,9 @@ export class OmniTraderService {
         this.assetCooldownUntil.set(row.asset, this.now() + this.config.cooldownSec)
       }
       return out
-    } catch {
-      return { ok: false, error: 'execution service unavailable' }
+    } catch (err) {
+      this.ctx.log('omni-trader', `place(${row.asset}) threw: ${err instanceof Error ? err.message : String(err)}`)
+      return { ok: false, error: `execution service unavailable: ${err instanceof Error ? err.message : String(err)}` }
     }
   }
 }

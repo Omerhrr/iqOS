@@ -29,6 +29,7 @@ import { strategyToMsl, MSL_CONVERTIBLE } from '../strategies/tomsl'
 import { setBudget, clearBudget, BudgetError } from '../lib/budget'
 import { labPrepare, labDir, type LabCache } from './fuzzlab-lab'
 import { listRegistry } from './registry'
+import { chartDirs, chartMsl, chartGrid, trUnit, type ChartKind } from './fuzzlab-chart'
 
 // ---------------------------------------------------------------- math helpers
 export function wilsonLowZ(wins: number, n: number, z: number): number | null {
@@ -55,8 +56,8 @@ export function normInv(p: number): number {
 }
 
 // ---------------------------------------------------------------- components (one indicator idea with fixed parameters)
-export type FuzzFamily = 'macross' | 'pricema' | 'rsi' | 'stoch' | 'bb' | 'macd' | 'fractal' | 'roc' | 'zscore' | 'adx' | 'supertrend' | 'psar' | 'stochrsi' | 'smi' | 'lab'
-export const ALL_FAMILIES: FuzzFamily[] = ['macross', 'pricema', 'rsi', 'stoch', 'bb', 'macd', 'fractal', 'roc', 'zscore', 'adx', 'supertrend', 'psar', 'stochrsi', 'smi']
+export type FuzzFamily = 'macross' | 'pricema' | 'rsi' | 'stoch' | 'bb' | 'macd' | 'fractal' | 'roc' | 'zscore' | 'adx' | 'supertrend' | 'psar' | 'stochrsi' | 'smi' | 'chart' | 'lab'
+export const ALL_FAMILIES: FuzzFamily[] = ['macross', 'pricema', 'rsi', 'stoch', 'bb', 'macd', 'fractal', 'roc', 'zscore', 'adx', 'supertrend', 'psar', 'stochrsi', 'smi', 'chart']
 /** what the UI lists: every indicator family the lab can search, with the idea it tests */
 export const FAMILY_CATALOG: { id: FuzzFamily; label: string; group: string; desc: string }[] = [
   { id: 'macross', label: 'MA cross', group: 'Trend', desc: 'fast/slow moving-average cross - 22 MA types (SMA, EMA, WMA, SMMA/RMA, WWMA, DEMA, TEMA, HMA, ZLEMA, TRIMA, T3, JMA, KAMA, FRAMA, VIDYA, VAR, VWMA, LSMA, TSF, ALMA, SWMA, SINWMA), many period pairs' },
@@ -72,6 +73,7 @@ export const FAMILY_CATALOG: { id: FuzzFamily; label: string; group: string; des
   { id: 'bb', label: 'Bollinger', group: 'Volatility / reversion', desc: 'close re-enters or breaks the bands (4 periods x 3 widths)' },
   { id: 'zscore', label: 'Z-score reversion', group: 'Volatility / reversion', desc: 'price z-score returns inside +-z (mean reversion)' },
   { id: 'supertrend', label: 'Supertrend flip', group: 'Trend', desc: 'Supertrend changes direction (7/10/14 periods x 2/3/4 multiplier)' },
+  { id: 'chart', label: 'Chart types', group: 'Chart types', desc: 'the chart itself as the signal: Heikin Ashi colour flips / runs, Renko bricks, Range bars, Line Break, Kagi reversals, Point & Figure columns - each with brick / box / reversal sizes as multiples of the pair\'s ATR, follow and fade (a chart-type signal is always the TRIGGER, never a follower)' },
   { id: 'fractal', label: 'Williams fractal', group: 'Structure', desc: 'confirmed fractal reversal or break of the last fractal level' },
 ]
 /** every Indicator Lab indicator (built-in registry + custom MSL indicators) the generic lab can try: id is `lab:<indicator id>` */
@@ -108,12 +110,14 @@ interface Ctx {
   rsiCache: Map<number, number[]>
   candles: Candle[]
   lab: LabCache
+  /** first evaluated bar (the replica's streak() memory starts there) */
+  warm: number
 }
-export function mkCtx(c: Candle[]): Ctx {
+export function mkCtx(c: Candle[], warm = 120): Ctx {
   return {
     n: c.length,
     open: c.map((x) => x.open), high: c.map((x) => x.high), low: c.map((x) => x.low), close: c.map((x) => x.close), volume: c.map((x) => x.volume), time: c.map((x) => x.time),
-    maCache: new Map(), rsiCache: new Map(), candles: c, lab: new Map(),
+    maCache: new Map(), rsiCache: new Map(), candles: c, lab: new Map(), warm,
   }
 }
 const maOf = (cx: Ctx, type: string, len: number): number[] => {
@@ -253,6 +257,10 @@ export function computeDir(cx: Ctx, comp: Component): Int8Array {
       }
       break
     }
+    case 'chart': {
+      dir.set(chartDirs(cx.candles, p.kind as ChartKind, p, cx.warm))
+      break
+    }
     case 'psar': {
       const sr = psarFn(cx.high, cx.low, Number(p.step), Number(p.max))
       for (let i = 1; i < n; i++) {
@@ -289,6 +297,8 @@ export function computeDir(cx: Ctx, comp: Component): Int8Array {
 export type FuzzFamilyId = FuzzFamily | `lab:${string}`
 export interface SpaceOpts {
   families: FuzzFamily[]
+  /** the pair's average true range - brick / box sizes of the chart-type family are multiples of it (family skipped without it) */
+  unit?: number
   /** thin the grid (1 = full, 2 = every 2nd value ...) */
   thin?: number
 }
@@ -316,6 +326,7 @@ export function generateComponents(o: SpaceOpts): Component[] {
       if (fam === 'psar') for (const step of [0.01, 0.02, 0.03]) for (const max of [0.1, 0.2]) add(fam, `PSAR ${step},${max} flip`, { step, max }, mode)
       if (fam === 'stochrsi') for (const rsiLen of [7, 14]) for (const stochLen of [7, 14]) for (const os of [20, 30]) add(fam, `StochRSI ${rsiLen},${stochLen} cross <${os}/>${100 - os}`, { rsiLen, stochLen, os }, mode)
       if (fam === 'smi') for (const len of pick([5, 10, 14])) for (const zone of [20, 40]) add(fam, `SMI ${len} cross beyond +-${zone}`, { len, zone }, mode)
+      if (fam === 'chart' && o.unit) for (const g of chartGrid(o.unit, thin)) add(fam, g.label, { kind: g.kind, ...g.params }, mode)
       if (fam === 'fractal') for (const len of [2, 3, 4]) for (const how of ['reversal', 'break']) add(fam, `Fractal ${len} ${how}`, { len, how }, mode)
     }
   }
@@ -570,6 +581,12 @@ export function mslEvent(comp: Component, off: number): { call: string; put: str
       put = `${m}.smi[-${1 + off}] < ${m}.signal[-${1 + off}] and ${m}.smi[-${2 + off}] >= ${m}.signal[-${2 + off}] and ${m}.smi[-${1 + off}] > ${zn}`
       break
     }
+    case 'chart': {
+      if (off !== 0) break // no look-back form: never a follower
+      const m = chartMsl(p.kind as ChartKind, p, 'ct', true)
+      call = m.call; put = m.put
+      break
+    }
     case 'fractal': {
       // only the reversal form has a compact closed expression; 'break' needs the running last-fractal level (not exportable as one line)
       const L = Number(p.len), j = L + off // the pivot bar is L bars before the signal bar
@@ -598,9 +615,11 @@ export function exportMsl(setup: SetupDef, title: string, barMinutes = 1): strin
   }
   const callTerms = [`(${ev0.call})`, ...rest.map((c) => `(${within(c, 'call')})`)]
   const putTerms = [`(${ev0.put})`, ...rest.map((c) => `(${within(c, 'put')})`)]
+  const pre = first.family === 'chart' ? (() => { const m = chartMsl(first.params.kind as ChartKind, first.params, 'ct', true); return [...m.configs, ...m.lets] })() : []
   return [
     `# Fuzz Lab setup: ${title}`,
     `# expiry ${setup.expiryBars} bar(s) = ${setup.expiryBars * barMinutes} min (set by the expiry line below)`,
+    ...pre,
     `call when ${callTerms.join(' and ')}`,
     `put when ${putTerms.join(' and ')}`,
     'confidence = 60',
@@ -645,7 +664,8 @@ export async function runFuzz(
 
   const cx = mkCtx(candles)
   const lo = opt.warmup, hi = n - maxE, split = lo + Math.floor((hi - lo) * opt.trainFrac)
-  const comps = generateComponents({ families, thin: o.thin })
+  cx.warm = opt.warmup
+  const comps = generateComponents({ families, thin: o.thin, unit: families.includes('chart') ? trUnit(candles) : undefined })
   const labSkipped: { id: string; name: string; why: string }[] = []
   for (let li = 0; li < labIds.length; li++) {
     if (cancelled()) return empty('cancelled')
@@ -687,12 +707,12 @@ export async function runFuzz(
   const seeds = [...bestPerComp.values()].sort((a, b) => b.low - a.low).slice(0, opt.comboFrom).map((c) => c.def.parts[0])
   const comboDefs: { parts: Component[]; w: number }[] = []
   for (const a of seeds) for (const b of seeds) {
-    if (a.id === b.id) continue
+    if (a.id === b.id || b.family === 'chart') continue // a chart-type signal can only be the trigger (its MSL form has no look-back)
     for (const w of opt.comboWindows) comboDefs.push({ parts: [a, b], w })
   }
   const tri = seeds.slice(0, 8)
   for (const a of tri) for (const b of tri) for (const c of tri) {
-    if (a.id === b.id || a.id === c.id || b.id >= c.id) continue
+    if (a.id === b.id || a.id === c.id || b.id >= c.id || b.family === 'chart' || c.family === 'chart') continue
     for (const w of opt.comboWindows) comboDefs.push({ parts: [a, b, c], w })
   }
   // spread the cap evenly instead of cutting the tail
@@ -886,7 +906,7 @@ export async function runFuzz(
 
 /** native vs MSL for ONE setup (every fire, same window) - the proof the exported script trades what the search measured */
 export function verifyWithMsl(candles: Candle[], def: SetupDef, warmup = 120, barMinutes = 1, script?: string): { mslTrades: number; nativeTrades: number; mslWins: number; nativeWins: number; match: boolean; error?: string } {
-  const cx = mkCtx(candles)
+  const cx = mkCtx(candles, warmup)
   const dir = combineDir(def.parts.map((p) => ({ dir: computeDir(cx, p) })), def.window)
   const e = def.expiryBars
   let nt = 0, nw = 0

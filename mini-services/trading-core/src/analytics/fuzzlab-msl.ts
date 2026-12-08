@@ -5,6 +5,7 @@
 // (fuzzlab-tune.buildTunedScript) and checks the script against the native search (same trades, same wins).
 import type { Component, SetupDef } from './fuzzlab'
 import { MA_FUZZ_TYPES } from './fuzzlab'
+import { chartMsl, type ChartKind } from './fuzzlab-chart'
 
 const cap = (s: string) => s.charAt(0).toUpperCase() + s.slice(1)
 const TAGS = ['a', 'b', 'c']
@@ -17,7 +18,7 @@ function rangeFor(key: string, v: number): [number, number] {
   return [Math.round(v * 0.4 * 1000) / 1000, Math.round(v * 2.5 * 1000) / 1000]
 }
 
-interface PartOut { inputs: string[]; lets: string[]; call: string; put: string }
+interface PartOut { inputs: string[]; lets: string[]; call: string; put: string; configs?: string[] }
 
 /** the component's CALL / PUT event on the bar `off` bars before the latest closed bar. `off` is 0 (the trigger) or the loop variable name (a follower looking back). */
 export function part(comp: Component, tag: string, off: 0 | string): PartOut {
@@ -130,6 +131,15 @@ export function part(comp: Component, tag: string, off: 0 | string): PartOut {
       put = `${S(`${tag}_Si`, 1)} < ${S(`${tag}_Sg`, 1)} and ${S(`${tag}_Si`, 2)} >= ${S(`${tag}_Sg`, 2)} and ${S(`${tag}_Si`, 1)} > ${zn}`
       break
     }
+    case 'chart': {
+      if (off !== 0) break // a chart-type signal is only ever the trigger
+      const fmt = (x: number) => (Number.isInteger(x) ? x : Number(x.toPrecision(6)))
+      const m = chartMsl(comp.params.kind as ChartKind, p, tag, false, (key, v, lo, hi, label) => {
+        inputs.push(`input ${name(key)} = ${fmt(v)} min ${fmt(lo)} max ${fmt(hi)} "${label}"`)
+        return name(key)
+      })
+      return { inputs, lets: m.lets, call: m.call, put: m.put, configs: m.configs }
+    }
     case 'fractal': {
       // the fractal rule is expanded bar by bar, so its length is part of the script's structure (fixed at the tuned value)
       const L = Number(p.len)
@@ -176,7 +186,7 @@ export function buildStructuredMsl(def: SetupDef, title: string, barMinutes: num
   def.parts.forEach((c, i) => {
     const t = TAGS[i], o = outs[i]
     body.push(`# ---- ${i === 0 ? 'TRIGGER' : `FOLLOWER ${t.toUpperCase()} (must have fired within \`within\` bars)`}: ${c.label.replace(' (fade)', '')}`)
-    body.push(...o.lets)
+    body.push(...(o.configs ?? []), ...o.lets)
     if (i === 0) {
       body.push(`let ${t}RawCall = ${o.call}`, `let ${t}RawPut = ${o.put}`)
     } else {
