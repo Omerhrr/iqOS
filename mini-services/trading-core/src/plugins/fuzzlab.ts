@@ -20,7 +20,7 @@ function saveLast(st: unknown): void {
 }
 function loadLast(): unknown | null { try { return JSON.parse(readFileSync(LAST_PATH, 'utf8')) } catch { return null } }
 import { MSL_CONVERTIBLE } from '../strategies/tomsl'
-import { runFuzz, runMslFuzz, runStrategyFuzz, ALL_FAMILIES, FAMILY_CATALOG, labCatalog, type FuzzResult, type MslFuzzResult, type FuzzFamily, type FuzzFamilyId } from '../analytics/fuzzlab'
+import { runFuzz, runMslFuzz, runStrategyFuzz, ALL_FAMILIES, FAMILY_CATALOG, labCatalog, candleCatalog, type FuzzResult, type MslFuzzResult, type FuzzFamily, type FuzzFamilyId } from '../analytics/fuzzlab'
 import { STRATEGIES } from '../strategies/builtin'
 import type { MarketDataService } from './market-data'
 
@@ -103,7 +103,7 @@ export class FuzzLabService {
   /** what the UI can offer: the indicator families the lab searches and the Strategy Lab strategies whose params it can sweep */
   catalog() {
     return {
-      families: [...FAMILY_CATALOG, ...labCatalog()],
+      families: [...FAMILY_CATALOG, ...candleCatalog(), ...labCatalog()],
       chartKinds: CHART_KINDS,
       strategies: STRATEGIES.map((x) => ({
         id: x.id, name: x.name, description: x.description,
@@ -145,7 +145,7 @@ export class FuzzLabService {
       .map((x) => Math.round(Number(x))).filter((x) => Number.isFinite(x) && x >= 1 && x <= 60).slice(0, 10)
     if (!expiryBars.length) return { ok: false, error: 'expiryBars must hold whole numbers between 1 and 60' }
     const payout = Number.isFinite(Number(o.payout)) && Number(o.payout) > 0 && Number(o.payout) <= 2 ? Number(o.payout) : 0.85
-    const labOk = new Set(labCatalog().map((x) => x.id))
+    const labOk = new Set([...labCatalog(), ...candleCatalog()].map((x) => x.id))
     const families = (Array.isArray(o.families) && (o.families.length || (Array.isArray(o.chartKinds) && o.chartKinds.length)) ? o.families : ALL_FAMILIES).filter((f): f is FuzzFamilyId => (ALL_FAMILIES as string[]).includes(f) || labOk.has(f))
     const kindOk = new Set(CHART_KINDS.map((k) => k.id as string))
     const chartKinds = (Array.isArray(o.chartKinds) ? o.chartKinds : []).map(String).filter((k) => kindOk.has(k))

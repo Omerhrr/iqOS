@@ -28,6 +28,7 @@ export type { ComboReport } from './fuzzlab-combo'
 import { strategyToMsl, MSL_CONVERTIBLE } from '../strategies/tomsl'
 import { setBudget, clearBudget, BudgetError } from '../lib/budget'
 import { labPrepare, labDir, labMslCore, type LabCache } from './fuzzlab-lab'
+import { candlePatternDirs, CANDLE_ONLY_NAMES } from './patterns'
 import { listRegistry } from './registry'
 import { chartDirs, chartMsl, chartGrid, trUnit, type ChartKind } from './fuzzlab-chart'
 
@@ -56,7 +57,7 @@ export function normInv(p: number): number {
 }
 
 // ---------------------------------------------------------------- components (one indicator idea with fixed parameters)
-export type FuzzFamily = 'macross' | 'pricema' | 'rsi' | 'stoch' | 'bb' | 'macd' | 'fractal' | 'roc' | 'zscore' | 'adx' | 'supertrend' | 'psar' | 'stochrsi' | 'smi' | 'chart' | 'lab'
+export type FuzzFamily = 'macross' | 'pricema' | 'rsi' | 'stoch' | 'bb' | 'macd' | 'fractal' | 'roc' | 'zscore' | 'adx' | 'supertrend' | 'psar' | 'stochrsi' | 'smi' | 'chart' | 'lab' | 'candle'
 export const ALL_FAMILIES: FuzzFamily[] = ['macross', 'pricema', 'rsi', 'stoch', 'bb', 'macd', 'fractal', 'roc', 'zscore', 'adx', 'supertrend', 'psar', 'stochrsi', 'smi', 'chart']
 /** what the UI lists: every indicator family the lab can search, with the idea it tests */
 export const FAMILY_CATALOG: { id: FuzzFamily; label: string; group: string; desc: string }[] = [
@@ -84,6 +85,13 @@ export function labCatalog(): { id: string; label: string; group: string; desc: 
     desc: `${d.description}${natives.has(d.id) ? ' [generic rules; the dedicated family above is tuned for it]' : ''}`,
   }))
 }
+/** every candlestick pattern of the app's pattern list (analytics/patterns.ts) as its own entry: id is `candle:<pattern name>`; `candle:*` runs them all */
+export function candleCatalog(): { id: string; label: string; group: string; desc: string }[] {
+  return [
+    { id: 'candle:*', label: 'All candle patterns', group: 'Candle patterns', desc: 'every directional candlestick pattern below at once (follow and fade each)' },
+    ...CANDLE_ONLY_NAMES.map((n) => ({ id: `candle:${n}`, label: n, group: 'Candle patterns', desc: `${n}: bullish hit = call, bearish hit = put, read on the close of the pattern's last candle (same detector as the Patterns panel and MSL pat.*)` })),
+  ]
+}
 /** moving averages the lab crosses (aliases left out so identical lines are not counted as extra trials: lwma=wma, rma=smma, tma=trima, ama=kama) */
 export const MA_FUZZ_TYPES = ['sma', 'ema', 'wma', 'smma', 'wwma', 'dema', 'tema', 'hma', 'zlema', 'trima', 't3', 'jma', 'kama', 'frama', 'vidya', 'var', 'vwma', 'lsma', 'tsf', 'alma', 'swma', 'sinwma'] as const
 /** MA with no usable length (daily-anchored VWAP): only tried as "price crosses it", once */
@@ -110,6 +118,7 @@ interface Ctx {
   rsiCache: Map<number, number[]>
   candles: Candle[]
   lab: LabCache
+  pat?: Map<string, Int8Array>
   /** first evaluated bar (the replica's streak() memory starts there) */
   warm: number
 }
@@ -192,6 +201,12 @@ export function computeDir(cx: Ctx, comp: Component): Int8Array {
         if (m.macd[i] > m.signal[i] && m.macd[i - 1] <= m.signal[i - 1]) dir[i] = 1
         else if (m.macd[i] < m.signal[i] && m.macd[i - 1] >= m.signal[i - 1]) dir[i] = -1
       }
+      break
+    }
+    case 'candle': {
+      if (!cx.pat) cx.pat = candlePatternDirs(cx.candles)
+      const d = cx.pat.get(String(p.name))
+      if (d) dir.set(d)
       break
     }
     case 'lab': {
@@ -294,7 +309,7 @@ export function computeDir(cx: Ctx, comp: Component): Int8Array {
 }
 
 // ---------------------------------------------------------------- search space
-export type FuzzFamilyId = FuzzFamily | `lab:${string}`
+export type FuzzFamilyId = FuzzFamily | `lab:${string}` | `candle:${string}`
 export interface SpaceOpts {
   families: FuzzFamily[]
   /** the pair's average true range - brick / box sizes of the chart-type family are multiples of it (family skipped without it) */
@@ -589,6 +604,13 @@ export function mslEvent(comp: Component, off: number, tag = 'lb0'): { call: str
       call = m.call; put = m.put
       break
     }
+    case 'candle': {
+      // the app's own pattern list (pat.*): newest hit of the pattern sits `off` bars back, with the direction of that pattern
+      const L = `${off + 1}`
+      call = `pat.age("${p.name}", ${L}) == ${off} and pat.dir("${p.name}", ${L}) == 1`
+      put = `pat.age("${p.name}", ${L}) == ${off} and pat.dir("${p.name}", ${L}) == -1`
+      break
+    }
     case 'lab': {
       // generic Indicator Lab indicator: read through ind.builtin() (its `let` lines come from exportMsl, one per part)
       const m = labMslCore(p, tag, (n) => `-${n + off}`, (n) => `ohlc(-${n + off}).c`)
@@ -661,7 +683,9 @@ export async function runFuzz(
 ): Promise<FuzzResult> {
   const opt: FuzzOpts = { ...DEFAULT_FUZZ, ...o }
   const famAll: FuzzFamilyId[] = o.families?.length ? o.families : ALL_FAMILIES
-  const families = famAll.filter((f): f is FuzzFamily => !f.startsWith('lab:'))
+  const families = famAll.filter((f): f is FuzzFamily => !f.startsWith('lab:') && !f.startsWith('candle:'))
+  const candleSel = famAll.filter((f) => f.startsWith('candle:')).map((f) => f.slice(7))
+  const candleNames = candleSel.includes('*') ? CANDLE_ONLY_NAMES : CANDLE_ONLY_NAMES.filter((n) => candleSel.includes(n))
   const labIds = famAll.filter((f) => f.startsWith('lab:')).map((f) => f.slice(4))
   const n = candles.length
   const maxE = Math.max(...opt.expiryBars)
@@ -686,6 +710,17 @@ export async function runFuzz(
       const params = { ind: pr.id, vp: JSON.stringify(vp), rule: r.rule, rp: JSON.stringify(r.params) }
       const vtxt = Object.keys(vp).length ? ` (${Object.entries(vp).map(([k, v]) => `${k}=${v}`).join(', ')})` : ''
       comps.push({ id: `lab|${JSON.stringify(params)}|${mode}`, family: 'lab', label: `${pr.name}${vtxt}: ${r.label}${mode === 'fade' ? ' (fade)' : ''}`, params, mode })
+    }
+  }
+  if (candleNames.length) {
+    prog({ phase: 'reading candle patterns', done: 0, total: 1 }); await yieldNow()
+    cx.pat = candlePatternDirs(candles)
+    for (const nm of candleNames) {
+      const a = cx.pat.get(nm)
+      if (!a) continue
+      let fires = 0; for (let i = lo; i < hi; i++) if (a[i]) fires++
+      if (fires < opt.minTrainTrades) continue
+      for (const mode of ['follow', 'fade'] as const) comps.push({ id: `candle|${nm}|${mode}`, family: 'candle', label: `Candle pattern: ${nm}${mode === 'fade' ? ' (fade)' : ''}`, params: { name: nm }, mode })
     }
   }
   const dirs = new Map<string, Int8Array>()

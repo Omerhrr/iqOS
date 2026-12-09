@@ -833,3 +833,34 @@ export const CANDLE_PATTERN_NAMES: string[] = [
   // chart patterns (analytics/patternengine.ts) - emitted by detectPatterns() too, so every pattern surface and MSL's candle(name, dir) sees them
   ...CHART_PATTERN_NAMES,
 ]
+
+/** the candlestick patterns only (the named chart patterns / Elliott reads come from patternengine and need a long look-back) */
+export const CANDLE_ONLY_NAMES: string[] = CANDLE_PATTERN_NAMES.filter((n) => !CHART_PATTERN_NAMES.includes(n))
+
+/**
+ * Per-bar read of every candlestick pattern, for backtesting: name -> +1 (bullish hit on that bar's close) / -1 (bearish) / 0.
+ * Same detectors and same noise floor as detectPatterns() with a look-back of 1 (the median range of the last 100 bars up to and including
+ * the bar), so it only ever uses bars up to i: no look-ahead. Neutral patterns (Doji, Spinning Top ...) carry no direction and stay 0.
+ */
+export function candlePatternDirs(candles: Candle[], from = 12): Map<string, Int8Array> {
+  const n = candles.length
+  const out = new Map<string, Int8Array>()
+  const names = new Set(CANDLE_ONLY_NAMES)
+  const rg = candles.map(range)
+  for (let i = Math.max(12, from); i < n; i++) {
+    const sample = rg.slice(Math.max(0, i - NOISE_FLOOR_SAMPLE + 1), i + 1).sort((a, b) => a - b)
+    const mid = Math.floor(sample.length / 2)
+    const floor = (sample.length % 2 ? sample[mid] : (sample[mid - 1] + sample[mid]) / 2) * NOISE_FLOOR_MULT
+    if (rg[i] < floor) continue
+    const w = candles.slice(Math.max(0, i - 39), i + 1)
+    for (const fn of allDetectors()) {
+      let hit: PatternHit | null = null
+      try { hit = fn(w) } catch { continue }
+      if (!hit || !names.has(hit.name) || hit.direction === 'neutral') continue
+      let a = out.get(hit.name)
+      if (!a) out.set(hit.name, (a = new Int8Array(n)))
+      a[i] = hit.direction === 'bullish' ? 1 : -1
+    }
+  }
+  return out
+}

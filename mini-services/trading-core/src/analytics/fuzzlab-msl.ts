@@ -141,6 +141,10 @@ export function part(comp: Component, tag: string, off: 0 | string): PartOut {
       })
       return { inputs, lets: m.lets, call: m.call, put: m.put, configs: m.configs }
     }
+    case 'candle': {
+      const L = off === 0 ? '1' : `${off} + 1`, o = off === 0 ? '0' : String(off)
+      return { inputs, lets: [], call: `pat.age("${p.name}", ${L}) == ${o} and pat.dir("${p.name}", ${L}) == 1`, put: `pat.age("${p.name}", ${L}) == ${o} and pat.dir("${p.name}", ${L}) == -1` }
+    }
     case 'lab': {
       // generic Indicator Lab indicator: ind.builtin("<id>", <its params as inputs>) + the rule derived from its output shape
       const fmt = fmtN
