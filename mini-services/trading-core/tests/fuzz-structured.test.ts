@@ -39,8 +39,9 @@ describe('structured MSL export = the native search, family by family', () => {
       expect(v.error).toBeUndefined(); expect(v.mslTrades).toBe(v.nativeTrades); expect(v.mslWins).toBe(v.nativeWins)
     }
   })
-  it('generic lab parts and fractal-break are refused', () => {
-    expect(canStructure({ parts: [{ ...comps[0], family: 'lab' } as Component], window: 1, expiryBars: 1 })).toBe(false)
+  it('fractal-break is refused (generic lab parts now have a structured form)', () => {
+    expect(canStructure({ parts: [{ ...comps[0], family: 'lab' } as Component], window: 1, expiryBars: 1 })).toBe(true)
+    expect(canStructure({ parts: [{ ...comps[0], family: 'fractal', params: { len: 3, how: 'break' } } as Component], window: 1, expiryBars: 1 })).toBe(false)
   })
 })
 

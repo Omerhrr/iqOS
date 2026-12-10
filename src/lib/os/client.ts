@@ -6600,3 +6600,40 @@ export async function clearFuzz(): Promise<{ ok: boolean; wasRunning: boolean }>
 export async function cancelFuzz(): Promise<{ ok: boolean; cancelled: boolean }> {
   return osPost('/fuzz_cancel', {})
 }
+
+// ---------- Copy trading (kernel plugins/copytrade.ts) ----------
+export type CopyStakeKind = 'same' | 'mult' | 'fixed'
+export interface CopyFollower {
+  id: string
+  label: string
+  email: string
+  balanceMode: 'PRACTICE' | 'REAL'
+  stake: { kind: CopyStakeKind; value: number }
+  maxStake: number
+  enabled: boolean
+  createdAt: number
+  status: { running: boolean; connected: boolean; balance?: number; mode?: string }
+}
+export interface CopyLogRow { ts: number; masterOrderId: string; asset: string; direction: string; followerId: string; label: string; ok: boolean; amount: number; orderId?: string | number; error?: string; ms: number }
+export interface CopyTradeState { ok: boolean; master: boolean; followers: CopyFollower[]; log: CopyLogRow[]; stats: Record<string, { ok: number; failed: number }>; error?: string }
+export async function getCopyTrade(): Promise<CopyTradeState> {
+  return osGet('/copytrade')
+}
+export async function addCopyFollower(o: { label?: string; email: string; password: string; balanceMode: 'PRACTICE' | 'REAL'; stake: { kind: CopyStakeKind; value: number }; maxStake?: number }): Promise<{ ok: boolean; error?: string }> {
+  return osPost('/copytrade_add', o)
+}
+export async function updateCopyFollower(id: string, patch: { label?: string; stake?: { kind: CopyStakeKind; value: number }; maxStake?: number; enabled?: boolean }): Promise<{ ok: boolean; error?: string }> {
+  return osPost('/copytrade_update', { id, ...patch })
+}
+export async function setCopyFollowerBalance(id: string, mode: 'PRACTICE' | 'REAL'): Promise<{ ok: boolean; error?: string }> {
+  return osPost('/copytrade_balance', { id, mode })
+}
+export async function reconnectCopyFollower(id: string, password: string): Promise<{ ok: boolean; error?: string }> {
+  return osPost('/copytrade_reconnect', { id, password })
+}
+export async function removeCopyFollower(id: string): Promise<{ ok: boolean; error?: string }> {
+  return osPost('/copytrade_remove', { id })
+}
+export async function setCopyMaster(enabled: boolean): Promise<{ ok: boolean; error?: string }> {
+  return osPost('/copytrade_master', { enabled })
+}

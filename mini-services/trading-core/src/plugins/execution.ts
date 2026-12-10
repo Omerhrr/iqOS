@@ -719,26 +719,27 @@ export class ExecutionService {
         }
       }
       sentToBroker = true
+      const tradeBody = {
+        asset: symbol,
+        amount: req.amount,
+        direction: req.side === 'call' ? 'call' : 'put',
+        expiry_minutes: expiryMin,
+        ...(expiredEpoch !== undefined ? { expired_epoch: expiredEpoch } : {}),
+        // blitz is sub-minute - expiryMin would floor/round it to a whole
+        // minute and silently trade the wrong duration, so the sidecar
+        // reads expiry_seconds instead for blitz (see /trade's
+        // "options family" branch in iqair_sidecar.py)
+        ...(kind === 'blitz' ? { expiry_seconds: expirySec, profit_percent: blitzProfitPercent } : {}),
+        mode: instrumentType,
+        ...(kind === 'digital' ? { strike_offset_pct: req.strikeOffsetPct ?? 0 } : {}),
+        ...(isCfd ? { leverage: req.leverage ?? info?.leverage ?? 10, tp: req.tp, sl: req.sl } : {}),
+      }
       const res = await fetch(`${this.liveUrl()}/trade`, {
         method: 'POST',
         headers: { 'content-type': 'application/json' },
         // the HTTP route's watchdog is 85 s and the entry-timing wait already ate part of it: keep wait + fetch inside ~80 s so the caller gets a real answer, not a 504 with an order that may have landed
         signal: AbortSignal.timeout(Math.max(15_000, 80_000 - (Date.now() - placeStartedAt))), // digital resolve + server wait can legitimately take ~40s
-        body: JSON.stringify({
-          asset: symbol,
-          amount: req.amount,
-          direction: req.side === 'call' ? 'call' : 'put',
-          expiry_minutes: expiryMin,
-          ...(expiredEpoch !== undefined ? { expired_epoch: expiredEpoch } : {}),
-          // blitz is sub-minute - expiryMin would floor/round it to a whole
-          // minute and silently trade the wrong duration, so the sidecar
-          // reads expiry_seconds instead for blitz (see /trade's
-          // "options family" branch in iqair_sidecar.py)
-          ...(kind === 'blitz' ? { expiry_seconds: expirySec, profit_percent: blitzProfitPercent } : {}),
-          mode: instrumentType,
-          ...(kind === 'digital' ? { strike_offset_pct: req.strikeOffsetPct ?? 0 } : {}),
-          ...(isCfd ? { leverage: req.leverage ?? info?.leverage ?? 10, tp: req.tp, sl: req.sl } : {}),
-        }),
+        body: JSON.stringify(tradeBody),
       })
       const data = (await res.json().catch(() => ({ ok: false, error: `sidecar answered HTTP ${res.status} with an unreadable body - CHECK the IQ trades page before sending again (the order may have landed)` }))) as {
         ok: boolean
@@ -759,6 +760,8 @@ export class ExecutionService {
         return { ok: false, error: data.error ?? 'sidecar accepted the order but returned no order id - CHECK the IQ trades page before sending again (the order may have landed)' }
       }
       const orderId = String(data.order_id)
+      // COPY TRADING: repeat this exact order on every activated follower account (plugins/copytrade.ts). Fire and forget - it never delays or fails the master order.
+      try { this.ctx.use<{ mirror: (o: { body: Record<string, unknown>; masterOrderId: string; asset: string }) => void }>('copytrade').mirror({ body: tradeBody as Record<string, unknown>, masterOrderId: orderId, asset: req.asset }) } catch { /* copy trading not loaded */ }
       if (typeof data.timing?.rttMs === 'number') noteOrderRtt(data.timing.rttMs)
       // THE REROUTE BUG: the sidecar's /trade handler silently reroutes an
       // options-family order to whichever instrument family the account

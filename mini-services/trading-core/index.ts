@@ -86,6 +86,7 @@ import { computeMslIndicator, computeMslChartType, readMslIndicatorMeta } from '
 import { pvScanPlugin, PvScanService } from './src/plugins/pvscan'
 import { rangeMapPlugin, RangeMapService } from './src/plugins/rangemap'
 import { fuzzLabPlugin, FuzzLabService } from './src/plugins/fuzzlab'
+import { copyTradePlugin, CopyTradeService } from './src/plugins/copytrade'
 import { combineRegimeScripts } from './src/analytics/fuzzlab-regime-combine'
 import { strategyToMsl } from './src/strategies/tomsl'
 import { smtScanPlugin, SmtScanService } from './src/plugins/smtscan'
@@ -383,6 +384,7 @@ kernel.register(moodPlugin) // IQ Option traders mood recorder + ind.mood() in M
 kernel.register(pvScanPlugin)
 kernel.register(rangeMapPlugin)
 kernel.register(fuzzLabPlugin)
+kernel.register(copyTradePlugin) // copy trading: repeat every live order on the activated follower accounts
 kernel.register(smtScanPlugin)
 kernel.register(otcWatchPlugin)
 kernel.register(signalPlugin)
@@ -2614,6 +2616,17 @@ const httpServer = createServer(async (req, res) => {
       // POST /fuzz_start {mode:'builtin'|'msl'|'strategy', assets[] or scope+limit, tf, bars, expiryBars[], payout, families[], thin, top, script+trials+budgetSec (msl mode), strategyId+trials+budgetSec (strategy mode), utcOffsetHours}
       // starts a background search on archived candles (plugins/fuzzlab.ts, analytics/fuzzlab.ts). GET /fuzz returns progress and per-pair top setups, each with
       // train/holdout stats, a luck baseline and a ready-to-paste MSL script (builtin) or the input values (msl). POST /fuzz_cancel stops it.
+      // ---------- Copy trading (plugins/copytrade.ts) ----------
+      // GET /copytrade -> master switch, followers (never their passwords) with live status, last copies, per-follower counts.
+      // POST /copytrade_add {label,email,password,balanceMode,stake:{kind:'same'|'mult'|'fixed',value},maxStake} logs the account in once (password is not stored) - it stays INACTIVE until /copytrade_update {id, enabled:true}.
+      // POST /copytrade_update {id,label?,stake?,maxStake?,enabled?} | /copytrade_balance {id,mode} | /copytrade_reconnect {id,password} | /copytrade_remove {id} | /copytrade_master {enabled}
+      if (path === '/copytrade') {
+        try {
+          return json(200, { ok: true, ...(await kernel.context().use<CopyTradeService>('copytrade').status()) })
+        } catch (err) {
+          return json(400, { ok: false, error: String(err instanceof Error ? err.message : err) })
+        }
+      }
       if (path === '/fuzz_catalog') {
         try {
           return json(200, { ok: true, ...kernel.context().use<FuzzLabService>('fuzzlab').catalog() })
@@ -5996,6 +6009,20 @@ const httpServer = createServer(async (req, res) => {
         try {
           const out = kernel.context().use<FuzzLabService>('fuzzlab').begin(body as Record<string, never>)
           return json(out.ok ? 200 : 400, out)
+        } catch (err) {
+          return json(400, { ok: false, error: String(err instanceof Error ? err.message : err) })
+        }
+      }
+      if (path === '/copytrade_add' || path === '/copytrade_update' || path === '/copytrade_balance' || path === '/copytrade_reconnect' || path === '/copytrade_remove' || path === '/copytrade_master') {
+        try {
+          const ct = kernel.context().use<CopyTradeService>('copytrade')
+          if (path === '/copytrade_add') return json(200, await ct.add(body as never))
+          if (path === '/copytrade_update') return json(200, ct.update(String(body.id ?? ''), body as never))
+          if (path === '/copytrade_balance') return json(200, await ct.setBalanceMode(String(body.id ?? ''), String(body.mode ?? '')))
+          if (path === '/copytrade_reconnect') return json(200, await ct.reconnect(String(body.id ?? ''), String(body.password ?? '')))
+          if (path === '/copytrade_remove') return json(200, await ct.remove(String(body.id ?? '')))
+          ct.setMaster(body.enabled === true)
+          return json(200, { ok: true, master: body.enabled === true })
         } catch (err) {
           return json(400, { ok: false, error: String(err instanceof Error ? err.message : err) })
         }

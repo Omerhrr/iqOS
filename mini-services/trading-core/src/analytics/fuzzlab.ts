@@ -749,19 +749,32 @@ export async function runFuzz(
   // combination search: seed from the best single components (one per component, its best expiry)
   const bestPerComp = new Map<string, Cand>()
   for (const c of cands) if (c.def.parts.length === 1) { const id = c.def.parts[0].id; const b = bestPerComp.get(id); if (!b || c.low > b.low) bestPerComp.set(id, c) }
-  const seeds = [...bestPerComp.values()].sort((a, b) => b.low - a.low).slice(0, opt.comboFrom).map((c) => c.def.parts[0])
+  // a combination must join DIFFERENT indicators: seeds are taken round-robin over the sources (best of each first), so they are not 18 settings of one indicator
+  const srcKey = (c: Component) => (c.family === 'lab' ? `lab:${c.params.ind}` : c.family === 'candle' ? `candle:${c.params.name}` : c.family)
+  const diverse = (list: Cand[], n: number): Component[] => {
+    const by = new Map<string, Cand[]>()
+    for (const c of [...list].sort((a, b) => b.low - a.low)) { const k = srcKey(c.def.parts[0]); const a = by.get(k) ?? []; a.push(c); by.set(k, a) }
+    const out: Component[] = []
+    for (let round = 0; out.length < n; round++) {
+      let any = false
+      for (const a of [...by.values()].sort((x, y) => y[0].low - x[0].low)) { if (round < a.length && out.length < n) { out.push(a[round].def.parts[0]); any = true } }
+      if (!any) break
+    }
+    return out
+  }
+  const seeds = diverse([...bestPerComp.values()], opt.comboFrom)
   const searchMode = o.searchMode === 'singles' || o.searchMode === 'combos' ? o.searchMode : 'both'
   // optional: only these families may be a combination's TRIGGER (first part); followers can be any family
   const trigFam = new Set((o.triggerFamilies ?? []).map(String))
-  const trigSeeds = trigFam.size ? [...bestPerComp.values()].filter((c) => trigFam.has(c.def.parts[0].family)).sort((a, b) => b.low - a.low).slice(0, opt.comboFrom).map((c) => c.def.parts[0]) : seeds
+  const trigSeeds = trigFam.size ? diverse([...bestPerComp.values()].filter((c) => trigFam.has(c.def.parts[0].family)), opt.comboFrom) : seeds
   const comboDefs: { parts: Component[]; w: number }[] = []
   if (searchMode !== 'singles') for (const a of trigSeeds) for (const b of seeds) {
-    if (a.id === b.id || b.family === 'chart') continue // a chart-type signal can only be the trigger (its MSL form has no look-back)
+    if (a.id === b.id || srcKey(a) === srcKey(b) || b.family === 'chart') continue // a chart-type signal can only be the trigger (its MSL form has no look-back)
     for (const w of opt.comboWindows) comboDefs.push({ parts: [a, b], w })
   }
-  const tri = seeds.slice(0, 8)
+  const tri = diverse([...bestPerComp.values()], 8)
   if (searchMode !== 'singles') for (const a of trigSeeds.slice(0, 8)) for (const b of tri) for (const c of tri) {
-    if (a.id === b.id || a.id === c.id || b.id >= c.id || b.family === 'chart' || c.family === 'chart') continue
+    if (a.id === b.id || a.id === c.id || b.id >= c.id || srcKey(a) === srcKey(b) || srcKey(a) === srcKey(c) || srcKey(b) === srcKey(c) || b.family === 'chart' || c.family === 'chart') continue
     for (const w of opt.comboWindows) comboDefs.push({ parts: [a, b, c], w })
   }
   // spread the cap evenly instead of cutting the tail
@@ -783,7 +796,15 @@ export async function runFuzz(
   // carry the best K of the TRAIN ranking into the holdout
   cands.sort((a, b) => b.low - a.low || b.train.trades - a.train.trades)
   const K = Math.min(opt.keep, cands.length)
-  const carried = cands.slice(0, K)
+  // 'both': keep half the holdout slots for combinations, otherwise a single indicator (more trades, so a tighter lower bound) crowds every combination out
+  let carried = cands.slice(0, K)
+  if (searchMode === 'both') {
+    const multi = cands.filter((c) => c.def.parts.length > 1), single = cands.filter((c) => c.def.parts.length === 1)
+    const nm = Math.min(multi.length, Math.ceil(K / 2)), ns = Math.min(single.length, K - nm)
+    const rest = K - nm - ns
+    carried = [...multi.slice(0, nm + Math.max(0, rest)), ...single.slice(0, ns)].sort((a, b) => b.low - a.low || b.train.trades - a.train.trades)
+  }
+  const carriedCombos = carried.filter((c) => c.def.parts.length > 1).length
   const zDef = normInv(1 - 0.05 / Math.max(1, K))
   prog({ phase: 'holdout', done: 0, total: K })
   interface Scored { c: Cand; hold: Stat; folds: (number | null)[]; score: number; fullIdx: number[] }
@@ -948,7 +969,7 @@ export async function runFuzz(
   return {
     ok: true, regime, bars: n, trainBars: split - lo, holdoutBars: hi - split, trialsTrain, trialsHoldout: K, zDeflated: zDef, breakeven: be,
     components: comps.length, combos, top, labSkipped,
-    note: `Ranked on the first ${Math.round(opt.trainFrac * 100)}% of the history, then the best ${K} were scored on the unseen remainder with a lower bound widened for ${K} candidates (z=${zDef.toFixed(2)}). Archived history only; a setup that survives is a candidate to shadow-trade, not a promise.`,
+    note: `${combos} combinations of different indicators were tried (${cands.filter((c) => c.def.parts.length > 1).length} had enough training trades, ${carriedCombos} reached the holdout). Ranked on the first ${Math.round(opt.trainFrac * 100)}% of the history, then the best ${K} were scored on the unseen remainder with a lower bound widened for ${K} candidates (z=${zDef.toFixed(2)}). Archived history only; a setup that survives is a candidate to shadow-trade, not a promise.`,
   }
 }
 

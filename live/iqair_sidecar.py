@@ -22,6 +22,8 @@ switches to REAL unless you ask the sidecar to.
 import contextlib
 import json
 import os
+import re
+import subprocess
 import sys
 import threading
 import time
@@ -200,6 +202,150 @@ PRICE_WAIT = 2.0      # max lock wait for PRICE paths - polls must never block
 LOCK_WAIT_TIMEOUT = 15.0
 LOCK_STUCK_EXIT_SECS = 60.0
 _held_since = None  # ts when the current holder acquired _lock
+
+
+# ---------------------------------------------------------------------------
+# COPY TRADING: follower sessions.
+# One sidecar process holds exactly ONE IQ session (module-level client, the
+# iqair library's process-wide SSID slot), so every follower account gets its
+# OWN sidecar process: this same script, started with a private port and a
+# private session dir (its own saved ssid). The kernel talks to a follower at
+# http://<this host>:<follower port>, exactly like it talks to the master.
+# This process only supervises them (spawn / stop / forget / respawn); it never
+# sees or stores a follower's password - the kernel sends that straight to the
+# follower's own /connect once, and only the ssid is saved (like the master).
+# ---------------------------------------------------------------------------
+FOLLOWER_ROLE = os.environ.get("SIDECAR_FOLLOWER") == "1"
+_SESSION_ROOT = os.environ.get("SIDECAR_SESSION_DIR") or os.path.dirname(os.path.abspath(__file__))
+_FOLLOWERS_FILE = os.path.join(_SESSION_ROOT, "followers.json")
+_FOLLOWER_BASE_PORT = int(os.environ.get("SIDECAR_FOLLOWER_BASE_PORT", "47400"))
+_FID_RE = re.compile(r"^[a-z0-9_-]{1,40}$")
+_followers_lock = threading.Lock()
+_follower_procs = {}  # id -> subprocess.Popen
+
+
+def _followers_read():
+    try:
+        with open(_FOLLOWERS_FILE, "r", encoding="utf-8") as fh:
+            d = json.load(fh)
+        return d if isinstance(d, dict) else {}
+    except Exception:  # noqa: BLE001
+        return {}
+
+
+def _followers_write(d):
+    try:
+        os.makedirs(os.path.dirname(_FOLLOWERS_FILE), exist_ok=True)
+        tmp = _FOLLOWERS_FILE + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as fh:
+            json.dump(d, fh)
+        os.replace(tmp, _FOLLOWERS_FILE)
+    except Exception as exc:  # noqa: BLE001
+        print(f"[sidecar] followers file write failed: {exc}")
+
+
+def _follower_dir(fid):
+    return os.path.join(_SESSION_ROOT, "followers", fid)
+
+
+def _follower_alive(fid):
+    p = _follower_procs.get(fid)
+    return p is not None and p.poll() is None
+
+
+def _follower_health(port, timeout=1.5):
+    import urllib.request
+    try:
+        with urllib.request.urlopen(f"http://127.0.0.1:{port}/health", timeout=timeout) as r:
+            return r.status == 200
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def _follower_spawn(fid):
+    """start (or keep) the follower's sidecar process; returns its port"""
+    with _followers_lock:
+        reg = _followers_read()
+        ent = reg.get(fid) or {}
+        port = ent.get("port")
+        if not port:
+            used = {int(v.get("port", 0)) for v in reg.values() if isinstance(v, dict)}
+            port = _FOLLOWER_BASE_PORT
+            while port in used:
+                port += 1
+        reg[fid] = {"port": int(port), "run": True}
+        _followers_write(reg)
+        if not _follower_alive(fid):
+            os.makedirs(_follower_dir(fid), exist_ok=True)
+            env = dict(os.environ)
+            env.update({
+                "SIDECAR_FOLLOWER": "1",
+                "SIDECAR_HOST": "0.0.0.0",
+                "SIDECAR_PORT": str(port),
+                "SIDECAR_SESSION_DIR": _follower_dir(fid),
+            })
+            _follower_procs[fid] = subprocess.Popen([sys.executable, os.path.abspath(__file__)], env=env)
+            print(f"[sidecar] follower {fid}: started on port {port}")
+    # wait (outside the lock) until its HTTP server answers
+    for _ in range(40):
+        if _follower_health(port):
+            break
+        time.sleep(0.5)
+    return int(port)
+
+
+def _follower_stop(fid, keep_registered=True):
+    with _followers_lock:
+        p = _follower_procs.pop(fid, None)
+        if p is not None and p.poll() is None:
+            try:
+                p.terminate()
+                p.wait(timeout=5)
+            except Exception:  # noqa: BLE001
+                try:
+                    p.kill()
+                except Exception:  # noqa: BLE001
+                    pass
+        reg = _followers_read()
+        if fid in reg:
+            if keep_registered:
+                reg[fid]["run"] = False
+            else:
+                reg.pop(fid, None)
+            _followers_write(reg)
+
+
+def _follower_forget(fid):
+    """stop the process, drop it from the registry and delete its saved session"""
+    import shutil
+    _follower_stop(fid, keep_registered=False)
+    shutil.rmtree(_follower_dir(fid), ignore_errors=True)
+
+
+def _followers_listing():
+    reg = _followers_read()
+    out = []
+    for fid, ent in reg.items():
+        port = int((ent or {}).get("port", 0))
+        out.append({"id": fid, "port": port, "run": bool((ent or {}).get("run", True)), "alive": _follower_alive(fid)})
+    return out
+
+
+def _followers_supervisor():
+    """boot: start every follower that was running; then respawn any that died (watchdog exits, OOM ...)"""
+    first = True
+    while True:
+        try:
+            for fid, ent in list(_followers_read().items()):
+                if (ent or {}).get("run", True) and not _follower_alive(fid):
+                    if not first:
+                        print(f"[sidecar] follower {fid}: process gone, respawning")
+                    _follower_spawn(fid)
+        except Exception as exc:  # noqa: BLE001
+            print(f"[sidecar] follower supervisor error: {exc}")
+        first = False
+        time.sleep(15)
+
 
 
 class SidecarBusy(Exception):
@@ -1775,6 +1921,9 @@ class Handler(BaseHTTPRequestHandler):
         path, _, query = self.path.partition("?")
         params = dict(p.split("=", 1) for p in query.split("&") if "=" in p)
 
+        if path == "/followers" and not FOLLOWER_ROLE:
+            return self._send(_ok({"followers": _followers_listing()}))
+
         if path == "/health":
             connected = _client is not None
             # the honest session view: flag + the liveness bookkeeping the
@@ -2077,6 +2226,23 @@ class Handler(BaseHTTPRequestHandler):
                 # FIRST trade already takes the fast path (connect replies now)
                 threading.Thread(target=_seed_ids_from_init, daemon=True).start()
                 return self._send(_ok({"connected": True, "balance_mode": mode}))
+            except Exception as exc:  # noqa: BLE001
+                return self._send(_err(exc), 500)
+
+        if path in ("/follower_spawn", "/follower_stop", "/follower_forget"):
+            if FOLLOWER_ROLE:
+                return self._send(_err("a follower process does not manage other followers"), 400)
+            fid = str(body.get("id") or "").strip().lower()
+            if not _FID_RE.match(fid):
+                return self._send(_err("follower id must be 1-40 chars of a-z 0-9 _ -"), 400)
+            try:
+                if path == "/follower_spawn":
+                    return self._send(_ok({"id": fid, "port": _follower_spawn(fid)}))
+                if path == "/follower_stop":
+                    _follower_stop(fid)
+                    return self._send(_ok({"id": fid, "stopped": True}))
+                _follower_forget(fid)
+                return self._send(_ok({"id": fid, "forgotten": True}))
             except Exception as exc:  # noqa: BLE001
                 return self._send(_err(exc), 500)
 
@@ -2454,4 +2620,6 @@ if __name__ == "__main__":
     # client back BEFORE anyone asks - kernel boot-restore / adopt will find a
     # connected sidecar and the operator never re-enters credentials
     threading.Thread(target=_try_resume_session, daemon=True).start()
+    if not FOLLOWER_ROLE:
+        threading.Thread(target=_followers_supervisor, daemon=True).start()
     Server((HOST, PORT), Handler).serve_forever()
