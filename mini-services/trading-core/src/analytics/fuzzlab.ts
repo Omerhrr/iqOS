@@ -833,6 +833,17 @@ export async function runFuzz(
       for (const w of [1, 3]) comboDefs.push({ parts: [a, f], w })
     }
   }
+  // too few different-indicator pairs (e.g. only one indicator picked): also pair different SETTINGS of the same indicator, so a search never ends empty
+  if (searchMode !== 'singles' && comboDefs.length < 300) {
+    const pool = [...bestPerComp.values()].sort((a, b) => b.low - a.low).map((c) => c.def.parts[0]).filter((c) => !isFilter(c)).slice(0, 40)
+    for (const a of pool) {
+      if (trigFam.size && !trigFam.has(a.family)) continue
+      for (const b of pool) {
+        if (a.id === b.id || srcKey(a) !== srcKey(b) || b.family === 'chart') continue
+        for (const w of opt.comboWindows) comboDefs.push({ parts: [a, b], w })
+      }
+    }
+  }
   // spread the cap evenly instead of cutting the tail
   const stride = Math.max(1, Math.ceil(comboDefs.length / opt.maxCombos))
   const chosen = comboDefs.filter((_, i) => i % stride === 0).slice(0, opt.maxCombos)
@@ -901,8 +912,9 @@ export async function runFuzz(
       cands.push({ def: { ...b.def, gate: g }, dir: gd, train: st, low: wilsonLowZ(st.wins, st.trades, 1.96) ?? -1 })
     }
   }
+  const nSingles = cands.filter((c) => c.def.parts.length === 1).length
   if (searchMode === 'combos') for (let i = cands.length - 1; i >= 0; i--) if (cands[i].def.parts.length < 2) cands.splice(i, 1)
-  if (!cands.length) return empty(searchMode === 'combos' ? 'no combination produced enough trades on the training slice - pick more indicators, allow more trigger families, or use a longer history' : 'no setup produced enough trades on the training slice - try a longer history or a lower timeframe')
+  if (!cands.length) return empty(searchMode === 'combos' ? `no combination produced enough trades on the training slice (${comps.length} indicator settings tried, ${nSingles} had enough training trades on their own, ${combos} pairs built) - pick more indicators, allow more trigger families, or use a longer history` : 'no setup produced enough trades on the training slice - try a longer history or a lower timeframe')
 
   // carry the best K of the TRAIN ranking into the holdout
   cands.sort((a, b) => b.low - a.low || b.train.trades - a.train.trades)

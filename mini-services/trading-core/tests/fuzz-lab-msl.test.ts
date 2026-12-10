@@ -186,3 +186,12 @@ describe('evolution + gates end to end', () => {
     console.log('top', res.top.length, 'gated', gated, '3+ parts', big, 'note', String(res.note).slice(0, 200))
   }, 300_000)
 })
+
+describe('combos-only with a single indicator family', () => {
+  it('still finds combinations (different settings of the same indicator)', async () => {
+    const c = series(3000, 5)
+    const r: any = await runFuzz(c, { families: ['rsi'] as any, searchMode: 'combos', expiryBars: [1, 2, 3], verify: false } as any)
+    expect(r.ok).toBe(true)
+    expect(r.top.every((t: any) => t.parts.length > 1)).toBe(true)
+  }, 120_000)
+})
