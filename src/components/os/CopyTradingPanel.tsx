@@ -10,7 +10,7 @@ import { addCopyFollower, getCopyTrade, reconnectCopyFollower, removeCopyFollowe
 
 interface Props { onError?: (msg: string) => void }
 
-const POLL_MS = 4000
+const POLL_MS = 6000
 const STAKE_KINDS: { id: CopyStakeKind; label: string; hint: string }[] = [
   { id: 'same', label: 'same as mine', hint: 'stakes exactly what my trade stakes' },
   { id: 'mult', label: 'multiplier', hint: 'my stake x value (0.5 = half, 2 = double)' },
@@ -73,6 +73,11 @@ export default function CopyTradingPanel({ onError }: Props) {
         </button>
       </div>
       {st?.master && activeCount === 0 && <div className="rounded border border-amber-500/30 bg-amber-500/10 p-1.5 text-[10px] text-amber-200">Master switch is on but no account is activated, so nothing is copied.</div>}
+      {st?.lastOrder && (
+        <div className={`rounded border p-1.5 text-[10px] ${st.lastOrder.result.startsWith('NOT') ? 'border-amber-500/30 bg-amber-500/10 text-amber-200' : 'border-[#1c2739] bg-[#0a101b] text-[#9fb0cc]'}`}>
+          My last live order: {st.lastOrder.asset} {st.lastOrder.direction} at {new Date(st.lastOrder.ts * 1000).toLocaleTimeString()} - {st.lastOrder.result}
+        </div>
+      )}
       {msg && <div className="rounded border border-[#2a3750] bg-[#0a101b] p-1.5 text-[10px] text-[#cbd5e6]">{msg}</div>}
 
       <div className="rounded border border-[#1c2739] bg-[#0a101b] p-2">

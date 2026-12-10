@@ -65,6 +65,8 @@ export class CopyTradeService {
   private followers: Follower[] = []
   private log: CopyLogRow[] = []
   private statusCache = new Map<string, { at: number; v: FollowerStatus }>()
+  /** what happened to the most recent live order of the master: copied to N accounts, or why it was not */
+  private lastOrder: LastOrder | null = null
 
   start(ctx: KernelContext): void {
     this.ctx = ctx
@@ -100,21 +102,35 @@ export class CopyTradeService {
     const res = await fetch(`${this.masterUrl()}${path}`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body), signal: AbortSignal.timeout(timeoutMs) })
     return (await res.json().catch(() => ({ ok: false, error: `sidecar answered HTTP ${res.status}` }))) as Record<string, unknown>
   }
-  private async portOf(id: string): Promise<number | null> {
+  private portCache = new Map<string, number>()
+  private portCacheAt = 0
+  /** ports of the follower processes. Cached: every status poll and every copy used to ask the master sidecar first, which added a round trip to each copy */
+  private async portOf(id: string, fresh = false): Promise<number | null> {
+    if (!fresh && this.portCache.has(id) && Date.now() - this.portCacheAt < 60_000) return this.portCache.get(id)!
     try {
       const res = await fetch(`${this.masterUrl()}/followers`, { signal: AbortSignal.timeout(5000) })
       const j = (await res.json()) as { followers?: { id: string; port: number }[] }
-      const list = j.followers ?? []
-      return list.find((f) => f.id === id)?.port ?? null
+      this.portCache = new Map((j.followers ?? []).map((f) => [f.id, f.port] as [string, number]))
+      this.portCacheAt = Date.now()
+      return this.portCache.get(id) ?? null
     } catch { return null }
   }
   private async followerCall(f: Follower, path: string, body?: unknown, timeoutMs = 20_000): Promise<Record<string, unknown>> {
+    const call = async (port: number) => {
+      const res = await fetch(`${this.followerUrl(port)}${path}`, body === undefined
+        ? { signal: AbortSignal.timeout(timeoutMs) }
+        : { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body), signal: AbortSignal.timeout(timeoutMs) })
+      return (await res.json().catch(() => ({ ok: false, error: `follower answered HTTP ${res.status}` }))) as Record<string, unknown>
+    }
     const port = await this.portOf(f.id)
     if (!port) return { ok: false, error: 'follower process is not running (the master sidecar restarts it automatically; give it a few seconds)' }
-    const res = await fetch(`${this.followerUrl(port)}${path}`, body === undefined
-      ? { signal: AbortSignal.timeout(timeoutMs) }
-      : { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body), signal: AbortSignal.timeout(timeoutMs) })
-    return (await res.json().catch(() => ({ ok: false, error: `follower answered HTTP ${res.status}` }))) as Record<string, unknown>
+    try { return await call(port) } catch (e) {
+      // the process may have been restarted on another port: ask again once (only for calls that never reached it)
+      if ((e as Error).name === 'TimeoutError' || (e as Error).name === 'AbortError') throw e
+      const p2 = await this.portOf(f.id, true)
+      if (!p2 || p2 === port) throw e
+      return call(p2)
+    }
   }
 
   // ---------- management ----------
@@ -131,6 +147,7 @@ export class CopyTradeService {
     const f: Follower = { id, label: (o.label || email.split('@')[0]).trim().slice(0, 40), email, balanceMode: mode, stake, maxStake: Math.max(0, Number(o.maxStake) || 0), enabled: false, createdAt: Date.now() }
     try {
       const sp = await this.masterPost('/follower_spawn', { id })
+      this.portCacheAt = 0
       if (sp.ok === false) return { ok: false, error: String(sp.error ?? 'the sidecar could not start a follower session') }
       const login = await this.followerCall(f, '/connect', { email, password, balance_mode: mode }, 75_000)
       if (login.ok === false) {
@@ -185,6 +202,7 @@ export class CopyTradeService {
     if (!password) return { ok: false, error: 'enter the password' }
     try {
       await this.masterPost('/follower_spawn', { id })
+      this.portCacheAt = 0
       const r = await this.followerCall(f, '/connect', { email: f.email, password, balance_mode: f.balanceMode }, 75_000)
       if (r.ok === false) return { ok: false, error: `login failed: ${String(r.error ?? 'not accepted')}` }
       this.statusCache.delete(id)
@@ -205,24 +223,37 @@ export class CopyTradeService {
   setMaster(on: boolean): void { this.master = !!on; this.save() }
 
   // ---------- status ----------
-  async status(): Promise<{ master: boolean; followers: (Follower & { status: FollowerStatus })[]; log: CopyLogRow[]; stats: Record<string, { ok: number; failed: number }> }> {
+  private statusInflight: Promise<ReturnType<CopyTradeService['buildStatus']> extends Promise<infer R> ? R : never> | null = null
+  async status() {
+    // several panels / polls at once share one computation (each used to fan out its own health + balance calls)
+    if (!this.statusInflight) this.statusInflight = this.buildStatus().finally(() => { this.statusInflight = null })
+    return this.statusInflight
+  }
+  private async buildStatus(): Promise<{ master: boolean; lastOrder: LastOrder | null; followers: (Follower & { status: FollowerStatus })[]; log: CopyLogRow[]; stats: Record<string, { ok: number; failed: number }> }> {
     const rows = await Promise.all(this.followers.map(async (f) => ({ ...f, status: await this.statusOf(f) })))
     const stats: Record<string, { ok: number; failed: number }> = {}
     for (const r of this.log) { const s = (stats[r.followerId] ??= { ok: 0, failed: 0 }); if (r.ok) s.ok++; else s.failed++ }
-    return { master: this.master, followers: rows, log: this.log.slice(-100).reverse(), stats }
+    return { master: this.master, lastOrder: this.lastOrder, followers: rows, log: this.log.slice(-100).reverse(), stats }
   }
 
+  private balanceCache = new Map<string, { at: number; balance?: number; mode?: string }>()
   private async statusOf(f: Follower): Promise<FollowerStatus> {
     const hit = this.statusCache.get(f.id)
     if (hit && Date.now() - hit.at < 8000) return hit.v
     let v: FollowerStatus = { running: false, connected: false }
     try {
-      const h = (await this.followerCall(f, '/health', undefined, 4000)) as { ok?: boolean; connected?: boolean }
+      const h = (await this.followerCall(f, '/health', undefined, 3000)) as { ok?: boolean; connected?: boolean }
       if (h && h.ok !== false) {
         v = { running: true, connected: h.connected === true }
         if (v.connected) {
-          const b = (await this.followerCall(f, '/balance', undefined, 5000).catch(() => ({}))) as { amount?: number; mode?: string }
-          if (typeof b.amount === 'number') { v.balance = b.amount; v.mode = b.mode }
+          // the balance changes slowly and its sidecar call takes the broker lock: refresh it at most every 30 s
+          let bc = this.balanceCache.get(f.id)
+          if (!bc || Date.now() - bc.at > 30_000) {
+            const b = (await this.followerCall(f, '/balance', undefined, 4000).catch(() => ({}))) as { amount?: number; mode?: string }
+            bc = { at: Date.now(), balance: typeof b.amount === 'number' ? b.amount : bc?.balance, mode: b.mode ?? bc?.mode }
+            this.balanceCache.set(f.id, bc)
+          }
+          v.balance = bc.balance; v.mode = bc.mode
         }
       }
     } catch { /* unreachable */ }
@@ -233,9 +264,12 @@ export class CopyTradeService {
   // ---------- the copy itself ----------
   /** called by execution.ts right after the master order was accepted; never throws, never blocks the master */
   mirror(order: { body: Record<string, unknown>; masterOrderId: string; asset: string }): void {
-    if (!this.master) return
+    const note = (result: string) => { this.lastOrder = { ts: Math.floor(Date.now() / 1000), asset: order.asset, masterOrderId: order.masterOrderId, direction: String(order.body.direction ?? ''), result }; if (result.startsWith('NOT')) this.ctx.log('copytrade', `${order.asset} ${order.body.direction}: ${result}`) }
+    if (!this.followers.length) return note('no follower accounts yet')
+    if (!this.master) { note('NOT copied: the copy trading master switch is OFF'); return }
     const targets = this.followers.filter((f) => f.enabled)
-    if (!targets.length) return
+    if (!targets.length) { note('NOT copied: no follower account is activated'); return }
+    note(`sent to ${targets.length} account${targets.length === 1 ? '' : 's'}: ${targets.map((f) => f.label).join(', ')}`)
     const masterAmount = Number(order.body.amount)
     for (const f of targets) void this.copyTo(f, order, masterAmount)
   }
@@ -263,6 +297,7 @@ export class CopyTradeService {
   }
 }
 
+export interface LastOrder { ts: number; asset: string; masterOrderId: string; direction: string; result: string }
 export interface FollowerStatus { running: boolean; connected: boolean; balance?: number; mode?: string }
 
 export const copyTradePlugin: Plugin = {

@@ -6615,7 +6615,8 @@ export interface CopyFollower {
   status: { running: boolean; connected: boolean; balance?: number; mode?: string }
 }
 export interface CopyLogRow { ts: number; masterOrderId: string; asset: string; direction: string; followerId: string; label: string; ok: boolean; amount: number; orderId?: string | number; error?: string; ms: number }
-export interface CopyTradeState { ok: boolean; master: boolean; followers: CopyFollower[]; log: CopyLogRow[]; stats: Record<string, { ok: number; failed: number }>; error?: string }
+export interface CopyLastOrder { ts: number; asset: string; masterOrderId: string; direction: string; result: string }
+export interface CopyTradeState { ok: boolean; master: boolean; lastOrder: CopyLastOrder | null; followers: CopyFollower[]; log: CopyLogRow[]; stats: Record<string, { ok: number; failed: number }>; error?: string }
 export async function getCopyTrade(): Promise<CopyTradeState> {
   return osGet('/copytrade')
 }

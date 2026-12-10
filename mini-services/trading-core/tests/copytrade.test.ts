@@ -53,9 +53,11 @@ describe('copy trading service', () => {
 
     svc.mirror({ body, masterOrderId: '1', asset: 'EURUSD' }) // master switch off
     await Bun.sleep(150); expect(f.trades.length).toBe(0)
+    expect((await svc.status()).lastOrder?.result).toContain('master switch is OFF')
     svc.setMaster(true)
     svc.mirror({ body, masterOrderId: '2', asset: 'EURUSD' }) // follower not activated
     await Bun.sleep(150); expect(f.trades.length).toBe(0)
+    expect((await svc.status()).lastOrder?.result).toContain('no follower account is activated')
 
     expect(svc.update(id, { enabled: true }).ok).toBe(true)
     svc.mirror({ body, masterOrderId: '3', asset: 'EURUSD' })
