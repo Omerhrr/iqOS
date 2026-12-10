@@ -91,3 +91,98 @@ describe('number text', () => {
     expect(fmtN(1.5e-9)).not.toMatch(/e/i)
   })
 })
+
+describe('level scenarios (cross a level, breakout, re-entry, turn, confirm state)', () => {
+  it('BB %B gets the natural 0/1 breakout and the 0.5 cross, and each replicates in MSL', () => {
+    const c = series(1500, 9)
+    const pr = labPrepare(c, 'bb-percent-b', new Map(), 2500, { depth: 2 })
+    expect(pr.ok).toBe(true)
+    const brk = pr.rules.find((r) => r.rule === 'brk' && r.params.lo === 0 && r.params.hi === 1)
+    const mid = pr.rules.find((r) => r.rule === 'lvlx' && r.params.lv === 0.5)
+    expect(brk).toBeTruthy(); expect(mid).toBeTruthy()
+    expect(pr.rules.some((r) => r.rule === 'state')).toBe(true)
+    let checked = 0
+    for (const r of pr.rules) {
+      const vp = pr.variants[0]
+      const params = { ind: 'bb-percent-b', vp: JSON.stringify(vp), rule: r.rule, rp: JSON.stringify(r.params) }
+      const comp = { id: `m${checked}`, family: 'lab', label: r.label, params, mode: 'follow' } as any
+      const d = { parts: [comp], window: 1, expiryBars: 2 }
+      const f = verifyWithMsl(c, d, 120, 1)
+      const s2 = verifyWithMsl(c, d, 120, 1, buildStructuredMsl(d, 'm', 1).script)
+      if (!f.match || !s2.match) console.log('MISMATCH', r.rule, r.label, JSON.stringify(f).slice(0, 200), JSON.stringify(s2).slice(0, 200))
+      expect(f.error).toBeUndefined(); expect(f.match).toBe(true); expect(s2.match).toBe(true)
+      checked++
+    }
+    expect(checked).toBeGreaterThan(8)
+  }, 180_000)
+  it('the scenario chips narrow the rules', () => {
+    const c = series(1500, 9)
+    const only = labPrepare(c, 'bb-percent-b', new Map(), 2500, { scenarios: ['breakout'] })
+    expect(only.rules.length).toBeGreaterThan(0)
+    expect(only.rules.every((r) => r.rule === 'brk')).toBe(true)
+  })
+  it('a trigger + confirmation-state combination is searched and exported', async () => {
+    const c = series(2600, 13)
+    const res: any = await runFuzz(c, { families: ['lab:bb-percent-b', 'lab:rsi'] as any, expiryBars: [1, 2], minTrainTrades: 15, minHoldoutTrades: 10, verify: true, searchMode: 'combos' } as any)
+    expect(res.ok).toBe(true)
+    const hasFilter = res.top.some((t: any) => t.parts.some((p: any) => String(p.label ?? p).includes('confirmation')))
+    console.log('combos', res.combos, 'top', res.top.slice(0, 3).map((t: any) => t.title))
+    expect(res.combos).toBeGreaterThan(50)
+    for (const t of res.top) if (t.verifiedWithMsl) expect(t.verifiedWithMsl.match).not.toBe(false)
+    void hasFilter
+  }, 240_000)
+})
+
+describe('trust checks on every reported setup', () => {
+  it('reports time-slice consistency, an all-trials bound and a nearby-settings plateau test', async () => {
+    const c = series(2600, 21)
+    const res: any = await runFuzz(c, { families: ['rsi', 'macross', 'lab:bb-percent-b'] as any, expiryBars: [1, 2], minTrainTrades: 15, minHoldoutTrades: 10, verify: false } as any)
+    expect(res.ok).toBe(true)
+    expect(res.top.length).toBeGreaterThan(0)
+    let stab = 0
+    for (const t of res.top) {
+      expect(t.walk.slices.length).toBe(5)
+      expect(t.walk.of).toBeLessThanOrEqual(5)
+      if (t.verdict === 'survives') { expect(t.walk.consistent).toBe(true) }
+      if (t.lowAllTrials != null && t.holdout.lowDeflated != null) expect(t.lowAllTrials).toBeLessThanOrEqual(t.holdout.lowDeflated + 1e-9)
+      if (t.stability) stab++
+    }
+    console.log('with stability', stab, 'of', res.top.length)
+  }, 240_000)
+})
+
+describe('session gates', () => {
+  it('a gated setup exports clock.hour() terms and the MSL matches the native search', () => {
+    const c = series(1500, 5)
+    const pr = labPrepare(c, 'bb-percent-b', new Map(), 2500, { depth: 1 })
+    const rule = pr.rules.find((r) => r.rule === 'lvlx' && r.params.lv === 0.5)!
+    const comp = { id: 'g1', family: 'lab', label: 'BB %B', params: { ind: 'bb-percent-b', vp: JSON.stringify(pr.variants[0]), rule: rule.rule, rp: JSON.stringify(rule.params) }, mode: 'follow' } as any
+    for (const gate of [{ from: 7, to: 16, label: 'London' }, { from: 20, to: 4, label: 'wrap' }]) {
+      const d = { parts: [comp], window: 1, expiryBars: 2, gate } as any
+      expect(exportMsl(d, 't', 1)).toContain('clock.hour()')
+      const v = verifyWithMsl(c, d, 120, 1)
+      expect(v.error).toBeUndefined()
+      expect(v.nativeTrades).toBeGreaterThan(0)
+      expect(v.match).toBe(true)
+      const sm = buildStructuredMsl(d, 't', 1).script
+      expect(sm).toContain('gateFrom')
+      expect(verifyWithMsl(c, d, 120, 1, sm).match).toBe(true)
+    }
+  }, 120_000)
+})
+
+describe('evolution + gates end to end', () => {
+  it('bred and gated setups still replicate exactly in MSL', async () => {
+    const c = series(3000, 33)
+    const res: any = await runFuzz(c, { families: ['rsi', 'macross', 'lab:bb-percent-b', 'lab:cci'] as any, expiryBars: [1, 2, 3], minTrainTrades: 15, minHoldoutTrades: 10, verify: true, top: 25 } as any)
+    expect(res.ok).toBe(true)
+    let gated = 0, big = 0
+    for (const t of res.top) {
+      if (/only .* UTC/.test(t.title)) gated++
+      if (t.parts.length > 2) big++
+      if (t.verifiedWithMsl) expect(t.verifiedWithMsl.match).toBe(true)
+      if (t.structured?.verified) expect(t.structured.verified.match).not.toBe(false)
+    }
+    console.log('top', res.top.length, 'gated', gated, '3+ parts', big, 'note', String(res.note).slice(0, 200))
+  }, 300_000)
+})

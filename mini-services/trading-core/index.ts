@@ -2634,6 +2634,9 @@ const httpServer = createServer(async (req, res) => {
           return json(400, { ok: false, error: String(err instanceof Error ? err.message : err) })
         }
       }
+      if (path === '/fuzz_history') {
+        try { return json(200, { ok: true, ...kernel.context().use<FuzzLabService>('fuzzlab').history() }) } catch (err) { return json(400, { ok: false, error: String(err instanceof Error ? err.message : err) }) }
+      }
       if (path === '/fuzz') {
         try {
           return json(200, { ok: true, ...kernel.context().use<FuzzLabService>('fuzzlab').status() })
@@ -6026,6 +6029,12 @@ const httpServer = createServer(async (req, res) => {
         } catch (err) {
           return json(400, { ok: false, error: String(err instanceof Error ? err.message : err) })
         }
+      }
+      if (path === '/fuzz_schedule') {
+        try {
+          const r = kernel.context().use<FuzzLabService>('fuzzlab').setSchedule(body.enabled === true, Number(body.everyHours) || 24)
+          return json(r.ok ? 200 : 400, r)
+        } catch (err) { return json(400, { ok: false, error: String(err instanceof Error ? err.message : err) }) }
       }
       if (path === '/fuzz_clear') {
         try {

@@ -11,6 +11,7 @@ import { ALL_TIMEFRAMES, TIMEFRAME_SECONDS } from '../types'
 import { mkdirSync, writeFileSync, readFileSync, renameSync, rmSync } from 'node:fs'
 import { CHART_KINDS } from '../analytics/fuzzlab-chart'
 import { join } from 'node:path'
+import { SCENARIO_GROUPS } from '../analytics/fuzzlab-lab'
 import { tmpdir } from 'node:os'
 
 /** the last finished run is kept on disk so a kernel restart (or a deploy) does not wipe it */
@@ -18,6 +19,13 @@ const LAST_PATH = process.env.FUZZ_LAST_PATH || (process.env.NODE_ENV === 'test'
 function saveLast(st: unknown): void {
   try { mkdirSync(join(LAST_PATH, '..'), { recursive: true }); const t = JSON.stringify(st); if (t.length > 60 * 1024 * 1024) return; writeFileSync(`${LAST_PATH}.tmp`, t); renameSync(`${LAST_PATH}.tmp`, LAST_PATH) } catch { /* best effort */ }
 }
+const HIST_PATH = LAST_PATH.replace(/\.json$/, '') + '-history.json'
+const SCHED_PATH = LAST_PATH.replace(/\.json$/, '') + '-schedule.json'
+function readJson<T>(p: string, d: T): T { try { return JSON.parse(readFileSync(p, 'utf8')) as T } catch { return d } }
+function writeJson(p: string, v: unknown): void { try { mkdirSync(join(p, '..'), { recursive: true }); writeFileSync(`${p}.tmp`, JSON.stringify(v)); renameSync(`${p}.tmp`, p) } catch { /* best effort */ } }
+export interface HistSetup { asset: string; title: string; expiryBars: number; verdict: string; holdoutWinRate: number | null; holdoutTrades: number; allWinRate: number | null; allTrades: number }
+export interface HistRun { at: number; tf: string; assets: string[]; families: string[]; setups: HistSetup[] }
+export interface Schedule { enabled: boolean; everyHours: number; input: Record<string, unknown> | null; lastRunAt: number | null }
 function loadLast(): unknown | null { try { return JSON.parse(readFileSync(LAST_PATH, 'utf8')) } catch { return null } }
 import { MSL_CONVERTIBLE } from '../strategies/tomsl'
 import { runFuzz, runMslFuzz, runStrategyFuzz, ALL_FAMILIES, FAMILY_CATALOG, labCatalog, candleCatalog, type FuzzResult, type MslFuzzResult, type FuzzFamily, type FuzzFamilyId } from '../analytics/fuzzlab'
@@ -46,6 +54,12 @@ export interface FuzzStartOpts {
   chartKinds?: string[]
   /** builtin mode: 'both' (default) = singles and combinations, 'singles' = no combinations, 'combos' = only combinations are ranked */
   searchMode?: 'both' | 'singles' | 'combos'
+  /** indicator-instance depth 1..3 (how many settings per indicator) */
+  depth?: number
+  /** try each strong setup inside the trading sessions (default on) */
+  sessionGates?: boolean
+  /** scenario groups to try on Indicator Lab indicators (see catalog.scenarioGroups) */
+  scenarios?: string[]
   /** builtin mode: only these families may be the TRIGGER (first part) of a combination; empty = any */
   triggerFamilies?: string[]
   thin?: number
@@ -84,6 +98,8 @@ export class FuzzLabService {
   private market!: MarketDataService
   private runId = 0
   private state: FuzzState = this.fresh()
+  private timer: ReturnType<typeof setInterval> | null = null
+  private lastInput: Record<string, unknown> | null = null
 
   private fresh(): FuzzState {
     return {
@@ -98,6 +114,16 @@ export class FuzzLabService {
     this.market = ctx.use<MarketDataService>('market')
     const last = loadLast() as FuzzState | null
     if (last && last.status === 'done' && Array.isArray(last.results)) this.state = { ...last, note: last.note.includes('restored after a restart') ? last.note : `${last.note} (restored after a restart)` }
+    // scheduled re-fuzz: every N hours the last builtin run is repeated, so a setup whose edge faded shows up in /fuzz_history
+    this.timer = setInterval(() => {
+      const sc = readJson<Schedule>(SCHED_PATH, { enabled: false, everyHours: 24, input: null, lastRunAt: null })
+      if (!sc.enabled || !sc.input || this.state.status === 'running') return
+      if (sc.lastRunAt && Date.now() - sc.lastRunAt < sc.everyHours * 3_600_000) return
+      const r = this.begin({ ...(sc.input as FuzzStartOpts), scheduledRun: true } as FuzzStartOpts)
+      ctx.log('fuzzlab', r.ok ? `scheduled re-fuzz started (${r.total} pair(s))` : `scheduled re-fuzz not started: ${r.error}`)
+      if (r.ok) writeJson(SCHED_PATH, { ...sc, lastRunAt: Date.now() })
+    }, 10 * 60_000)
+    ;(this.timer as { unref?: () => void }).unref?.()
     ctx.log('fuzzlab', 'fuzz lab online (on-demand: search many setups on archived candles, rank on unseen data)')
   }
   /** what the UI can offer: the indicator families the lab searches and the Strategy Lab strategies whose params it can sweep */
@@ -105,6 +131,7 @@ export class FuzzLabService {
     return {
       families: [...FAMILY_CATALOG, ...candleCatalog(), ...labCatalog()],
       chartKinds: CHART_KINDS,
+      scenarioGroups: SCENARIO_GROUPS.map((g) => ({ id: g.id, label: g.label, desc: g.desc })),
       strategies: STRATEGIES.map((x) => ({
         id: x.id, name: x.name, description: x.description,
         params: x.params.map((p) => ({ key: p.key, label: p.label, type: p.type, min: p.min, max: p.max, step: p.step, default: p.default })),
@@ -113,7 +140,40 @@ export class FuzzLabService {
       })),
     }
   }
-  stop(): void { this.runId++ }
+  stop(): void { this.runId++; if (this.timer) clearInterval(this.timer) }
+  /** past builtin runs (newest last) and what happened to the setups that survived the run before the latest one */
+  history() {
+    const runs = readJson<HistRun[]>(HIST_PATH, [])
+    const latest = runs[runs.length - 1]
+    const same = (a: HistRun, b: HistRun) => a.tf === b.tf && a.assets.slice().sort().join() === b.assets.slice().sort().join()
+    const prev = latest ? [...runs.slice(0, -1)].reverse().find((r) => same(r, latest)) : undefined
+    const rows = prev && latest ? prev.setups.filter((x) => x.verdict !== 'does-not-survive').map((x) => {
+      const now = latest.setups.find((y) => y.asset === x.asset && y.title === x.title && y.expiryBars === x.expiryBars)
+      const decayed = !now || now.verdict === 'does-not-survive' || (now.holdoutWinRate !== null && x.holdoutWinRate !== null && now.holdoutWinRate < x.holdoutWinRate - 0.05)
+      return { asset: x.asset, title: x.title, expiryBars: x.expiryBars, prevVerdict: x.verdict, prevWinRate: x.holdoutWinRate, nowVerdict: now?.verdict ?? 'not in the latest top list', nowWinRate: now?.holdoutWinRate ?? null, decayed }
+    }) : []
+    // the same idea on another timeframe (latest run of each other tf that searched any of the same pairs)
+    const crossTf: { asset: string; title: string; tf: string; verdict: string; winRate: number | null; otherTf: { tf: string; verdict: string; winRate: number | null }[] }[] = []
+    if (latest) {
+      const others = new Map<string, HistRun>()
+      for (const r of runs) if (r.tf !== latest.tf && r.assets.some((a) => latest.assets.includes(a))) others.set(r.tf, r)
+      for (const x of latest.setups) {
+        if (x.verdict === 'does-not-survive') continue
+        const hit = [...others.values()].map((r) => { const m = r.setups.filter((y) => y.asset === x.asset && y.title === x.title && y.verdict !== 'does-not-survive').sort((a, b) => (b.holdoutWinRate ?? 0) - (a.holdoutWinRate ?? 0))[0]; return m ? { tf: r.tf, verdict: m.verdict, winRate: m.holdoutWinRate } : null }).filter((v): v is { tf: string; verdict: string; winRate: number | null } => !!v)
+        if (hit.length) crossTf.push({ asset: x.asset, title: x.title, tf: latest.tf, verdict: x.verdict, winRate: x.holdoutWinRate, otherTf: hit })
+      }
+    }
+    return { crossTf, runs: runs.map((r) => ({ at: r.at, tf: r.tf, assets: r.assets, survives: r.setups.filter((x) => x.verdict === 'survives').length, setups: r.setups.length })), compare: prev && latest ? { prevAt: prev.at, latestAt: latest.at, rows } : null, schedule: this.schedule() }
+  }
+  schedule(): Schedule { return readJson<Schedule>(SCHED_PATH, { enabled: false, everyHours: 24, input: null, lastRunAt: null }) }
+  setSchedule(enabled: boolean, everyHours: number): { ok: boolean; error?: string; schedule?: Schedule } {
+    const sc = this.schedule()
+    const input = this.lastInput ?? sc.input
+    if (enabled && !input) return { ok: false, error: 'run a search once first - the schedule repeats the last one' }
+    const next: Schedule = { enabled, everyHours: Math.max(1, Math.min(168, Math.round(everyHours) || 24)), input, lastRunAt: sc.lastRunAt ?? Date.now() }
+    writeJson(SCHED_PATH, next)
+    return { ok: true, schedule: next }
+  }
   status(): FuzzState { return this.state }
   /** wipe every result (and the saved copy); a running search is stopped first */
   clear(): boolean {
@@ -132,6 +192,7 @@ export class FuzzLabService {
 
   begin(o: FuzzStartOpts = {}): { ok: true; total: number } | { ok: false; error: string } {
     if (this.state.status === 'running') return { ok: false, error: 'a fuzz run is already in progress - poll /fuzz or cancel it' }
+    if (!(o as { scheduledRun?: boolean }).scheduledRun && (o.mode ?? 'builtin') === 'builtin') this.lastInput = JSON.parse(JSON.stringify(o))
     const mode = o.mode === 'msl' ? 'msl' : o.mode === 'strategy' ? 'strategy' : 'builtin'
     const tf = o.tf ?? '1m'
     if (!(ALL_TIMEFRAMES as string[]).includes(tf)) return { ok: false, error: `unknown timeframe '${tf}'` }
@@ -151,6 +212,9 @@ export class FuzzLabService {
     const chartKinds = (Array.isArray(o.chartKinds) ? o.chartKinds : []).map(String).filter((k) => kindOk.has(k))
     if (Array.isArray(o.chartKinds) && o.chartKinds.length && !chartKinds.length) return { ok: false, error: `unknown chart kinds - use ${[...kindOk].join(', ')}` }
     if (chartKinds.length && !families.includes('chart')) families.push('chart')
+    const depth = Math.max(1, Math.min(3, Math.round(Number(o.depth) || 2)))
+    const known = new Set(SCENARIO_GROUPS.map((g: any) => g.id))
+    const scenarios = Array.isArray(o.scenarios) ? o.scenarios.map(String).filter((x) => known.has(x)) : undefined
     const searchMode = o.searchMode === 'singles' || o.searchMode === 'combos' ? o.searchMode : 'both'
     const triggerFamilies = (Array.isArray(o.triggerFamilies) ? o.triggerFamilies : []).map(String).filter((f) => families.includes(f as FuzzFamilyId))
     if (mode === 'builtin' && !families.length) return { ok: false, error: `unknown families - use ${ALL_FAMILIES.join(', ')}` }
@@ -174,7 +238,7 @@ export class FuzzLabService {
     this.state = {
       ...this.fresh(), status: 'running', mode, startedAt: Date.now(),
       progress: { done: 0, total: list.length, current: null, phase: 'starting', phaseDone: 0, phaseTotal: 0 },
-      opts: { mode, tf, bars, expiryBars, payout, families: mode === 'builtin' ? families : undefined, chartKinds: mode === 'builtin' && chartKinds.length ? chartKinds : undefined, searchMode: mode === 'builtin' ? searchMode : undefined, triggerFamilies: mode === 'builtin' && triggerFamilies.length ? triggerFamilies : undefined, thin: o.thin, strategyId: mode === 'strategy' ? o.strategyId : undefined, utcOffsetHours, assets: list.map((l) => l.ticker) },
+      opts: { mode, tf, bars, expiryBars, payout, families: mode === 'builtin' ? families : undefined, chartKinds: mode === 'builtin' && chartKinds.length ? chartKinds : undefined, searchMode: mode === 'builtin' ? searchMode : undefined, depth, scenarios, sessionGates: o.sessionGates !== false, triggerFamilies: mode === 'builtin' && triggerFamilies.length ? triggerFamilies : undefined, thin: o.thin, strategyId: mode === 'strategy' ? o.strategyId : undefined, utcOffsetHours, assets: list.map((l) => l.ticker) },
     }
     // start the work on a LATER macrotask, never inside this call: begin() answers the HTTP request first (a heavy first step must not delay that answer - that is how a start request ends in a 524), then the search runs in its own turns
     setTimeout(() => {
@@ -208,7 +272,7 @@ export class FuzzLabService {
         const candles = this.market.getCandlesDeep(ticker, tf, bars, true)
         if (!candles || candles.length < MIN_BARS) { skipped.push({ asset: ticker, reason: `only ${candles?.length ?? 0} closed bars (need ${MIN_BARS})` }); continue }
         if (this.state.mode === 'builtin') {
-          const r = await runFuzz(candles, { barMinutes, expiryBars, payout, families, chartKinds: this.state.opts.chartKinds as string[] | undefined, searchMode: this.state.opts.searchMode as 'both' | 'singles' | 'combos' | undefined, triggerFamilies: this.state.opts.triggerFamilies as string[] | undefined, thin: o.thin, utcOffsetHours, top: Math.max(1, Math.min(25, Math.round(Number(o.top) || 10))), regimeSearch: o.regimeSearch !== false }, hooks(ticker))
+          const r = await runFuzz(candles, { barMinutes, expiryBars, payout, families, chartKinds: this.state.opts.chartKinds as string[] | undefined, searchMode: this.state.opts.searchMode as 'both' | 'singles' | 'combos' | undefined, depth: this.state.opts.depth as number | undefined, scenarios: this.state.opts.scenarios as string[] | undefined, sessionGates: this.state.opts.sessionGates as boolean | undefined, triggerFamilies: this.state.opts.triggerFamilies as string[] | undefined, thin: o.thin, utcOffsetHours, top: Math.max(1, Math.min(25, Math.round(Number(o.top) || 10))), regimeSearch: o.regimeSearch !== false }, hooks(ticker))
           if (id !== this.runId) return
           if (!r.ok) skipped.push({ asset: ticker, reason: r.error ?? 'fuzz failed' })
           else results.push({ asset: ticker, otc, bars: candles.length, barsRequested: bars, builtin: r, ms: Date.now() - t0 })
@@ -232,8 +296,22 @@ export class FuzzLabService {
       this.state.skipped = [...skipped]
     }
     if (id !== this.runId) return
+    // the same idea holding on several pairs is far more credible than one pair's winner
+    if (this.state.mode === 'builtin' && results.length > 1) {
+      const sig = (t: { title: string; expiryBars: number }) => `${t.title}|${t.expiryBars}`
+      const holds = new Map<string, string[]>()
+      for (const r of results) for (const t of r.builtin?.top ?? []) if ((t.holdout.winRate ?? 0) >= t.breakeven && t.holdout.trades >= 10) { const k = sig(t); const a = holds.get(k) ?? []; if (!a.includes(r.asset)) a.push(r.asset); holds.set(k, a) }
+      for (const r of results) for (const t of r.builtin?.top ?? []) { const a = holds.get(sig(t)) ?? []; t.crossPair = { pairs: a.length, of: results.length, assets: a } }
+    }
     this.state = { ...this.state, status: 'done', finishedAt: Date.now(), progress: { ...this.state.progress, done: list.length, current: null, phase: 'done' }, results, skipped }
     saveLast(this.state)
+    if (this.state.mode === 'builtin' && results.length) {
+      const setups: HistSetup[] = []
+      for (const r of results) for (const t of r.builtin?.top ?? []) setups.push({ asset: r.asset, title: t.title, expiryBars: t.expiryBars, verdict: t.verdict, holdoutWinRate: t.holdout.winRate, holdoutTrades: t.holdout.trades, allWinRate: t.all.winRate, allTrades: t.all.trades })
+      const runs = readJson<HistRun[]>(HIST_PATH, [])
+      runs.push({ at: Date.now(), tf: String(tf), assets: results.map((r) => r.asset), families: families.map(String), setups })
+      writeJson(HIST_PATH, runs.slice(-20))
+    }
     this.ctx.log('fuzzlab', `done: ${results.length} pair(s) searched, ${skipped.length} skipped`)
   }
 }

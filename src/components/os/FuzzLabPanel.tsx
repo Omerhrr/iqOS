@@ -9,8 +9,8 @@
 // here places an order, and a survivor is a candidate to shadow-trade, not a promise.
 
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
-import type { AssetRow, FuzzCatalog, FuzzMslResult, FuzzMslSetup, FuzzRegimeId, FuzzRegimeSection, FuzzPairResult, FuzzSetup, FuzzState, FuzzVerdict, FuzzWhen, FuzzWhenSlice, MetaStrategySpec } from '@/lib/os/client'
-import { combineRegimeScripts, cancelFuzz, clearFuzz, getFuzz, getFuzzCatalog, getMetaStrategies, saveMetaStrategy, startFuzz } from '@/lib/os/client'
+import type { AssetRow, FuzzCatalog, FuzzHistory, FuzzMslResult, FuzzMslSetup, FuzzRegimeId, FuzzRegimeSection, FuzzPairResult, FuzzSetup, FuzzState, FuzzVerdict, FuzzWhen, FuzzWhenSlice, MetaStrategySpec } from '@/lib/os/client'
+import { combineRegimeScripts, cancelFuzz, clearFuzz, getFuzz, getFuzzCatalog, getFuzzHistory, sendSetupToTrader, setFuzzSchedule, getMetaStrategies, saveMetaStrategy, startFuzz } from '@/lib/os/client'
 
 interface FuzzLabPanelProps {
   /** the pair currently on the chart, used as the default */
@@ -241,6 +241,23 @@ function Detail({ s, be, children }: { s: FuzzSetup | FuzzMslSetup; be: number; 
         <Stat k="expectancy / $1" v={s.all.expectancy === null ? 'n/a' : s.all.expectancy.toFixed(3)} tone={s.all.expectancy !== null && s.all.expectancy > 0 ? 'text-emerald-300' : 'text-rose-300'} />
       </div>
       <When w={s.when} be={be} />
+      {(s.walk || s.stability || s.crossPair || s.lowAllTrials != null) && (
+        <div className="grid grid-cols-2 gap-1 sm:grid-cols-4">
+          {s.walk && <Stat k="time slices held" v={`${s.walk.held} of ${s.walk.of}`} tone={s.walk.consistent ? 'text-emerald-300' : 'text-rose-300'} />}
+          {s.stability && <Stat k="nearby settings" v={`${s.stability.held} of ${s.stability.neighbours}`} tone={s.stability.plateau ? 'text-emerald-300' : 'text-rose-300'} />}
+          {s.crossPair && <Stat k="other pairs it holds on" v={`${s.crossPair.pairs} of ${s.crossPair.of}`} tone={s.crossPair.pairs >= 2 ? 'text-emerald-300' : undefined} />}
+          {s.lowAllTrials != null && <Stat k="low, all trials" v={pct(s.lowAllTrials)} tone={s.lowAllTrials > be ? 'text-emerald-300' : undefined} />}
+        </div>
+      )}
+      {s.risk && (
+        <div className="grid grid-cols-2 gap-1 sm:grid-cols-4">
+          <Stat k="max drawdown" v={`${s.risk.maxDrawdown.toFixed(1)} stakes`} tone={s.risk.maxDrawdown > 10 ? 'text-rose-300' : undefined} />
+          <Stat k="profit factor" v={s.risk.profitFactor === null ? 'n/a' : s.risk.profitFactor.toFixed(2)} tone={s.risk.profitFactor !== null && s.risk.profitFactor > 1 ? 'text-emerald-300' : 'text-rose-300'} />
+          <Stat k="worst day" v={s.risk.worstDayUnits === null ? 'n/a' : `${s.risk.worstDayUnits.toFixed(1)} stakes`} />
+          <Stat k="net, 1 stake each" v={`${s.risk.endingUnits >= 0 ? '+' : ''}${s.risk.endingUnits.toFixed(1)}`} tone={s.risk.endingUnits > 0 ? 'text-emerald-300' : 'text-rose-300'} />
+        </div>
+      )}
+      {s.walk && <div className="font-mono text-[8.5px] text-[#7c8aa5]">win rate by time slice: {s.walk.slices.map((x) => (x.winRate === null ? '-' : `${Math.round(x.winRate * 100)}%`)).join(' · ')}{s.stability ? ` · ${s.stability.note}` : ''}</div>}
       <div className="rounded border border-[#2a3750] bg-[#0b1220] px-1.5 py-1 font-mono text-[8.5px] leading-snug text-[#7c8aa5]">
         <span className="text-amber-300">luck check: </span>{s.luckBaseline.note}. Compare it with the train win rate above.
       </div>
@@ -249,7 +266,7 @@ function Detail({ s, be, children }: { s: FuzzSetup | FuzzMslSetup; be: number; 
   )
 }
 
-function BuiltinCard({ s, be, onSave }: { s: FuzzSetup; be: number; onSave: (name: string, script: string) => void }) {
+function BuiltinCard({ s, be, onSave, onSend }: { s: FuzzSetup; be: number; onSave: (name: string, script: string) => void; onSend?: (engine: 'omni' | 'meta', name: string, script: string, expiryMin: number) => void }) {
   const [open, setOpen] = useState(s.rank === 1)
   const [view, setView] = useState<'config' | 'flat'>('config')
   return (
@@ -286,6 +303,9 @@ function BuiltinCard({ s, be, onSave }: { s: FuzzSetup; be: number; onSave: (nam
           {(!s.structured || view === 'flat') && <div className="flex gap-1.5">
             <button type="button" onClick={() => copy(s.msl)} className="rounded border border-[#2a3750] px-2 py-0.5 font-mono text-[9px] uppercase text-[#aab6cc] hover:border-cyan-500/50 hover:text-cyan-300">copy MSL</button>
             <button type="button" onClick={() => onSave(`Fuzz: ${s.title}`.slice(0, 60), s.msl)} className="rounded border border-[#2a3750] px-2 py-0.5 font-mono text-[9px] uppercase text-[#aab6cc] hover:border-emerald-500/50 hover:text-emerald-300" title="saves it as a Meta-Strategy you can assign to a trader slot">save as strategy</button>
+            {onSend && (['omni', 'meta'] as const).map((eng) => (
+              <button key={eng} type="button" onClick={() => { if (window.confirm(`Save this setup as a strategy and make it the signal of the ${eng === 'omni' ? 'Omni' : 'Meta'} Trader (expiry ${s.expiryMin} min)? The trader's on/off switch, stake and pairs are NOT changed.`)) onSend(eng, `Fuzz: ${s.title}`.slice(0, 60), (s.structured?.script ?? s.msl), s.expiryMin) }} className="rounded border border-[#2a3750] px-2 py-0.5 font-mono text-[9px] uppercase text-[#aab6cc] hover:border-cyan-500/50 hover:text-cyan-300" title="saves the strategy and points the trader at it; you still switch the trader on yourself">send to {eng === 'omni' ? 'omni' : 'meta'} trader</button>
+            ))}
           </div>}
         </Detail>
       )}
@@ -537,6 +557,11 @@ export default function FuzzLabPanel({ asset, assets, onError }: FuzzLabPanelPro
   const [chartIds, setChartIds] = useState<string[]>([])
   const [searchMode, setSearchMode] = useState<'both' | 'singles' | 'combos'>('both')
   const [trigIds, setTrigIds] = useState<string[]>([])
+  const [depth, setDepth] = useState(2)
+  const [gates, setGates] = useState(true)
+  const [hist, setHist] = useState<FuzzHistory | null>(null)
+  const [showHist, setShowHist] = useState(false)
+  const [scenIds, setScenIds] = useState<string[]>([])
   const [thin, setThin] = useState(1)
   const [script, setScript] = useState('')
   const [scriptName, setScriptName] = useState('My strategy')
@@ -561,13 +586,14 @@ export default function FuzzLabPanel({ asset, assets, onError }: FuzzLabPanelPro
         if (Array.isArray(j.chartIds)) setChartIds(j.chartIds)
         if (j.searchMode === 'singles' || j.searchMode === 'combos' || j.searchMode === 'both') setSearchMode(j.searchMode)
         if (Array.isArray(j.trigIds)) setTrigIds(j.trigIds)
+        if (typeof j.depth === 'number') setDepth(j.depth); if (Array.isArray(j.scenIds)) setScenIds(j.scenIds)
         if (j.trials) setTrials(j.trials); if (typeof j.utc === 'number') setUtc(j.utc)
       }
     } catch { /* storage blocked */ }
   }, [])
   useEffect(() => {
-    try { localStorage.setItem(STORAGE_KEY, JSON.stringify({ mode, tf, bars, exp, payout, pairIds, famIds, chartIds, searchMode, trigIds, trials, utc })) } catch { /* storage blocked */ }
-  }, [mode, tf, bars, exp, payout, pairIds, famIds, chartIds, searchMode, trigIds, trials, utc])
+    try { localStorage.setItem(STORAGE_KEY, JSON.stringify({ mode, tf, bars, exp, payout, pairIds, famIds, chartIds, searchMode, trigIds, trials, utc, depth, scenIds })) } catch { /* storage blocked */ }
+  }, [mode, tf, bars, exp, payout, pairIds, famIds, chartIds, searchMode, trigIds, trials, utc, depth, scenIds])
   useEffect(() => { if (asset && !pairIds.length) setPairIds([asset]) }, [asset, pairIds.length])
   useEffect(() => { getMetaStrategies().then((r) => setSaved(r.strategies.filter((s) => s.script))).catch(() => {}) }, [])
   useEffect(() => {
@@ -613,7 +639,7 @@ export default function FuzzLabPanel({ asset, assets, onError }: FuzzLabPanelPro
     try {
       const r = await startFuzz({
         mode, assets: pairIds, tf, bars, expiryBars: exp, payout: payout / 100, utcOffsetHours: utc,
-        ...(mode === 'builtin' ? { families: famIds, chartKinds: chartIds, searchMode, triggerFamilies: searchMode === 'singles' ? [] : trigIds, thin } : mode === 'msl' ? (scriptIds.length ? { scripts: saved.filter((x) => scriptIds.includes(x.id) && x.script).map((x) => ({ name: x.name, script: x.script as string })), trials, budgetSec: budget } : { script, trials, budgetSec: budget }) : { strategyId: stratId[0], trials, budgetSec: budget }),
+        ...(mode === 'builtin' ? { families: famIds, chartKinds: chartIds, searchMode, triggerFamilies: searchMode === 'singles' ? [] : trigIds, thin, depth, scenarios: scenIds, sessionGates: gates } : mode === 'msl' ? (scriptIds.length ? { scripts: saved.filter((x) => scriptIds.includes(x.id) && x.script).map((x) => ({ name: x.name, script: x.script as string })), trials, budgetSec: budget } : { script, trials, budgetSec: budget }) : { strategyId: stratId[0], trials, budgetSec: budget }),
       })
       if (!r.ok) { setMsg(r.error ?? 'could not start'); return }
       setPairTab(null)
@@ -629,6 +655,13 @@ export default function FuzzLabPanel({ asset, assets, onError }: FuzzLabPanelPro
     try {
       const r = await saveMetaStrategy({ name, mode: 'all', conditions: [], script: src })
       setMsg(r.ok ? `Saved "${name}" in Meta-Strategy. It is not armed anywhere - assign it to a trader slot yourself.` : r.error ?? 'save failed')
+    } catch (e) { setMsg(e instanceof Error ? e.message : String(e)) }
+  }
+
+  const send = async (engine: 'omni' | 'meta', name: string, script: string, expiryMin: number) => {
+    try {
+      const r = await sendSetupToTrader(engine, name, script, tf as never, Math.max(1, Math.round(expiryMin)))
+      setMsg(r.ok ? `Saved "${name}" and set it as the ${engine === 'omni' ? 'Omni' : 'Meta'} Trader's strategy (${tf}, ${expiryMin} min). The trader's switch is unchanged - turn it on yourself when you are ready.` : r.error ?? 'could not send it to the trader')
     } catch (e) { setMsg(e instanceof Error ? e.message : String(e)) }
   }
 
@@ -663,6 +696,20 @@ export default function FuzzLabPanel({ asset, assets, onError }: FuzzLabPanelPro
               <button type="button" className={chip(searchMode === 'combos')} onClick={() => setSearchMode('combos')}>combos only</button>
             </div>
           )}
+          {mode === 'builtin' && (
+            <div className="flex flex-wrap items-center gap-1" title="instances = how many settings of each indicator are tried; scenarios = what a level means (cross, breakout, re-entry, turn, confirmation state). None picked = all scenarios.">
+              <span className="font-mono text-[9px] uppercase text-[#7c8aa5]">instances</span>
+              {[1, 2, 3].map((d) => <button key={d} type="button" className={chip(depth === d)} onClick={() => setDepth(d)}>{d === 1 ? 'few' : d === 2 ? 'more' : 'most'}</button>)}
+              <span className="ml-2 font-mono text-[9px] uppercase text-[#7c8aa5]">scenarios</span>
+              {(catalog?.scenarioGroups ?? []).map((g) => <button key={g.id} type="button" title={g.desc} className={chip(scenIds.includes(g.id))} onClick={() => setScenIds((a) => a.includes(g.id) ? a.filter((x) => x !== g.id) : [...a, g.id])}>{g.label}</button>)}
+            </div>
+          )}
+          {mode === 'builtin' && (
+            <div className="flex items-center gap-1" title="re-try every strong setup only inside each trading session (Asia, London, New York, overlap) and 4-hour block">
+              <button type="button" className={chip(gates)} onClick={() => setGates((v) => !v)}>session filters {gates ? 'on' : 'off'}</button>
+              <button type="button" className={chip(showHist)} onClick={() => { setShowHist((v) => !v); void getFuzzHistory().then(setHist).catch(() => {}) }}>history / schedule</button>
+            </div>
+          )}
           {mode === 'builtin' && searchMode !== 'singles' && <SearchSelect multi label="combo trigger" options={famOpts} value={trigIds} onChange={setTrigIds} placeholder="any indicator can trigger…" width="w-64" />}
           {mode === 'builtin' && chartOpts.length > 0 && <SearchSelect multi label="chart types" options={chartOpts} value={chartIds} onChange={setChartIds} placeholder="pick chart types to fuzz…" width="w-64" />}
           {mode === 'strategy' && <SearchSelect label="strategy" options={stratOpts} value={stratId} onChange={setStratId} placeholder="search Strategy Lab…" width="w-72" />}
@@ -675,6 +722,30 @@ export default function FuzzLabPanel({ asset, assets, onError }: FuzzLabPanelPro
             )}
           </div>
         </div>
+        {mode === 'builtin' && showHist && (
+          <div className="rounded border border-[#2a3750] bg-[#0b1220] p-2 font-mono text-[9px] text-[#9fb0cc]">
+            <div className="flex flex-wrap items-center gap-2">
+              <span className="uppercase text-[#7c8aa5]">scheduled re-fuzz</span>
+              <button type="button" className={chip(!!hist?.schedule.enabled)} onClick={() => { const on = !hist?.schedule.enabled; void setFuzzSchedule(on, hist?.schedule.everyHours ?? 24).then((r) => { if (!r.ok) setMsg(r.error ?? 'could not change the schedule'); return getFuzzHistory().then(setHist) }).catch(() => {}) }}>{hist?.schedule.enabled ? `on - every ${hist.schedule.everyHours} h` : 'off'}</button>
+              <span className="text-[#7c8aa5]">repeats your last search on the kernel; setups that faded show below</span>
+            </div>
+            {hist && hist.runs.length === 0 && <div className="mt-1 text-[#7c8aa5]">no finished runs saved yet</div>}
+            {hist && hist.runs.length > 0 && <div className="mt-1">{hist.runs.slice(-5).reverse().map((r) => <div key={r.at}>{new Date(r.at).toLocaleString()} · {r.tf} · {r.assets.length} pair(s) · {r.survives} survive of {r.setups}</div>)}</div>}
+            {hist?.crossTf && hist.crossTf.length > 0 && (
+              <div className="mt-1">
+                <div className="text-[#7c8aa5]">same setup on more than one timeframe:</div>
+                {hist.crossTf.slice(0, 15).map((r, i) => <div key={i} className="text-emerald-300">{r.asset} · {r.title.slice(0, 60)} · {r.tf} {r.winRate === null ? '' : `${(r.winRate * 100).toFixed(0)}%`} + {r.otherTf.map((o) => `${o.tf} ${o.winRate === null ? '' : `${(o.winRate * 100).toFixed(0)}%`}`).join(', ')}</div>)}
+              </div>
+            )}
+            {hist?.compare && (
+              <div className="mt-1">
+                <div className="text-[#7c8aa5]">earlier survivors vs the latest run ({new Date(hist.compare.prevAt).toLocaleDateString()} to {new Date(hist.compare.latestAt).toLocaleDateString()}):</div>
+                {hist.compare.rows.length === 0 && <div>none survived last time</div>}
+                {hist.compare.rows.slice(0, 15).map((r, i) => <div key={i} className={r.decayed ? 'text-rose-300' : 'text-emerald-300'}>{r.decayed ? 'faded' : 'holding'} · {r.asset} · {r.title.slice(0, 70)} · {r.prevWinRate === null ? 'n/a' : `${(r.prevWinRate * 100).toFixed(0)}%`} to {r.nowWinRate === null ? r.nowVerdict : `${(r.nowWinRate * 100).toFixed(0)}%`}</div>)}
+              </div>
+            )}
+          </div>
+        )}
         {mode === 'builtin' && chartIds.length > 0 && <Chips ids={chartIds} labels={chartLabels} onRemove={(id) => setChartIds((a) => a.filter((x) => x !== id))} />}
         <Chips ids={pairIds} labels={pairLabels} onRemove={(id) => setPairIds((a) => a.filter((x) => x !== id))} />
         {pairIds.length > MAX_PAIRS && <div className="font-mono text-[9px] text-amber-300">{pairIds.length} pairs picked - a run takes at most {MAX_PAIRS}.</div>}
@@ -784,7 +855,7 @@ export default function FuzzLabPanel({ asset, assets, onError }: FuzzLabPanelPro
           <div className="font-mono text-[9px] leading-snug text-[#7c8aa5]">
             {cur.builtin.trialsTrain.toLocaleString()} setup/expiry trials searched ({cur.builtin.components} single ideas, {cur.builtin.combos} combinations) on {cur.builtin.trainBars} train bars; the best {cur.builtin.trialsHoldout} were scored on {cur.builtin.holdoutBars} unseen bars. Breakeven {pct(cur.builtin.breakeven)}. {cur.builtin.note}
           </div>
-          {cur.builtin.top.map((s) => <BuiltinCard key={`${cur.asset}-${s.rank}`} s={s} be={cur.builtin!.breakeven} onSave={save} />)}
+          {cur.builtin.top.map((s) => <BuiltinCard key={`${cur.asset}-${s.rank}`} s={s} be={cur.builtin!.breakeven} onSave={save} onSend={send} />)}
           {cur.builtin.regime && <RegimeBoard r={cur.builtin.regime} be={cur.builtin.breakeven} name={cur.label ?? 'Fuzz setup'} onSave={save} />}
         </div>
       )}

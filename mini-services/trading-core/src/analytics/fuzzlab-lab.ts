@@ -18,14 +18,15 @@ const fin = Number.isFinite
 /** the name MSL's ind.builtin() gives a series of the indicator (a line's key made identifier-safe, or `hist`) */
 const fieldOf = (name: string): string => (name === 'hist' ? 'hist' : bridgeField(name))
 
-function variantsOf(id: string): Record<string, number>[] {
+function variantsOf(id: string, depth = 2): Record<string, number>[] {
   const def = getIndicatorDef(id)
   if (!def) return []
   const base: Record<string, number> = {}
   for (const p of def.params) base[p.key] = p.default
   const out: Record<string, number>[] = [base]
   if (!def.params.length) return out
-  for (const f of [0.6, 1.6]) {
+  // depth 1: the default only plus one slower / faster; 2 (default): 0.6x and 1.6x; 3: five settings
+  for (const f of depth <= 1 ? [0.6] : depth === 2 ? [0.6, 1.6] : [0.5, 0.75, 1.5, 2.2]) {
     const v: Record<string, number> = {}
     for (const p of def.params) {
       let x = p.default * f
@@ -101,13 +102,61 @@ const q = (v: number[], p: number, upto: number): number => {
   return a.length ? a[Math.min(a.length - 1, Math.floor(p * a.length))] : NaN
 }
 
+/** four significant digits: levels are written into MSL scripts, so they are rounded once and the native run uses the same number */
+const r4 = (x: number): number => (x === 0 || !fin(x) ? x : Number(x.toPrecision(4)))
+
+/**
+ * The levels a line is tried against, from the scale it lives on: %B-like (0..1) -> 0/1, 0.1/0.9 ..., 0.5 mid; 0..100 oscillators -> 20/80 ... and 50;
+ * -100..0 (Williams) -> -80/-20 ...; anything else -> quantiles of the line itself (training part only). `pairs` are [low, high] zone edges,
+ * `mids` are single cross levels.
+ */
+export function levelGrid(v: number[], upto: number, depth: number): { kind: string; pairs: [number, number][]; mids: number[] } {
+  const lo1 = q(v, 0.01, upto), hi99 = q(v, 0.99, upto)
+  const take = depth <= 1 ? 2 : depth === 2 ? 3 : 5
+  let kind = 'quantile'
+  let pairs: [number, number][] = [], mids: number[] = []
+  if (fin(lo1) && fin(hi99)) {
+    if (lo1 >= -0.7 && hi99 <= 1.7 && hi99 > 0.7 && lo1 < 0.3) {
+      kind = 'unit (%B-like 0..1)'
+      pairs = [[0, 1], [0.1, 0.9], [0.2, 0.8], [0.05, 0.95], [-0.1, 1.1]]; mids = [0.5, 0.3, 0.7, 0.4, 0.6]
+    } else if (lo1 >= -8 && hi99 <= 108 && hi99 > 60) {
+      kind = '0..100'
+      pairs = [[30, 70], [20, 80], [10, 90], [25, 75], [35, 65]]; mids = [50, 40, 60, 45, 55]
+    } else if (hi99 <= 8 && lo1 >= -108 && lo1 < -60) {
+      kind = '-100..0'
+      pairs = [[-80, -20], [-90, -10], [-70, -30], [-85, -15], [-65, -35]]; mids = [-50, -40, -60, -45, -55]
+    }
+  }
+  if (!pairs.length) {
+    for (const pc of [0.2, 0.1, 0.3, 0.05, 0.15]) { const a = r4(q(v, pc, upto)), b = r4(q(v, 1 - pc, upto)); if (fin(a) && fin(b) && b > a) pairs.push([a, b]) }
+    for (const pc of [0.5, 0.35, 0.65, 0.25, 0.75]) { const m = r4(q(v, pc, upto)); if (fin(m)) mids.push(m) }
+    const zeroStraddle = fin(lo1) && fin(hi99) && lo1 < 0 && hi99 > 0
+    if (zeroStraddle) mids.unshift(0)
+  }
+  const uniq = (a: number[]) => [...new Set(a)]
+  return { kind, pairs: pairs.slice(0, take), mids: uniq(mids).slice(0, take) }
+}
+
+/** which scenario family a rule belongs to (the UI's scenario chips) */
+export const SCENARIO_GROUPS: { id: string; label: string; desc: string; rules: string[] }[] = [
+  { id: 'cross', label: 'cross a level', desc: 'the line crosses a level up = call, down = put (e.g. %B through 0.5, RSI through 50) and crosses of zero', rules: ['lvlx', 'cross0'] },
+  { id: 'breakout', label: 'breakout', desc: 'crosses above the upper level = call, below the lower level = put (e.g. %B through 1 / 0). Its fade is the touch / extreme reversal', rules: ['brk'] },
+  { id: 'reentry', label: 're-entry', desc: 'comes back inside after having been beyond a level (e.g. %B back under 1 = put, back over 0 = call)', rules: ['zone'] },
+  { id: 'turn', label: 'turn', desc: 'the line turns direction, or turns while beyond a level', rules: ['turn', 'turnz'] },
+  { id: 'signal', label: 'signal / price / arrows', desc: 'two lines cross, price crosses an overlay line, arrow markers', rules: ['sig', 'price', 'marker'] },
+  { id: 'filter', label: 'confirm state (combinations only)', desc: 'line above / below a level as a confirmation for another indicator\'s signal; never traded alone', rules: ['state'] },
+]
+const ruleGroup = (rule: string) => SCENARIO_GROUPS.find((g) => g.rules.includes(rule))?.id ?? 'signal'
+export const isFilterRule = (rule: string) => rule === 'state'
+
 /** decide which rules an indicator supports, from its default output; excludes repainters and indicators with no usable output */
-export function labPrepare(candles: Candle[], id: string, cache: LabCache, budgetMs = 2500): LabPrep {
+export function labPrepare(candles: Candle[], id: string, cache: LabCache, budgetMs = 2500, opts: { depth?: number; scenarios?: string[] } = {}): LabPrep {
   const def = getIndicatorDef(id)
   const base: LabPrep = { id, name: def?.name ?? id, ok: false, variants: [], rules: [] }
   if (!def) return { ...base, why: 'unknown indicator' }
   const n = candles.length
-  const variants = variantsOf(id)
+  const depth = Math.max(1, Math.min(3, Math.round(opts.depth ?? 2)))
+  const variants = variantsOf(id, depth)
   const t0 = Date.now()
   const o = labCompute(candles, id, variants[0], cache)
   if (!o) return { ...base, why: 'could not compute' }
@@ -127,9 +176,16 @@ export function labPrepare(candles: Candle[], id: string, cache: LabCache, budge
     if (def.pane === 'overlay' || (def.pane === 'sub' && si === 0)) rules.push({ rule: 'turn', label: `${s.name} turns`, params: { s: si, sn: fieldOf(s.name) } })
     if (def.pane === 'overlay' && s.name !== 'hist') rules.push({ rule: 'price', label: `price crosses ${s.name}`, params: { s: si, sn: fieldOf(s.name) } })
     if (def.pane === 'sub' && si === 0) {
-      for (const pc of [0.1, 0.2]) {
-        const lo = q(s.v, pc, split), hi = q(s.v, 1 - pc, split)
-        if (fin(lo) && fin(hi) && hi > lo) rules.push({ rule: 'zone', label: `${s.name} re-enters from its ${Math.round(pc * 100)}% extremes`, params: { s: si, sn: fieldOf(s.name), lo, hi } })
+      const g = levelGrid(s.v, split, depth)
+      const sn = fieldOf(s.name)
+      for (const [lo, hi] of g.pairs) {
+        rules.push({ rule: 'zone', label: `${s.name} comes back inside ${fmtN(lo)} / ${fmtN(hi)}`, params: { s: si, sn, lo, hi } })
+        rules.push({ rule: 'brk', label: `${s.name} breaks out through ${fmtN(hi)} (up) / ${fmtN(lo)} (down)`, params: { s: si, sn, lo, hi } })
+        rules.push({ rule: 'turnz', label: `${s.name} turns beyond ${fmtN(lo)} / ${fmtN(hi)}`, params: { s: si, sn, lo, hi } })
+      }
+      for (const lv of g.mids) {
+        rules.push({ rule: 'lvlx', label: `${s.name} crosses ${fmtN(lv)}`, params: { s: si, sn, lv } })
+        rules.push({ rule: 'state', label: `${s.name} above / below ${fmtN(lv)} (confirmation)`, params: { s: si, sn, lv } })
       }
     }
   })
@@ -137,8 +193,10 @@ export function labPrepare(candles: Candle[], id: string, cache: LabCache, budge
     if (S[a].name === 'hist' || S[b].name === 'hist') continue
     rules.push({ rule: 'sig', label: `${S[a].name} crosses ${S[b].name}`, params: { a, b, an: fieldOf(S[a].name), bn: fieldOf(S[b].name) } })
   }
-  if (!rules.length) return { ...base, why: 'output has no line/marker pattern the lab can turn into call/put' }
-  return { id, name: def.name, ok: true, variants, rules }
+  const want = new Set((opts.scenarios ?? []).map(String))
+  const kept = want.size ? rules.filter((r) => want.has(ruleGroup(r.rule))) : rules
+  if (!kept.length) return { ...base, why: want.size ? 'none of the chosen scenarios applies to this indicator' : 'output has no line/marker pattern the lab can turn into call/put' }
+  return { id, name: def.name, ok: true, variants, rules: kept }
 }
 
 /** per-bar direction (+1 call, -1 put, 0 none) of one rule on one parameter set, FOLLOW mode */
@@ -165,6 +223,22 @@ export function labDir(candles: Candle[], id: string, params: Record<string, num
     const v = S[Number(rp.s)]?.v; if (!v) return dir
     const lo = Number(rp.lo), hi = Number(rp.hi)
     for (let i = 1; i < n; i++) { if (!fin(v[i]) || !fin(v[i - 1])) continue; if (v[i - 1] < lo && v[i] >= lo) dir[i] = 1; else if (v[i - 1] > hi && v[i] <= hi) dir[i] = -1 }
+  } else if (rule === 'brk') {
+    const v = S[Number(rp.s)]?.v; if (!v) return dir
+    const lo = Number(rp.lo), hi = Number(rp.hi)
+    for (let i = 1; i < n; i++) { if (!fin(v[i]) || !fin(v[i - 1])) continue; if (v[i] > hi && v[i - 1] <= hi) dir[i] = 1; else if (v[i] < lo && v[i - 1] >= lo) dir[i] = -1 }
+  } else if (rule === 'lvlx') {
+    const v = S[Number(rp.s)]?.v; if (!v) return dir
+    const lv = Number(rp.lv)
+    for (let i = 1; i < n; i++) { if (!fin(v[i]) || !fin(v[i - 1])) continue; if (v[i] > lv && v[i - 1] <= lv) dir[i] = 1; else if (v[i] < lv && v[i - 1] >= lv) dir[i] = -1 }
+  } else if (rule === 'turnz') {
+    const v = S[Number(rp.s)]?.v; if (!v) return dir
+    const lo = Number(rp.lo), hi = Number(rp.hi)
+    for (let i = 2; i < n; i++) { if (![v[i], v[i - 1], v[i - 2]].every(fin)) continue; if (v[i] > v[i - 1] && v[i - 1] <= v[i - 2] && v[i - 1] < lo) dir[i] = 1; else if (v[i] < v[i - 1] && v[i - 1] >= v[i - 2] && v[i - 1] > hi) dir[i] = -1 }
+  } else if (rule === 'state') {
+    const v = S[Number(rp.s)]?.v; if (!v) return dir
+    const lv = Number(rp.lv)
+    for (let i = 0; i < n; i++) { if (!fin(v[i])) continue; if (v[i] > lv) dir[i] = 1; else if (v[i] < lv) dir[i] = -1 }
   }
   return dir
 }
@@ -209,7 +283,7 @@ export function labMslCore(
     return v
   }
   const at = (v: string, n: number) => `${v}[${ix(n)}]`
-  const lvl = (key: string, v: number) => (asInput ? asInput(`${key}`, v, v - Math.abs(v) * 2 - 1, v + Math.abs(v) * 2 + 1, key === 'lo' ? 'Lower level' : 'Upper level') : fmtN(v))
+  const lvl = (key: string, v: number) => (asInput ? asInput(`${key}`, v, v - Math.abs(v) * 2 - 1, v + Math.abs(v) * 2 + 1, key === 'lo' ? 'Lower level' : key === 'hi' ? 'Upper level' : 'Level') : fmtN(v))
   let call = 'false', put = 'false'
   if (rule === 'marker') {
     const u = ser('markUp'), d = ser('markDown')
@@ -230,6 +304,22 @@ export function labMslCore(
     const v = ser(String(rp.sn))
     const lo = lvl('lo', Number(rp.lo)), hi = lvl('hi', Number(rp.hi))
     call = `${at(v, 2)} < ${lo} and ${at(v, 1)} >= ${lo}`; put = `${at(v, 2)} > ${hi} and ${at(v, 1)} <= ${hi}`
+  } else if (rule === 'brk') {
+    const v = ser(String(rp.sn))
+    const lo = lvl('lo', Number(rp.lo)), hi = lvl('hi', Number(rp.hi))
+    call = `${at(v, 1)} > ${hi} and ${at(v, 2)} <= ${hi}`; put = `${at(v, 1)} < ${lo} and ${at(v, 2)} >= ${lo}`
+  } else if (rule === 'lvlx') {
+    const v = ser(String(rp.sn))
+    const lv = lvl('lv', Number(rp.lv))
+    call = `${at(v, 1)} > ${lv} and ${at(v, 2)} <= ${lv}`; put = `${at(v, 1)} < ${lv} and ${at(v, 2)} >= ${lv}`
+  } else if (rule === 'turnz') {
+    const v = ser(String(rp.sn))
+    const lo = lvl('lo', Number(rp.lo)), hi = lvl('hi', Number(rp.hi))
+    call = `${at(v, 1)} > ${at(v, 2)} and ${at(v, 2)} <= ${at(v, 3)} and ${at(v, 2)} < ${lo}`; put = `${at(v, 1)} < ${at(v, 2)} and ${at(v, 2)} >= ${at(v, 3)} and ${at(v, 2)} > ${hi}`
+  } else if (rule === 'state') {
+    const v = ser(String(rp.sn))
+    const lv = lvl('lv', Number(rp.lv))
+    call = `${at(v, 1)} > ${lv}`; put = `${at(v, 1)} < ${lv}`
   } else return null
   return { lets, call, put }
 }

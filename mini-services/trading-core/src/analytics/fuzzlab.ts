@@ -27,7 +27,7 @@ export type { RegimeSection } from './fuzzlab-regime'
 export type { ComboReport } from './fuzzlab-combo'
 import { strategyToMsl, MSL_CONVERTIBLE } from '../strategies/tomsl'
 import { setBudget, clearBudget, BudgetError } from '../lib/budget'
-import { labPrepare, labDir, labMslCore, type LabCache } from './fuzzlab-lab'
+import { labPrepare, labDir, labMslCore, isFilterRule, type LabCache } from './fuzzlab-lab'
 import { candlePatternDirs, CANDLE_ONLY_NAMES } from './patterns'
 import { listRegistry } from './registry'
 import { chartDirs, chartMsl, chartGrid, trUnit, type ChartKind } from './fuzzlab-chart'
@@ -372,7 +372,7 @@ export interface FuzzOpts {
 }
 export const DEFAULT_FUZZ: FuzzOpts = {
   barMinutes: 1, expiryBars: [1, 2, 3, 5], payout: 0.85, trainFrac: 0.6, keep: 150, top: 10,
-  minTrainTrades: 30, minHoldoutTrades: 20, comboFrom: 18, comboWindows: [1, 3, 6], maxCombos: 1500, warmup: 120, utcOffsetHours: 0,
+  minTrainTrades: 30, minHoldoutTrades: 20, comboFrom: 24, comboWindows: [1, 3, 6], maxCombos: 2500, warmup: 120, utcOffsetHours: 0,
 }
 
 export interface SetupDef {
@@ -380,6 +380,21 @@ export interface SetupDef {
   parts: Component[]
   window: number
   expiryBars: number
+  /** only trade when the entry moment (close of the signal bar) falls in these UTC hours [from, to); wraps midnight when from > to */
+  gate?: HourGate
+}
+export interface HourGate { from: number; to: number; label: string }
+/** the trading sessions tried as a gate on every strong setup */
+export const SESSION_GATES: HourGate[] = [
+  { from: 0, to: 8, label: 'Asia 00-08' }, { from: 7, to: 16, label: 'London 07-16' }, { from: 12, to: 21, label: 'New York 12-21' }, { from: 12, to: 16, label: 'London/NY overlap 12-16' },
+  { from: 0, to: 4, label: '00-04' }, { from: 4, to: 8, label: '04-08' }, { from: 8, to: 12, label: '08-12' }, { from: 16, to: 20, label: '16-20' }, { from: 20, to: 24, label: '20-24' },
+]
+export const gateOk = (h: number, g: HourGate) => (g.from <= g.to ? h >= g.from && h < g.to : h >= g.from || h < g.to)
+/** zero the direction outside the gate; hour is read at the entry instant = close of the signal bar */
+export function applyGate(dir: ArrayLike<number>, g: HourGate, candles: { time: number }[], barMinutes: number): Int8Array {
+  const out = new Int8Array(dir.length)
+  for (let i = 0; i < dir.length; i++) { if (!dir[i]) continue; const h = Math.floor((((candles[i].time + barMinutes * 60) % 86400) + 86400) % 86400 / 3600); if (gateOk(h, g)) out[i] = dir[i] }
+  return out
 }
 interface Stat { trades: number; wins: number }
 interface Eval { idx: number[]; dirs: Int8Array | number[]; train: Stat; test: Stat }
@@ -475,6 +490,16 @@ export interface SetupReport {
   verdictWhy: string
   train: { trades: number; winRate: number | null; low95: number | null }
   holdout: { trades: number; winRate: number | null; low95: number | null; lowDeflated: number | null; folds: (number | null)[] }
+  /** the same fixed setup judged on equal consecutive time slices of the whole history (no refit): does it hold through time, not just on one holdout */
+  walk?: { slices: { trades: number; winRate: number | null; held: boolean | null }[]; held: number; of: number; consistent: boolean }
+  /** holdout lower bound widened for EVERY setup tried on the training slice (stricter than the carried-K widening) */
+  lowAllTrials?: number | null
+  /** nearby settings (each period / level nudged up and down): how many of them still beat breakeven on the whole history */
+  /** money view at the real payout, 1 unit staked per trade, one trade at a time */
+  risk?: { maxDrawdown: number; profitFactor: number | null; longestWinStreak: number; endingUnits: number; worstDayUnits: number | null; breakevenWinRate: number }
+  /** filled by the plugin after a multi-pair run: on how many of the searched pairs the same setup also cleared breakeven on its holdout */
+  crossPair?: { pairs: number; of: number; assets: string[] }
+  stability?: { neighbours: number; held: number; plateau: boolean; note: string } | null
   all: { trades: number; wins: number; winRate: number | null; expectancy: number | null; netPnlPer1: number | null }
   calls: { trades: number; winRate: number | null }
   puts: { trades: number; winRate: number | null }
@@ -644,8 +669,9 @@ export function exportMsl(setup: SetupDef, title: string, barMinutes = 1): strin
     for (let b = 0; b < setup.window; b++) terms.push(`(${mslEvent(c, b, tagOf(c))[side]})`)
     return terms.join(' or ')
   }
-  const callTerms = [`(${ev0.call})`, ...rest.map((c) => `(${within(c, 'call')})`)]
-  const putTerms = [`(${ev0.put})`, ...rest.map((c) => `(${within(c, 'put')})`)]
+  const gateTerm = setup.gate ? [setup.gate.from <= setup.gate.to ? `(clock.hour() >= ${setup.gate.from} and clock.hour() < ${setup.gate.to})` : `(clock.hour() >= ${setup.gate.from} or clock.hour() < ${setup.gate.to})`] : []
+  const callTerms = [`(${ev0.call})`, ...rest.map((c) => `(${within(c, 'call')})`), ...gateTerm]
+  const putTerms = [`(${ev0.put})`, ...rest.map((c) => `(${within(c, 'put')})`), ...gateTerm]
   const pre = first.family === 'chart' ? (() => { const m = chartMsl(first.params.kind as ChartKind, first.params, 'ct', true); return [...m.configs, ...m.lets] })() : []
   setup.parts.forEach((c) => { if (c.family === 'lab') { const m = labMslCore(c.params, tagOf(c), (n) => `-${n}`, (n) => `ohlc(-${n}).c`); if (m) pre.push(...m.lets) } })
   return [
@@ -676,9 +702,27 @@ export const jaccard = (a: number[], b: number[]): number => {
 
 export interface FuzzProgress { phase: string; done: number; total: number }
 
+
+/** nudge every numeric parameter of a component up and down; returns the variants (labels are for the report only) */
+function nudgeComponent(c: Component): Component[] {
+  const out: Component[] = []
+  const bump = (v: number, f: number) => { const x = v * f; const r = Number.isInteger(v) ? Math.round(x) : Math.round(x * 1e4) / 1e4; return r === v ? (Number.isInteger(v) ? v + (f > 1 ? 1 : -1) : x) : r }
+  const mk = (params: Record<string, number | string>, tag: string): Component => ({ ...c, id: `${c.id}~${tag}`, params })
+  for (const [k, v] of Object.entries(c.params)) {
+    if (typeof v === 'number' && Number.isFinite(v) && v !== 0 && !/^(off|age|n_?bars|window)$/i.test(k)) {
+      for (const f of [0.8, 1.25]) { const nv = bump(v, f); if (nv !== v && nv > 0 === v > 0 && (!Number.isInteger(v) || nv >= 1)) out.push(mk({ ...c.params, [k]: nv }, `${k}${f}`)) }
+    } else if (k === 'vp' && typeof v === 'string') {
+      try {
+        const vp = JSON.parse(v) as Record<string, unknown>
+        for (const [pk, pv] of Object.entries(vp)) if (typeof pv === 'number' && pv > 0) for (const f of [0.8, 1.25]) { const nv = bump(pv, f); if (nv !== pv && (!Number.isInteger(pv) || nv >= 2)) out.push(mk({ ...c.params, vp: JSON.stringify({ ...vp, [pk]: nv }) }, `vp${pk}${f}`)) }
+      } catch { /* not json */ }
+    }
+  }
+  return out.slice(0, 8)
+}
 export async function runFuzz(
   candles: Candle[],
-  o: Partial<FuzzOpts> & { families?: FuzzFamilyId[]; thin?: number; verify?: boolean; regimeSearch?: boolean; regimeBudgetMs?: number; chartKinds?: string[]; searchMode?: 'both' | 'singles' | 'combos'; triggerFamilies?: string[] },
+  o: Partial<FuzzOpts> & { families?: FuzzFamilyId[]; thin?: number; verify?: boolean; regimeSearch?: boolean; regimeBudgetMs?: number; chartKinds?: string[]; depth?: number; scenarios?: string[]; searchMode?: 'both' | 'singles' | 'combos'; triggerFamilies?: string[]; sessionGates?: boolean; evolve?: boolean },
   hooks: { yieldNow?: () => Promise<void>; cancelled?: () => boolean; progress?: (p: FuzzProgress) => void } = {},
 ): Promise<FuzzResult> {
   const opt: FuzzOpts = { ...DEFAULT_FUZZ, ...o }
@@ -704,7 +748,7 @@ export async function runFuzz(
   for (let li = 0; li < labIds.length; li++) {
     if (cancelled()) return empty('cancelled')
     if (li % 3 === 0) { prog({ phase: 'preparing indicator lab indicators', done: li, total: labIds.length }); await yieldNow() }
-    const pr = labPrepare(candles, labIds[li], cx.lab)
+    const pr = labPrepare(candles, labIds[li], cx.lab, 2500, { depth: o.depth, scenarios: o.scenarios })
     if (!pr.ok) { labSkipped.push({ id: pr.id, name: pr.name, why: pr.why ?? 'unusable' }); continue }
     for (const vp of pr.variants) for (const r of pr.rules) for (const mode of ['follow', 'fade'] as const) {
       const params = { ind: pr.id, vp: JSON.stringify(vp), rule: r.rule, rp: JSON.stringify(r.params) }
@@ -726,6 +770,8 @@ export async function runFuzz(
   const dirs = new Map<string, Int8Array>()
   const trainStat = (dir: ArrayLike<number>, e: number) => winStat(cx, dir, lo, split, e)
 
+  /** a confirmation-state component (e.g. RSI above 50): never traded alone, only used as an extra condition inside a combination */
+  const isFilter = (c: Component) => c.family === 'lab' && isFilterRule(String(c.params.rule))
   interface Cand { def: SetupDef; dir: ArrayLike<number>; train: Stat; low: number }
   const cands: Cand[] = []
   let trialsTrain = 0
@@ -742,7 +788,7 @@ export async function runFuzz(
     const c = comps[ci]
     const d = computeDir(cx, c)
     dirs.set(c.id, d)
-    for (const e of opt.expiryBars) consider({ parts: [c], window: 1, expiryBars: e }, d)
+    if (!isFilter(c)) for (const e of opt.expiryBars) consider({ parts: [c], window: 1, expiryBars: e }, d)
     if (ci % 25 === 0) { prog({ phase: 'single indicators', done: ci, total: comps.length }); await yieldNow() }
   }
 
@@ -777,6 +823,16 @@ export async function runFuzz(
     if (a.id === b.id || a.id === c.id || b.id >= c.id || srcKey(a) === srcKey(b) || srcKey(a) === srcKey(c) || srcKey(b) === srcKey(c) || b.family === 'chart' || c.family === 'chart') continue
     for (const w of opt.comboWindows) comboDefs.push({ parts: [a, b, c], w })
   }
+  // confirmation states: a trigger plus an indicator that must be in the right state (same direction) at that moment or within the window - the way people stack indicators
+  const filterComps = comps.filter(isFilter)
+  if (searchMode !== 'singles' && filterComps.length) {
+    const trigPool = [...bestPerComp.values()].filter((c) => !trigFam.size || trigFam.has(c.def.parts[0].family)).sort((a, b) => b.low - a.low)
+    const trig = diverse(trigPool, Math.min(opt.comboFrom, 14))
+    for (const a of trig) for (const f of filterComps) {
+      if (srcKey(a) === srcKey(f)) continue
+      for (const w of [1, 3]) comboDefs.push({ parts: [a, f], w })
+    }
+  }
   // spread the cap evenly instead of cutting the tail
   const stride = Math.max(1, Math.ceil(comboDefs.length / opt.maxCombos))
   const chosen = comboDefs.filter((_, i) => i % stride === 0).slice(0, opt.maxCombos)
@@ -789,6 +845,61 @@ export async function runFuzz(
     combos++
     for (const e of opt.expiryBars) consider({ parts, window: w, expiryBars: e }, d)
     if (i % 40 === 0) { prog({ phase: 'combinations', done: i, total: chosen.length }); await yieldNow() }
+  }
+  // evolution: breed new setups from the best ones - nudge a setting, swap a follower, add a 3rd/4th confirming indicator, change the window or expiry. Children are judged on TRAINING only and every one counts as a trial.
+  if (o.evolve !== false && cands.length >= 6 && searchMode !== 'singles') {
+    let rs = 987654321
+    const rnd = () => (rs = (rs * 1664525 + 1013904223) % 4294967296) / 4294967296
+    const pick = <T,>(a: T[]): T => a[Math.floor(rnd() * a.length)]
+    const known = new Set(cands.map((c) => `${c.def.parts.map((p) => p.id).join('&')}|${c.def.window}|${c.def.expiryBars}|${c.def.gate?.label ?? ''}`))
+    const pool = [...bestPerComp.values()].map((c) => c.def.parts[0]).filter((c) => !isFilter(c) && c.family !== 'chart')
+    const t0 = Date.now()
+    const gens = 4, kids = 90
+    for (let g = 0; g < gens && Date.now() - t0 < 25_000; g++) {
+      prog({ phase: `evolving setups (generation ${g + 1} of ${gens})`, done: g, total: gens }); await yieldNow()
+      if (cancelled()) return empty('cancelled')
+      const parents = [...cands].sort((a, b) => b.low - a.low).slice(0, 30)
+      for (let k = 0; k < kids; k++) {
+        const par = pick(parents)
+        let parts = [...par.def.parts], window = par.def.window, expiryBars = par.def.expiryBars
+        const m = rnd()
+        try {
+          if (m < 0.35) { // nudge one part's setting
+            const i = Math.floor(rnd() * parts.length); const nb = nudgeComponent(parts[i]); if (!nb.length) continue
+            const c = pick(nb); if (!dirs.has(c.id)) dirs.set(c.id, computeDir(cx, c)); parts[i] = c
+          } else if (m < 0.55 && parts.length > 1) { // swap a follower for another indicator
+            const i = 1 + Math.floor(rnd() * (parts.length - 1)); const c = pick(pool)
+            if (parts.some((q, qi) => qi !== i && srcKey(q) === srcKey(c))) continue
+            parts[i] = c
+          } else if (m < 0.8 && parts.length < 4) { // add a confirming indicator
+            const c = pick(pool); if (parts.some((q) => srcKey(q) === srcKey(c))) continue
+            parts = [...parts, c]
+          } else if (m < 0.9) window = pick(opt.comboWindows)
+          else expiryBars = pick(opt.expiryBars)
+        } catch { continue }
+        const key = `${parts.map((p) => p.id).join('&')}|${window}|${expiryBars}|${par.def.gate?.label ?? ''}`
+        if (known.has(key)) continue
+        known.add(key)
+        let d: ArrayLike<number> = combineDir(parts.map((p) => ({ dir: dirs.get(p.id)! })), window)
+        if (par.def.gate) d = applyGate(d, par.def.gate, candles, opt.barMinutes)
+        trialsTrain++
+        const { st } = trainStat(d, expiryBars)
+        if (st.trades < opt.minTrainTrades) continue
+        cands.push({ def: { parts, window, expiryBars, ...(par.def.gate ? { gate: par.def.gate } : {}) }, dir: d, train: st, low: wilsonLowZ(st.wins, st.trades, 1.96) ?? -1 })
+      }
+    }
+  }
+  // session gates: the strongest setups (by training) re-tried inside each trading session / 4-hour block. Every one counts as a trial, so the luck correction grows with them.
+  if (o.sessionGates !== false) {
+    prog({ phase: 'session gates', done: 0, total: 1 }); await yieldNow()
+    const base = [...cands].sort((a, b) => b.low - a.low).slice(0, 40)
+    for (const b of base) for (const g of SESSION_GATES) {
+      const gd = applyGate(b.dir, g, candles, opt.barMinutes)
+      const { st } = trainStat(gd, b.def.expiryBars)
+      trialsTrain++
+      if (st.trades < Math.max(10, Math.floor(opt.minTrainTrades * 0.6))) continue
+      cands.push({ def: { ...b.def, gate: g }, dir: gd, train: st, low: wilsonLowZ(st.wins, st.trades, 1.96) ?? -1 })
+    }
   }
   if (searchMode === 'combos') for (let i = cands.length - 1; i >= 0; i--) if (cands[i].def.parts.length < 2) cands.splice(i, 1)
   if (!cands.length) return empty(searchMode === 'combos' ? 'no combination produced enough trades on the training slice - pick more indicators, allow more trigger families, or use a longer history' : 'no setup produced enough trades on the training slice - try a longer history or a lower timeframe')
@@ -862,7 +973,39 @@ export async function runFuzz(
     else if (lowDef !== null && lowDef > be && foldsOk && foldsSeen) { verdict = 'survives'; why = `holdout lower bound ${pct(lowDef)} (widened for ${K} candidates) clears breakeven ${pct(be)} and both holdout halves held` }
     else if (low95h !== null && low95h > be) { verdict = 'borderline'; why = `holdout clears breakeven at plain 95% (${pct(low95h)}) but not once ${K} candidates are accounted for (${pct(lowDef)})` }
     else why = `holdout win rate ${pct(hw)} on ${s.hold.trades} trades; lower bound ${pct(low95h)} does not clear breakeven ${pct(be)}`
-    const title = def.parts.map((p) => p.label).join(def.parts.length > 1 ? ` + (within ${def.window} bars) ` : '')
+    // walk-forward style consistency: the same fixed setup on 5 consecutive slices of the whole history
+    const SL = 5, sw = (hi - lo) / SL
+    const wSlices = Array.from({ length: SL }, (_, k) => { const st = winStat(cx, s.c.dir, Math.floor(lo + k * sw), Math.floor(lo + (k + 1) * sw), e).st; return { trades: st.trades, winRate: st.trades ? st.wins / st.trades : null, held: st.trades >= 8 ? st.wins / st.trades >= be : null } })
+    const seen = wSlices.filter((x) => x.held !== null), heldN = seen.filter((x) => x.held).length
+    const walk = { slices: wSlices, held: heldN, of: seen.length, consistent: seen.length >= 3 && heldN >= Math.ceil(seen.length * 0.6) }
+    const zAll = normInv(1 - 0.05 / Math.max(1, trialsTrain))
+    const lowAllTrials = s.hold.trades >= opt.minHoldoutTrades ? wilsonLowZ(s.hold.wins, s.hold.trades, zAll) : null
+    // parameter plateau: nudge each period/level of each part up and down and re-run on the whole history
+    let stability: SetupReport['stability'] = null
+    try {
+      let tried = 0, heldNb = 0
+      for (let pi = 0; pi < def.parts.length && tried < 16; pi++) {
+        for (const nb of nudgeComponent(def.parts[pi])) {
+          if (tried >= 16) break
+          const nd = computeDir(cx, nb)
+          const parts = def.parts.map((q, qi) => ({ dir: qi === pi ? nd : dirs.get(q.id)! }))
+          let dd: ArrayLike<number> = combineDir(parts, def.window)
+          if (def.gate) dd = applyGate(dd, def.gate, candles, opt.barMinutes)
+          const st = winStat(cx, dd, lo, hi, e).st
+          if (st.trades < 20) continue
+          tried++
+          if (st.wins / st.trades >= be) heldNb++
+        }
+      }
+      if (tried >= 3) stability = { neighbours: tried, held: heldNb, plateau: heldNb >= Math.ceil(tried * 0.7), note: heldNb >= Math.ceil(tried * 0.7) ? `${heldNb} of ${tried} nearby settings also beat breakeven: a plateau, not a lucky spike` : `only ${heldNb} of ${tried} nearby settings beat breakeven: this looks like a spike at one exact setting` }
+    } catch { stability = null }
+    if (verdict === 'survives' && !walk.consistent && walk.of >= 3) { verdict = 'borderline'; why += `; but it beat breakeven in only ${walk.held} of ${walk.of} time slices, so it is not consistent through time` }
+    if (verdict === 'survives' && stability && !stability.plateau) { verdict = 'borderline'; why += `; ${stability.note}` }
+    let eq = 0, peak = 0, mdd = 0, gw = 0, gl = 0, ws = 0, bestWs = 0
+    const dayPnl = new Map<number, number>()
+    res.forEach((w, k) => { const u = w ? opt.payout : -1; eq += u; if (w) { gw += u; ws++; bestWs = Math.max(bestWs, ws) } else { gl += 1; ws = 0 } peak = Math.max(peak, eq); mdd = Math.max(mdd, peak - eq); const dk = Math.floor(candles[idx[k]].time / 86400); dayPnl.set(dk, (dayPnl.get(dk) ?? 0) + u) })
+    const risk = { maxDrawdown: mdd, profitFactor: gl ? gw / gl : null, longestWinStreak: bestWs, endingUnits: eq, worstDayUnits: dayPnl.size ? Math.min(...dayPnl.values()) : null, breakevenWinRate: be }
+    const title = def.parts.map((p) => p.label).join(def.parts.length > 1 ? ` + (within ${def.window} bars) ` : '') + (def.gate ? ` | only ${def.gate.label} UTC` : '')
     const exportable = !def.parts.some((p) => p.family === 'fractal' && p.params.how === 'break')
     const msl = exportMsl(def, title, opt.barMinutes)
     let verified: SetupReport['verifiedWithMsl'] = null
@@ -885,6 +1028,7 @@ export async function runFuzz(
       expiryBars: e, expiryMin: e * opt.barMinutes, verdict, verdictWhy: why,
       train: { trades: s.c.train.trades, winRate: s.c.train.trades ? s.c.train.wins / s.c.train.trades : null, low95: wilsonLowZ(s.c.train.wins, s.c.train.trades, 1.96) },
       holdout: { trades: s.hold.trades, winRate: hw, low95: low95h, lowDeflated: lowDef, folds: s.folds },
+      walk, lowAllTrials, stability, risk,
       all: { trades: idx.length, wins, winRate: wr, expectancy: idx.length ? pnl! / idx.length : null, netPnlPer1: pnl },
       calls: side(calls), puts: side(puts), maxLosingStreak: maxStreak,
       tradesPerDay: spanDays ? idx.length / spanDays : null, bestHourUtc: best, worstHourUtc: worst,
@@ -969,14 +1113,15 @@ export async function runFuzz(
   return {
     ok: true, regime, bars: n, trainBars: split - lo, holdoutBars: hi - split, trialsTrain, trialsHoldout: K, zDeflated: zDef, breakeven: be,
     components: comps.length, combos, top, labSkipped,
-    note: `${combos} combinations of different indicators were tried (${cands.filter((c) => c.def.parts.length > 1).length} had enough training trades, ${carriedCombos} reached the holdout). Ranked on the first ${Math.round(opt.trainFrac * 100)}% of the history, then the best ${K} were scored on the unseen remainder with a lower bound widened for ${K} candidates (z=${zDef.toFixed(2)}). Archived history only; a setup that survives is a candidate to shadow-trade, not a promise.`,
+    note: `${cands.filter((c) => c.def.gate).length} session-gated and ${cands.filter((c) => c.def.parts.length > 2).length} 3-4 indicator setups also had enough training trades (${trialsTrain} setups tried in all). ${combos} combinations of different indicators were tried (${cands.filter((c) => c.def.parts.length > 1).length} had enough training trades, ${carriedCombos} reached the holdout). Ranked on the first ${Math.round(opt.trainFrac * 100)}% of the history, then the best ${K} were scored on the unseen remainder with a lower bound widened for ${K} candidates (z=${zDef.toFixed(2)}). Archived history only; a setup that survives is a candidate to shadow-trade, not a promise.`,
   }
 }
 
 /** native vs MSL for ONE setup (every fire, same window) - the proof the exported script trades what the search measured */
 export function verifyWithMsl(candles: Candle[], def: SetupDef, warmup = 120, barMinutes = 1, script?: string): { mslTrades: number; nativeTrades: number; mslWins: number; nativeWins: number; match: boolean; error?: string } {
   const cx = mkCtx(candles, warmup)
-  const dir = combineDir(def.parts.map((p) => ({ dir: computeDir(cx, p) })), def.window)
+  let dir: ArrayLike<number> = combineDir(def.parts.map((p) => ({ dir: computeDir(cx, p) })), def.window)
+  if (def.gate) dir = applyGate(dir, def.gate, candles, barMinutes)
   const e = def.expiryBars
   let nt = 0, nw = 0
   for (let i = warmup; i <= candles.length - 1 - e; i++) { const d = dir[i]; if (d === 0) continue; nt++; if ((cx.close[i + e] - cx.close[i]) * d > 0) nw++ }

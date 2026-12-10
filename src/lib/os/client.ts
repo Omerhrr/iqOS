@@ -6449,6 +6449,11 @@ export interface FuzzSetup {
   worstHourUtc: FuzzHour | null
   when: FuzzWhen
   luckBaseline: FuzzLuck
+  walk?: { slices: { trades: number; winRate: number | null; held: boolean | null }[]; held: number; of: number; consistent: boolean }
+  lowAllTrials?: number | null
+  stability?: { neighbours: number; held: number; plateau: boolean; note: string } | null
+  crossPair?: { pairs: number; of: number; assets: string[] }
+  risk?: { maxDrawdown: number; profitFactor: number | null; longestWinStreak: number; endingUnits: number; worstDayUnits: number | null; breakevenWinRate: number }
   breakeven: number
   msl: string
   verifiedWithMsl: { mslTrades: number; nativeTrades: number; match: boolean } | null
@@ -6479,6 +6484,11 @@ export interface FuzzMslSetup {
   worstHourUtc: FuzzHour | null
   when: FuzzWhen
   luckBaseline: FuzzLuck
+  walk?: { slices: { trades: number; winRate: number | null; held: boolean | null }[]; held: number; of: number; consistent: boolean }
+  lowAllTrials?: number | null
+  stability?: { neighbours: number; held: number; plateau: boolean; note: string } | null
+  crossPair?: { pairs: number; of: number; assets: string[] }
+  risk?: { maxDrawdown: number; profitFactor: number | null; longestWinStreak: number; endingUnits: number; worstDayUnits: number | null; breakevenWinRate: number }
   breakeven: number
   /** a ready-to-run version of the script: tuned input defaults, the measured expiry and an inputable time filter (msl mode only) */
   tuned?: FuzzTuned
@@ -6569,6 +6579,9 @@ export interface FuzzStartInput {
   families?: string[]
   chartKinds?: string[]
   searchMode?: 'both' | 'singles' | 'combos'
+  depth?: number
+  scenarios?: string[]
+  sessionGates?: boolean
   triggerFamilies?: string[]
   thin?: number
   top?: number
@@ -6583,6 +6596,7 @@ export interface FuzzCatalog {
   ok: boolean
   families: { id: string; label: string; group: string; desc: string }[]
   chartKinds?: { id: string; label: string; desc: string }[]
+  scenarioGroups?: { id: string; label: string; desc: string }[]
   strategies: { id: string; name: string; description: string; sweepable: boolean; mslConvertible?: boolean; params: { key: string; label: string; type: string; min?: number; max?: number; step?: number; default: number | string }[] }[]
 }
 export async function getFuzzCatalog(): Promise<FuzzCatalog> {
@@ -6593,6 +6607,27 @@ export async function getFuzz(): Promise<FuzzState> {
 }
 export async function startFuzz(input: FuzzStartInput): Promise<{ ok: boolean; total?: number; error?: string }> {
   return osPost('/fuzz_start', input)
+}
+export interface FuzzHistory {
+  ok: boolean
+  crossTf?: { asset: string; title: string; tf: string; verdict: string; winRate: number | null; otherTf: { tf: string; verdict: string; winRate: number | null }[] }[]
+  runs: { at: number; tf: string; assets: string[]; survives: number; setups: number }[]
+  compare: { prevAt: number; latestAt: number; rows: { asset: string; title: string; expiryBars: number; prevVerdict: string; prevWinRate: number | null; nowVerdict: string; nowWinRate: number | null; decayed: boolean }[] } | null
+  schedule: { enabled: boolean; everyHours: number; lastRunAt: number | null }
+}
+/** save a Fuzz Lab setup as a strategy and point a trader at it. Only the strategy and expiry are set - the trader's on/off switch, stake and pairs are left exactly as they are. */
+export async function sendSetupToTrader(engine: 'omni' | 'meta', name: string, script: string, tf: Timeframe, expiryMin: number): Promise<{ ok: boolean; id?: string; error?: string }> {
+  const saved = await saveMetaStrategy({ name, mode: 'all', conditions: [], script })
+  if (!saved.ok) return { ok: false, error: saved.error ?? 'could not save the strategy' }
+  const patch = engine === 'omni' ? { metaStrategyId: saved.id, tf, expiryMin } : { signalSource: 'meta-strategy', metaStrategyId: saved.id, tf, expiryMin }
+  const r = await osPost<{ ok: boolean; error?: string }>(engine === 'omni' ? '/omni_trader_config' : '/meta_trader_config', patch)
+  return { ok: r.ok, id: saved.id, error: r.error }
+}
+export async function getFuzzHistory(): Promise<FuzzHistory> {
+  return osGet('/fuzz_history')
+}
+export async function setFuzzSchedule(enabled: boolean, everyHours: number): Promise<{ ok: boolean; error?: string }> {
+  return osPost('/fuzz_schedule', { enabled, everyHours })
 }
 export async function clearFuzz(): Promise<{ ok: boolean; wasRunning: boolean }> {
   return osPost('/fuzz_clear', {})

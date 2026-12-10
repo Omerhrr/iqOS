@@ -9,7 +9,7 @@ import { chartMsl, type ChartKind } from './fuzzlab-chart'
 import { labMslCore, fmtN } from './fuzzlab-lab'
 
 const cap = (s: string) => s.charAt(0).toUpperCase() + s.slice(1)
-const TAGS = ['a', 'b', 'c']
+const TAGS = ['a', 'b', 'c', 'd']
 
 /** [min, max] an `input` is declared with, around the value the search found */
 function rangeFor(key: string, v: number): [number, number] {
@@ -215,8 +215,13 @@ export function buildStructuredMsl(def: SetupDef, title: string, barMinutes: num
     }
     body.push(`let ${t}Call = (${t}Mode == "fade" and ${t}RawPut) or (${t}Mode != "fade" and ${t}RawCall)`, `let ${t}Put = (${t}Mode == "fade" and ${t}RawCall) or (${t}Mode != "fade" and ${t}RawPut)`, '')
   })
-  const callAll = def.parts.map((_, i) => `${TAGS[i]}Call`).join(' and ')
-  const putAll = def.parts.map((_, i) => `${TAGS[i]}Put`).join(' and ')
+  if (def.gate) {
+    inputs.push(`input gateFrom = ${def.gate.from} min 0 max 24 "Only trade from this UTC hour (${def.gate.label})"`, `input gateTo = ${def.gate.to} min 0 max 24 "... until this UTC hour (exclusive; from > to wraps midnight)"`)
+    body.push('let gateHour = clock.hour()', 'let gateOk = (gateFrom <= gateTo and gateHour >= gateFrom and gateHour < gateTo) or (gateFrom > gateTo and (gateHour >= gateFrom or gateHour < gateTo))', '')
+  }
+  const gateAnd = def.gate ? ' and gateOk' : ''
+  const callAll = def.parts.map((_, i) => `${TAGS[i]}Call`).join(' and ') + gateAnd
+  const putAll = def.parts.map((_, i) => `${TAGS[i]}Put`).join(' and ') + gateAnd
   const script = [...head, ...inputs, '', ...body, `call when ${callAll}`, `put when ${putAll}`, 'confidence = 60', 'expiry = expiryMin', ''].join('\n')
   const inputNames = inputs.map((l) => /^input\s+(\w+)/.exec(l)![1])
   return { script, inputNames }
