@@ -35,6 +35,7 @@ import ExplainerTab from './ExplainerTab'
 import RegimePanel from './RegimePanel'
 import FuzzLabPanel from './FuzzLabPanel'
 import ReplayLab from './ReplayLab'
+import TabManager, { arrangeTabs, loadTabLayout, saveTabLayout, type TabLayout } from './TabManager'
 import CopyTradingPanel from './CopyTradingPanel'
 import ScriptPanelTab from './ScriptPanelTab'
 import { IndicatorStudio, ChartStudio, DrawingStudio } from './MslStudio'
@@ -95,6 +96,9 @@ export default function BottomTabs(props: BottomTabsProps) {
   const { positions, history, alerts, patterns, price, prices, asset, refreshPositions, onError, closedTick } = props
   const [full, setFull] = useState(false)
   const [tabValue, setTabValue] = useState('positions')
+  const [tabLayout, setTabLayoutState] = useState<TabLayout>({ order: [], hidden: [] })
+  useEffect(() => { setTabLayoutState(loadTabLayout()) }, [])
+  const setTabLayout = (l: TabLayout) => { setTabLayoutState(l); saveTabLayout(l) }
   const [spanels, setSpanels] = useState<ScriptPanelSpec[]>([])
   const [editSpanel, setEditSpanel] = useState<string | null>(null)
   const reloadSpanels = useCallback(() => {
@@ -350,7 +354,7 @@ export default function BottomTabs(props: BottomTabsProps) {
         <FullscreenButton active={full} onToggle={() => setFull((f) => !f)} />
       </div>
       <TabsList className="h-8 w-fit max-w-full shrink-0 justify-start gap-1 overflow-x-auto rounded-none border-b-0 bg-transparent p-0 [scrollbar-width:none] [&::-webkit-scrollbar]:hidden">
-        {tabList.map(([v, label]) => (
+        {arrangeTabs(tabList, tabLayout).filter(([v]) => !tabLayout.hidden.includes(v) || v === tabValue).map(([v, label]) => (
           <TabsTrigger
             key={v}
             value={v}
@@ -360,6 +364,7 @@ export default function BottomTabs(props: BottomTabsProps) {
           </TabsTrigger>
         ))}
       </TabsList>
+      <div className="ml-auto shrink-0 pr-1"><TabManager tabs={tabList} layout={tabLayout} onChange={setTabLayout} active={tabValue} /></div>
       </div>
 
       {/* POSITIONS */}

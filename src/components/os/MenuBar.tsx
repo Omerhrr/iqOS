@@ -17,6 +17,7 @@ import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs'
 import type { AccountState, AssetRow, ChartType, OsMode, RiskConfig, Timeframe } from '@/lib/os/client'
 import { CHART_TYPES, TIMEFRAMES, fmtClock, fmtMoney, fmtPct, osGet, osPost } from '@/lib/os/client'
 import ChartTypePicker from './ChartTypePicker'
+import PairSearch from './PairSearch'
 import type { PatternDetail } from './PairSignalPanel'
 
 interface Props {
@@ -151,25 +152,7 @@ export default function MenuBar(props: Props) {
 
       {/* selectors */}
       <div className="flex items-center gap-1.5">
-        <select
-          value={props.asset}
-          onChange={(e) => props.onSelectAsset(e.target.value)}
-          className="h-8 max-w-56 rounded border border-[#1c2739] bg-[#0d1420] px-2 font-mono text-[12px] font-semibold text-cyan-300 outline-none"
-        >
-          {(['forex', 'otc', 'crypto', 'commodity', 'stock', 'index'] as const).map((grp) => {
-            const items = props.assets.filter((a) => (grp === 'otc' ? a.otc : !a.otc && a.category === grp))
-            if (!items.length) return null
-            return (
-              <optgroup key={grp} label={grp.toUpperCase()} className="bg-[#0d1420]">
-                {items.map((a) => (
-                  <option key={a.ticker} value={a.ticker}>
-                    {a.ticker}
-                  </option>
-                ))}
-              </optgroup>
-            )
-          })}
-        </select>
+        <PairSearch assets={props.assets} value={props.asset} onChange={props.onSelectAsset} />
         <div className="flex max-w-[360px] overflow-x-auto rounded border border-[#1c2739] scrollbar-none">
           {TIMEFRAMES.map((t) => (
             <button
