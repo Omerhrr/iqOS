@@ -6,7 +6,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { CandlestickSeries, ColorType, createChart, createSeriesMarkers, type IChartApi, type IPriceLine, type ISeriesApi, type ISeriesMarkersPluginApi, type SeriesMarker, type Time, type UTCTimestamp } from 'lightweight-charts'
 import CodeAssistBar from './CodeAssistBar'
-import { getFuzzCatalog, getMetaStrategies, replayRules, replayRun, type FuzzCatalog, type MetaStrategySpec, type ReplayRunResult, type ReplaySourceInput, type ReplayTrade } from '@/lib/os/client'
+import { getFuzzCatalog, getMetaStrategies, replayRules, replayRun, type AssetRow, type FuzzCatalog, type MetaStrategySpec, type ReplayRunResult, type ReplaySourceInput, type ReplayTrade } from '@/lib/os/client'
 
 const UP = '#26a69a'
 const DOWN = '#ef5350'
@@ -50,7 +50,7 @@ function forming(b: [number, number, number, number, number], p: number) {
 
 const fmtT = (t: number) => new Date(t * 1000).toISOString().replace('T', ' ').slice(5, 16)
 
-export default function ReplayLab({ asset, assets, onError }: { asset: string; assets?: string[]; onError?: (m: string) => void }) {
+export default function ReplayLab({ asset, assets, onError }: { asset: string; assets?: AssetRow[]; onError?: (m: string) => void }) {
   const [kind, setKind] = useState<SrcKind>('script')
   const [script, setScript] = useState(STARTER)
   const [pair, setPair] = useState(asset)
@@ -252,7 +252,7 @@ export default function ReplayLab({ asset, assets, onError }: { asset: string; a
   const input = 'rounded border border-[#2a3750] bg-[#080d16] px-1.5 py-0.5 font-mono text-[10px] text-[#dbe4f0] outline-none focus:border-cyan-500/50'
   const chip = (on: boolean) => `rounded border px-1.5 py-0.5 font-mono text-[9.5px] ${on ? 'border-cyan-500/50 bg-cyan-500/10 text-cyan-300' : 'border-[#2a3750] text-[#7c8aa5] hover:text-[#aab6cc]'}`
   const lab = 'flex items-center gap-1 font-mono text-[9px] uppercase text-[#4b5a72]'
-  const pairs = useMemo(() => Array.from(new Set([pair, asset, ...(assets ?? [])].filter(Boolean))), [pair, asset, assets])
+  const pairs = useMemo(() => Array.from(new Set([pair, asset, ...(assets ?? []).map((a) => a.ticker)].filter(Boolean))), [pair, asset, assets])
   const needsExpiry = kind === 'strategy' || kind === 'indicator' || kind === 'candle'
 
   return (
