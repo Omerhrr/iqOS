@@ -29,7 +29,7 @@
 // Transpiler's syntax check for the two real-TypeScript kinds) are still
 // the thing that actually validates and persists it.
 import type { ChatMessage } from './llm'
-import { COPILOT_IDENTITY, MSL_SYNTAX_CORE_KNOWLEDGE, AI_LEARNING_AGENT_KNOWLEDGE, MSL_SYNTAX_CORE_KNOWLEDGE, META_STRATEGY_MSL_KNOWLEDGE, MSL_RAW_PRIMITIVES_KNOWLEDGE, MSL_MODEL_NAMESPACES_KNOWLEDGE } from './copilotKnowledge'
+import { COPILOT_IDENTITY, AI_LEARNING_AGENT_KNOWLEDGE, MSL_SYNTAX_CORE_KNOWLEDGE, META_STRATEGY_MSL_KNOWLEDGE, MSL_RAW_PRIMITIVES_KNOWLEDGE, MSL_MODEL_NAMESPACES_KNOWLEDGE } from './copilotKnowledge'
 
 export type CodeAssistKind = 'msl' | 'ai_lab_script' | 'builtin_strategy_ts' | 'meta_source_ts'
 
