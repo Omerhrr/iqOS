@@ -8,7 +8,7 @@ function series(n: number, seed = 7, dec = 5) { let s = seed; const r = () => (s
   for (let i = 0; i < n; i++) { const a = p, c = p + (r() - 0.5) * 0.002 + Math.sin(i / 25) * 0.0004; o.push({ time: 1.7e9 + i * 60, open: q(a), high: q(Math.max(a, c) + r() * 0.0008), low: q(Math.min(a, c) - r() * 0.0008), close: q(c), volume: 100 }); p = c }
   return o }
 
-const IDS = ['alma', 'lsma', 'kama-iq', 'ma-deviation', 'rainbow-ma', 'rel-volatility', 'cog', 'kdj', 'ehlers-fisher', 'elder-impulse', 'elder-ray', 'ccc', 'fractal-chaos', 'prime-bands', 'psy-line', 'sr-boxes']
+const IDS = ['kagi-thickness', 'kagi-overlay', 'kagi-dir', 'alma', 'lsma', 'kama-iq', 'ma-deviation', 'rainbow-ma', 'rel-volatility', 'cog', 'kdj', 'ehlers-fisher', 'elder-impulse', 'elder-ray', 'ccc', 'fractal-chaos', 'prime-bands', 'psy-line', 'sr-boxes']
 describe('IQ Option indicators added to the registry', () => {
   const c = series(1200, 3)
   for (const id of IDS) it(`${id} computes finite values and never looks ahead`, () => {
@@ -53,6 +53,24 @@ describe('IQ Option indicators added to the registry', () => {
     expect(al).toBeGreaterThan(62); expect(al).toBeLessThan(70)
     expect(computeIndicator('ma-deviation', mk([1, 2, 3, 4, 5, 6]), { period: 3, fn: 0 })!.output.lines[0].values[5]).toBeCloseTo(1, 9)
     expect(computeIndicator('rainbow-ma', ramp, { bands: 4 })!.output.lines.length).toBe(4)
+  })
+  it('kagi ribbon follows the engine state machine and its direction flips only on reversal', () => {
+    const k = computeIndicator('kagi-dir', c)!.output.lines[0].values, e = computeIndicator('kagi-overlay', c)!.output.lines[0].values
+    let flips = 0
+    for (let i = 20; i < c.length; i++) { if (k[i] !== k[i - 1]) { flips++; expect(Math.abs(e[i] - c[i].close)).toBeLessThan(1e-12) } expect(k[i] === 1 || k[i] === -1).toBe(true) }
+    expect(flips).toBeGreaterThan(3)
+  })
+  it('kagi thickness matches the engine: same final direction and thickness for the same fixed reversal', async () => {
+    const { kagiRibbon } = await import('../src/analytics/extraindicators')
+    const { kagi } = await import('../src/analytics/kagi')
+    for (const seed of [3, 8, 21]) {
+      const cs = series(900, seed), rev = 0.0011
+      const rb = kagiRibbon(cs, 14, 1, rev), eng = kagi(cs, { reversal: rev })
+      expect(rb.dir[cs.length - 1]).toBe(eng.direction)
+      expect(rb.thick[cs.length - 1]).toBe(eng.thick ? 1 : -1)
+      let flips = 0; for (let i = 1; i < cs.length; i++) if (rb.thick[i] !== rb.thick[i - 1]) flips++
+      expect(flips).toBeGreaterThan(0)
+    }
   })
   it('the Fuzz Lab can use every new indicator', () => {
     for (const id of IDS) {

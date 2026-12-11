@@ -3,6 +3,7 @@
 // Fractal Chaos Oscillator, Prime Number Bands, Psychological Line and Support / Resistance (Darvas-style boxes).
 // Every one is causal (a value at bar i uses bars <= i only), so the Fuzz Lab's look-ahead check accepts them and MSL reads them through ind.builtin().
 import type { Candle, IndicatorDef, IndicatorOutput } from '../types'
+import { atr as taAtr } from './indicators'
 
 type Lines = IndicatorOutput['lines']
 const line = (key: string, color: string, values: number[], style?: 'solid' | 'dashed' | 'dotted' | 'dots', width?: 1 | 2): Lines[number] => ({ key, color, style, width, values })
@@ -91,6 +92,29 @@ function wmaN(src: number[], period: number): number[] {
 /** the smoothing choices of the IQ scripts' `fn` input: 0 SMA, 1 EMA, 2 WMA */
 const avgOf = (src: number[], period: number, fn: number): number[] => (fn >= 2 ? wmaN(src, period) : fn >= 1 ? emaN(src, period) : smaN(src, period))
 const RAINBOW = ['#FF6C58', '#DB4931', '#FF7700', '#DBCF0D', '#25E154', '#4BFFB5', '#56CEFF', '#2384C2', '#B42EFF', '#FF6BF1']
+
+/** the time-anchored Kagi ribbon: running extreme of the current leg, leg direction and line thickness (yang = thick, yin = thin); reversal = ATR(bar) x mult (or a fixed size), so past values never change.
+ *  Thickness is the standard Kagi rule: it turns thick when price breaks above the last shoulder (the high before the last down-reversal) and thin when it breaks below the last waist. */
+export function kagiRibbon(c: Candle[], period: number, mult: number, fixedReversal?: number | number[]): { ext: number[]; dir: number[]; thick: number[] } {
+  const n = c.length, ext = nan(n), dir = nan(n), thick = nan(n)
+  const a = taAtr(c.map((k) => k.high), c.map((k) => k.low), c.map((k) => k.close), period)
+  let e = NaN, d = 1, th = true, shoulder = NaN, waist = NaN
+  for (let i = 0; i < n; i++) {
+    const r = Array.isArray(fixedReversal) ? fixedReversal[i] : fixedReversal ?? a[i] * mult
+    if (!fin(r) || !(r > 0)) continue
+    const x = c[i].close
+    if (!fin(e)) { e = x; d = 1; th = true }
+    else {
+      if (fin(shoulder) && x > shoulder) th = true
+      if (fin(waist) && x < waist) th = false
+      if (d === 1) { if (x >= e) e = x; else if (e - x >= r) { shoulder = e; d = -1; e = x } }
+      else if (x <= e) e = x
+      else if (x - e >= r) { waist = e; d = 1; e = x }
+    }
+    ext[i] = e; dir[i] = d; thick[i] = th ? 1 : -1
+  }
+  return { ext, dir, thick }
+}
 
 export const EXTRA_INDICATORS: IndicatorDef[] = [
   {
@@ -339,6 +363,33 @@ export const EXTRA_INDICATORS: IndicatorDef[] = [
       const lines: Lines = []
       for (let i = 1; i <= bands; i++) { cur = avgOf(cur, per, fn); lines.push(line(`b${i}`, RAINBOW[i % 10], cur)) }
       return { lines }
+    },
+  },
+  {
+    id: 'kagi-overlay', name: 'Kagi Overlay', category: 'trend', pane: 'overlay',
+    params: [p('atr', 'ATR Period', 2, 200, 14), p('mult', 'Reversal = ATR x', 0.1, 10, 1, 0.1)],
+    description: 'Kagi ribbon anchored to time: the line follows the running extreme of the current leg and flips only when price pulls back by ATR x multiplier. Drawn thick (yang, green) after price breaks the last shoulder and thin (yin, red) after it breaks the last waist. The line turning = a Kagi reversal.',
+    compute: (c, par) => {
+      const k = kagiRibbon(c, Math.max(2, Math.round(num(par, 'atr', 14))), Math.max(0.1, num(par, 'mult', 1)))
+      return { lines: [line('kagi', '#38bdf8', k.ext, 'solid', 1), line('yang', C.green, k.ext.map((v, i) => (k.thick[i] === 1 ? v : NaN)), 'solid', 2), line('yin', C.red, k.ext.map((v, i) => (k.thick[i] === -1 ? v : NaN)), 'solid', 1)] }
+    },
+  },
+  {
+    id: 'kagi-dir', name: 'Kagi Direction', category: 'trend', pane: 'sub',
+    params: [p('atr', 'ATR Period', 2, 200, 14), p('mult', 'Reversal = ATR x', 0.1, 10, 1, 0.1)],
+    description: 'Kagi leg direction: +1 while the ribbon is on an up leg (green), -1 on a down leg (red). A cross of 0 is a Kagi reversal.',
+    compute: (c, par) => {
+      const k = kagiRibbon(c, Math.max(2, Math.round(num(par, 'atr', 14))), Math.max(0.1, num(par, 'mult', 1)))
+      return { lines: [line('dir', C.teal, k.dir)], levels: [-1, 0, 1] }
+    },
+  },
+  {
+    id: 'kagi-thickness', name: 'Kagi Thick / Thin', category: 'trend', pane: 'sub',
+    params: [p('atr', 'ATR Period', 2, 200, 14), p('mult', 'Reversal = ATR x', 0.1, 10, 1, 0.1)],
+    description: 'Kagi line thickness: +1 = thick (yang: price broke above the last shoulder, demand in control), -1 = thin (yin: price broke below the last waist, supply in control). A cross of 0 is a thickness flip - it can happen mid-leg, not only at a reversal.',
+    compute: (c, par) => {
+      const k = kagiRibbon(c, Math.max(2, Math.round(num(par, 'atr', 14))), Math.max(0.1, num(par, 'mult', 1)))
+      return { lines: [line('thick', C.violet, k.thick)], levels: [-1, 0, 1] }
     },
   },
 ]
