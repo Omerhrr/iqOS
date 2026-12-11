@@ -267,7 +267,7 @@ function Detail({ s, be, children }: { s: FuzzSetup | FuzzMslSetup; be: number; 
   )
 }
 
-function BuiltinCard({ s, be, onSave, onSend }: { s: FuzzSetup; be: number; onSave: (name: string, script: string) => void; onSend?: (engine: 'omni' | 'meta', name: string, script: string, expiryMin: number) => void }) {
+function BuiltinCard({ s, be, tf, onSave, onSend }: { s: FuzzSetup; be: number; tf?: string; onSave: (name: string, script: string) => void; onSend?: (engine: 'omni' | 'meta', name: string, script: string, expiryMin: number) => void }) {
   const [open, setOpen] = useState(s.rank === 1)
   const [view, setView] = useState<'config' | 'flat'>('config')
   return (
@@ -304,7 +304,7 @@ function BuiltinCard({ s, be, onSave, onSend }: { s: FuzzSetup; be: number; onSa
           {(!s.structured || view === 'flat') && <div className="flex gap-1.5">
             <button type="button" onClick={() => copy(s.msl)} className="rounded border border-[#2a3750] px-2 py-0.5 font-mono text-[9px] uppercase text-[#aab6cc] hover:border-cyan-500/50 hover:text-cyan-300">copy MSL</button>
             <button type="button" onClick={() => onSave(`Fuzz: ${s.title}`.slice(0, 60), s.msl)} className="rounded border border-[#2a3750] px-2 py-0.5 font-mono text-[9px] uppercase text-[#aab6cc] hover:border-emerald-500/50 hover:text-emerald-300" title="saves it as a Meta-Strategy you can assign to a trader slot">save as strategy</button>
-            <button type="button" onClick={() => openInReplayLab({ script: (s.structured?.script ?? s.msl), label: `Fuzz: ${s.title}`.slice(0, 60), expiryBars: s.expiryBars })} className="rounded border border-cyan-500/40 px-2 py-0.5 font-mono text-[9px] uppercase text-cyan-300 hover:bg-cyan-500/10" title="open this setup in the Replay Lab and watch it trade candle by candle">replay it</button>
+            <button type="button" onClick={() => openInReplayLab({ script: (s.structured?.script ?? s.msl), label: `Fuzz: ${s.title}`.slice(0, 60), expiryMin: s.expiryMin, tf })} className="rounded border border-cyan-500/40 px-2 py-0.5 font-mono text-[9px] uppercase text-cyan-300 hover:bg-cyan-500/10" title="open this setup in the Replay Lab and watch it trade candle by candle">replay it</button>
             {onSend && (['omni', 'meta'] as const).map((eng) => (
               <button key={eng} type="button" onClick={() => { if (window.confirm(`Save this setup as a strategy and make it the signal of the ${eng === 'omni' ? 'Omni' : 'Meta'} Trader (expiry ${s.expiryMin} min)? The trader's on/off switch, stake and pairs are NOT changed.`)) onSend(eng, `Fuzz: ${s.title}`.slice(0, 60), (s.structured?.script ?? s.msl), s.expiryMin) }} className="rounded border border-[#2a3750] px-2 py-0.5 font-mono text-[9px] uppercase text-[#aab6cc] hover:border-cyan-500/50 hover:text-cyan-300" title="saves the strategy and points the trader at it; you still switch the trader on yourself">send to {eng === 'omni' ? 'omni' : 'meta'} trader</button>
             ))}
@@ -857,7 +857,7 @@ export default function FuzzLabPanel({ asset, assets, onError }: FuzzLabPanelPro
           <div className="font-mono text-[9px] leading-snug text-[#7c8aa5]">
             {cur.builtin.trialsTrain.toLocaleString()} setup/expiry trials searched ({cur.builtin.components} single ideas, {cur.builtin.combos} combinations) on {cur.builtin.trainBars} train bars; the best {cur.builtin.trialsHoldout} were scored on {cur.builtin.holdoutBars} unseen bars. Breakeven {pct(cur.builtin.breakeven)}. {cur.builtin.note}
           </div>
-          {cur.builtin.top.map((s) => <BuiltinCard key={`${cur.asset}-${s.rank}`} s={s} be={cur.builtin!.breakeven} onSave={save} onSend={send} />)}
+          {cur.builtin.top.map((s) => <BuiltinCard key={`${cur.asset}-${s.rank}`} s={s} tf={tf} be={cur.builtin!.breakeven} onSave={save} onSend={send} />)}
           {cur.builtin.regime && <RegimeBoard r={cur.builtin.regime} be={cur.builtin.breakeven} name={cur.label ?? 'Fuzz setup'} onSave={save} />}
         </div>
       )}

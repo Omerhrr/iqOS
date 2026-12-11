@@ -60,3 +60,33 @@ describe('replay comments', () => {
     expect(fixComments('// hi\nlet a = 1\n  // x')).toBe('# hi\nlet a = 1\n  # x')
   })
 })
+
+import { fadeText, runNativeReplay } from '../src/analytics/replaysource'
+describe('replay native + fade', () => {
+  it('fadeText swaps call/put', () => {
+    expect(fadeText('call when a\n  put when b\nconfidence = 5')).toBe('put when a\n  call when b\nconfidence = 5')
+  })
+  it('Supertrend (no MSL form) resolves natively and replays; fade flips every trade', () => {
+    const r = resolveReplaySource({ kind: 'strategy', id: 'supertrend-follow', expiryBars: 2 }, deps)
+    expect(r.ok && !!r.native).toBe(true)
+    const cs = series(1500, 11)
+    const a = runNativeReplay(cs, 'EURUSD', '1m' as any, (r as any).native, 0.85, 60)
+    expect(a.ok).toBe(true)
+    if (!a.ok) return
+    expect(a.trades.length).toBeGreaterThan(5)
+    const f = runNativeReplay(cs, 'EURUSD', '1m' as any, { ...(r as any).native, fade: true }, 0.85, 60)
+    expect(f.ok && f.trades.length).toBe(a.trades.length)
+    if (f.ok) expect(f.trades.every((t, i) => t.direction !== a.trades[i].direction && t.index === a.trades[i].index)).toBe(true)
+    // entry is the signal bar's close, exit the close 2 bars later
+    for (const t of a.trades.slice(0, 5)) { expect(t.entry).toBe(cs[t.index].close); expect(t.exit).toBe(cs[t.index + 2].close) }
+  })
+  it('SMC concept replays and is fast enough on 1500 bars', () => {
+    const r = resolveReplaySource({ kind: 'smc', smcKind: 'FVG', expiryBars: 3 }, deps)
+    expect(r.ok && !!r.native).toBe(true)
+    const t0 = Date.now()
+    const a = runNativeReplay(series(1500, 5), 'EURUSD', '1m' as any, (r as any).native, 0.85, 60)
+    console.log('smc 1500 bars ms', Date.now() - t0, a.ok && a.trades.length)
+    expect(a.ok).toBe(true)
+    expect(resolveReplaySource({ kind: 'smc', smcKind: 'NOPE' }, deps).ok).toBe(false)
+  })
+})

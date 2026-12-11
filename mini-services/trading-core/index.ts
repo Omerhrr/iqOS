@@ -89,7 +89,7 @@ import { fuzzLabPlugin, FuzzLabService } from './src/plugins/fuzzlab'
 import { copyTradePlugin, CopyTradeService } from './src/plugins/copytrade'
 import { combineRegimeScripts } from './src/analytics/fuzzlab-regime-combine'
 import { strategyToMsl } from './src/strategies/tomsl'
-import { resolveReplaySource, type ReplaySource } from './src/analytics/replaysource'
+import { resolveReplaySource, runNativeReplay, type ReplaySource } from './src/analytics/replaysource'
 import { labPrepare } from './src/analytics/fuzzlab-lab'
 import { smtScanPlugin, SmtScanService } from './src/plugins/smtscan'
 import { otcWatchPlugin, OtcWatchService } from './src/plugins/otcwatch'
@@ -6755,6 +6755,14 @@ const httpServer = createServer(async (req, res) => {
           if (/\blive\s*\(\s*\)|\bbinance\s*\.\s*live\b|\bnow(?:Volume|Buy|Sell|Delta|DeltaPct|Trades|Poc|Open|High|Low)\s*\(|\bage\s*\(\s*\)/.test(script)) return json(200, { ok: false, error: `'${rs.label}' reads the bar that is still forming (live() / age() / now*()), which only exists in the live Omni Trader - a replay only has closed candles, so it cannot be replayed. Pick another strategy, or remove those live reads.` })
           const candleCount = Math.max(100, Math.min(5000, Math.round(Number(body.candles) || 1500)))
           const candles = market.getCandlesDeep(asset, tfv, candleCount, true)
+          if (rs.native) {
+            const barSecN = TIMEFRAME_SECONDS[tfv]
+            const warm = body.warmupBars !== undefined ? Math.max(1, Math.round(Number(body.warmupBars))) : 60
+            const pay = body.payout !== undefined ? Math.max(0, Number(body.payout)) : 0.85
+            const nat = runNativeReplay(candles, asset, tfv, { ...rs.native, expiryBars: body.expiryBars !== undefined ? Math.max(1, Math.round(Number(body.expiryBars))) : rs.native.expiryBars }, pay, warm)
+            if (!nat.ok) return json(200, { ok: false, error: nat.error })
+            return json(200, { ok: true, asset, tf: tfv, label: rs.label, script: '# native replay - this source runs on its own engine, not an MSL script', barSeconds: barSecN, expiryBars: nat.trades[0]?.expiryBars ?? rs.native.expiryBars, scriptExpiry: false, warmupBars: warm, payout: pay, unavailableSources: [], barsEvaluated: nat.barsEvaluated, candles: candles.map((c) => [c.time, c.open, c.high, c.low, c.close]), trades: nat.trades, ts: Date.now() })
+          }
           const barSec = TIMEFRAME_SECONDS[tfv]
           const hasScriptExpiry = /^\s*expiry\s*=/m.test(script)
           const expiryBars = body.expiryBars !== undefined ? Math.max(1, Math.round(Number(body.expiryBars))) : body.expiryMin !== undefined ? Math.max(1, Math.ceil((Number(body.expiryMin) * 60) / barSec)) : rs.expiryBars ?? 3

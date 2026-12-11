@@ -7,16 +7,27 @@
 // Everything ends as MSL so the replay trades EXACTLY what the real backtest / the live traders would run.
 import { exportMsl, type Component, type SetupDef } from './fuzzlab'
 import { strategyToMsl } from '../strategies/tomsl'
+import { backtest } from '../strategies/backtest'
+import { scanSmc, smcNowRead, ALL_SMC_KINDS, type SmcKind } from './smc'
+import { TIMEFRAME_SECONDS } from '../types'
+import type { Candle, Timeframe } from '../types'
 
 export type ReplaySource =
-  | { kind: 'script'; script: string; name?: string }
-  | { kind: 'saved'; id: string }
-  | { kind: 'strategy'; id: string; params?: Record<string, number | string>; expiryBars?: number }
+  | { kind: 'script'; script: string; name?: string; mode?: 'follow' | 'fade' }
+  | { kind: 'saved'; id: string; mode?: 'follow' | 'fade' }
+  | { kind: 'strategy'; id: string; params?: Record<string, number | string>; expiryBars?: number; mode?: 'follow' | 'fade' }
+  | { kind: 'smc'; smcKind: string; mode?: 'follow' | 'fade'; expiryBars?: number }
   | { kind: 'indicator'; ind: string; vp?: Record<string, number>; rule: string; rp?: Record<string, number | string>; mode?: 'follow' | 'fade'; expiryBars?: number; name?: string }
   | { kind: 'candle'; pattern: string; mode?: 'follow' | 'fade'; expiryBars?: number }
 
 export interface ReplayDeps { getSaved: (id: string) => { name: string; script?: string } | null | undefined }
-export type Resolved = { ok: true; script: string; label: string; expiryBars?: number } | { ok: false; error: string }
+/** a source with no MSL form that the replay runs natively: a Strategy Lab strategy (its own evaluate()) or one SMC concept read per bar */
+export type NativeSource = { type: 'strategy'; id: string; params: Record<string, number | string>; expiryBars: number; fade: boolean } | { type: 'smc'; smcKind: string; expiryBars: number; fade: boolean }
+export type Resolved = { ok: true; script: string; label: string; expiryBars?: number; native?: NativeSource } | { ok: false; error: string }
+
+/** FADE for any script: swap every `call when` with `put when` (the opposite trade on the same condition) */
+export const fadeText = (s: string): string => s.replace(/^(\s*)(call|put)(\s+when\b)/gm, (_m, sp: string, w: string, rest: string) => `${sp}${w === 'call' ? 'put' : 'call'}${rest}`)
+const withMode = (r: Resolved, mode?: string): Resolved => (r.ok && mode === 'fade' && !r.native ? { ...r, script: fadeText(r.script), label: `${r.label} (fade)` } : r)
 
 /** MSL comments start with #; scripts pasted from elsewhere often use // - turn a leading // into # so they still parse */
 export const fixComments = (s: string): string => s.replace(/^(\s*)\/\/+/gm, '$1#')
@@ -27,19 +38,31 @@ export function resolveReplaySource(src: ReplaySource | undefined, deps: ReplayD
     case 'script': {
       const s = String(src.script ?? '')
       if (!s.trim()) return { ok: false, error: 'the script is empty' }
-      return { ok: true, script: fixComments(s), label: src.name?.trim() || 'Script' }
+      return withMode({ ok: true, script: fixComments(s), label: src.name?.trim() || 'Script' }, src.mode)
     }
     case 'saved': {
       const sp = deps.getSaved(String(src.id ?? ''))
       if (!sp) return { ok: false, error: `no saved strategy '${String(src.id)}'` }
       if (!sp.script || !sp.script.trim()) return { ok: false, error: `'${sp.name}' is a conditions-built strategy with no script, so it cannot be replayed here (open it in Meta-Strategy and use its script view)` }
-      return { ok: true, script: fixComments(sp.script), label: sp.name }
+      return withMode({ ok: true, script: fixComments(sp.script), label: sp.name }, src.mode)
     }
     case 'strategy': {
       const eb = Math.max(1, Math.min(60, Math.round(Number(src.expiryBars) || 1)))
       const out = strategyToMsl(String(src.id ?? ''), (src.params ?? {}) as Record<string, number>, eb)
-      if (!out.ok) return { ok: false, error: out.error }
-      return { ok: true, script: out.script, label: `Strategy: ${src.id}`, expiryBars: eb }
+      const fade = src.mode === 'fade'
+      if (!out.ok) {
+        if (/^unknown strategy/.test(out.error)) return { ok: false, error: out.error }
+        // no MSL form (Supertrend, models, order flow ...): replay the strategy's own evaluate() instead
+        return { ok: true, script: '', label: `Strategy: ${src.id}${fade ? ' (fade)' : ''}`, expiryBars: eb, native: { type: 'strategy', id: String(src.id), params: (src.params ?? {}) as Record<string, number | string>, expiryBars: eb, fade } }
+      }
+      return withMode({ ok: true, script: out.script, label: `Strategy: ${src.id}`, expiryBars: eb }, src.mode)
+    }
+    case 'smc': {
+      const k = String(src.smcKind ?? '')
+      if (k !== 'ALL' && !(ALL_SMC_KINDS as readonly string[]).includes(k)) return { ok: false, error: `unknown SMC concept '${k}'` }
+      const eb = Math.max(1, Math.min(60, Math.round(Number(src.expiryBars) || 1)))
+      const fade = src.mode === 'fade'
+      return { ok: true, script: '', label: `SMC ${k === 'ALL' ? 'aggregate' : k}${fade ? ' (fade)' : ''}`, expiryBars: eb, native: { type: 'smc', smcKind: k, expiryBars: eb, fade } }
     }
     case 'indicator': {
       if (!src.ind || !src.rule) return { ok: false, error: 'choose an indicator and a rule' }
@@ -72,4 +95,52 @@ function fadeScript(def: SetupDef, label: string, eb: number): Resolved {
   lines[ci] = `call when ${p}`
   lines[pi] = `put when ${c}`
   return { ok: true, script: lines.join('\n'), label: `${label} (fade)`, expiryBars: eb }
+}
+
+
+export interface ReplayTradeOut { index: number; time: number; direction: 'call' | 'put'; confidence: number; entry: number; exit: number; win: boolean; expiryBars: number }
+const SMC_WINDOW = 300
+const SMC_MIN = 60
+
+/** settle `signals` (signal bar index + direction) on closed candles: entry at the signal bar's close, exit at the close `e` bars later; a tie is a loss */
+function settle(candles: Candle[], sigs: { index: number; direction: 'call' | 'put'; confidence?: number }[], e: number, fade: boolean): ReplayTradeOut[] {
+  const out: ReplayTradeOut[] = []
+  for (const g of sigs) {
+    if (g.index + e >= candles.length) continue
+    const d = fade ? (g.direction === 'call' ? 'put' : 'call') : g.direction
+    const entry = candles[g.index].close, exit = candles[g.index + e].close
+    out.push({ index: g.index, time: candles[g.index].time, direction: d, confidence: g.confidence ?? 70, entry, exit, win: d === 'call' ? exit > entry : exit < entry, expiryBars: e })
+  }
+  return out
+}
+
+/** replay a source that has no MSL form. Returns trades in the same shape as the MSL backtester's */
+export function runNativeReplay(candles: Candle[], asset: string, tf: Timeframe, nat: NativeSource, payout: number, warmupBars: number): { ok: true; trades: ReplayTradeOut[]; barsEvaluated: number } | { ok: false; error: string } {
+  const e = nat.expiryBars
+  if (nat.type === 'smc') {
+    const sigs: { index: number; direction: 'call' | 'put'; confidence: number }[] = []
+    const kind = nat.smcKind === 'ALL' ? undefined : (nat.smcKind as SmcKind)
+    const from = Math.max(SMC_MIN, warmupBars)
+    for (let i = from; i < candles.length - e; i++) {
+      const sc = scanSmc(candles.slice(Math.max(0, i - SMC_WINDOW + 1), i + 1))
+      if (!sc) continue
+      const r = smcNowRead(sc, kind)
+      if (r.direction !== 'none') sigs.push({ index: i, direction: r.direction, confidence: r.confidence })
+    }
+    return { ok: true, trades: settle(candles, sigs, e, nat.fade), barsEvaluated: Math.max(0, candles.length - from) }
+  }
+  try {
+    const res = backtest(candles, asset, tf, { strategy: nat.id, params: nat.params, mode: 'binary', payout, amount: 10, expiryBars: e, warmupBars })
+    const barSec = TIMEFRAME_SECONDS[tf]
+    const byTime = new Map<number, number>()
+    candles.forEach((c, i) => byTime.set(c.time, i))
+    const sigs: { index: number; direction: 'call' | 'put' }[] = []
+    for (const t of res.trades) {
+      const idx = t.entryTs !== undefined ? byTime.get(t.entryTs - barSec) : undefined
+      if (idx !== undefined) sigs.push({ index: idx, direction: t.side })
+    }
+    return { ok: true, trades: settle(candles, sigs, e, nat.fade), barsEvaluated: Math.max(0, candles.length - warmupBars) }
+  } catch (err) {
+    return { ok: false, error: String(err instanceof Error ? err.message : err) }
+  }
 }

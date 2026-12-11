@@ -6676,9 +6676,10 @@ export async function setCopyMaster(enabled: boolean): Promise<{ ok: boolean; er
 
 // ---------- Replay Lab ----------
 export type ReplaySourceInput =
-  | { kind: 'script'; script: string; name?: string }
-  | { kind: 'saved'; id: string }
-  | { kind: 'strategy'; id: string; params?: Record<string, number | string>; expiryBars?: number }
+  | { kind: 'script'; script: string; name?: string; mode?: 'follow' | 'fade' }
+  | { kind: 'saved'; id: string; mode?: 'follow' | 'fade' }
+  | { kind: 'strategy'; id: string; params?: Record<string, number | string>; expiryBars?: number; mode?: 'follow' | 'fade' }
+  | { kind: 'smc'; smcKind: string; mode?: 'follow' | 'fade'; expiryBars?: number }
   | { kind: 'indicator'; ind: string; vp?: Record<string, number>; rule: string; rp?: Record<string, number | string>; mode?: 'follow' | 'fade'; expiryBars?: number; name?: string }
   | { kind: 'candle'; pattern: string; mode?: 'follow' | 'fade'; expiryBars?: number }
 export interface ReplayTrade { index: number; time: number; direction: 'call' | 'put'; confidence?: number; entry: number; exit: number; win: boolean; expiryBars: number }

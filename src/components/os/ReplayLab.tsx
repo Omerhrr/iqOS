@@ -7,12 +7,14 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { CandlestickSeries, ColorType, createChart, createSeriesMarkers, type IChartApi, type IPriceLine, type ISeriesApi, type ISeriesMarkersPluginApi, type SeriesMarker, type Time, type UTCTimestamp } from 'lightweight-charts'
 import CodeAssistBar from './CodeAssistBar'
 import { SearchSelect, type Opt } from './FuzzLabPanel'
-import { getFuzzCatalog, getMetaStrategies, replayRules, replayRun, type AssetRow, type FuzzCatalog, type MetaStrategySpec, type ReplayRunResult, type ReplaySourceInput, type ReplayTrade } from '@/lib/os/client'
+import { getFuzzCatalog, getMetaStrategies, replayRules, replayRun, ALL_SMC_KINDS, type AssetRow, type FuzzCatalog, type MetaStrategySpec, type ReplayRunResult, type ReplaySourceInput, type ReplayTrade } from '@/lib/os/client'
 
 const UP = '#26a69a'
 const DOWN = '#ef5350'
 const HANDOFF_KEY = 'iqos.replay.handoff'
 const PREF_KEY = 'iqos.replay.prefs'
+const TF_SEC: Record<string, number> = { '1m': 60, '2m': 120, '5m': 300, '15m': 900, '30m': 1800, '1h': 3600 }
+const fmtMin = (m: number) => (m >= 60 && m % 60 === 0 ? `${m / 60} h` : `${Math.round(m * 100) / 100} min`)
 const TFS = ['1m', '2m', '5m', '15m', '30m', '1h']
 const SPEEDS = [1, 3, 10, 30, 100, 300, 1000]
 const STARTER = `// describe it to the copilot above, or type MSL here
@@ -22,8 +24,8 @@ call when m == 15 and ohlc(-1).c > ohlc(-15).o
 put when m == 15 and ohlc(-1).c < ohlc(-15).o
 expiry = 45
 `
-type SrcKind = 'script' | 'saved' | 'strategy' | 'indicator' | 'candle'
-export interface ReplayHandoff { script: string; label?: string; asset?: string; tf?: string; expiryBars?: number }
+type SrcKind = 'script' | 'saved' | 'strategy' | 'indicator' | 'candle' | 'smc'
+export interface ReplayHandoff { script: string; label?: string; asset?: string; tf?: string; expiryBars?: number; expiryMin?: number }
 
 /** hand a script to the Replay Lab from anywhere (Fuzz Lab card, ...) and open its tab */
 export function openInReplayLab(h: ReplayHandoff) {
@@ -57,7 +59,7 @@ export default function ReplayLab({ asset, assets, onError }: { asset: string; a
   const [pair, setPair] = useState(asset)
   const [tf, setTf] = useState('1m')
   const [count, setCount] = useState(1500)
-  const [expiry, setExpiry] = useState(3)
+  const [expiry, setExpiry] = useState(3) // minutes
   const [payout, setPayout] = useState(85)
   const [stake, setStake] = useState(10)
   const [oneAtATime, setOneAtATime] = useState(true)
@@ -70,6 +72,7 @@ export default function ReplayLab({ asset, assets, onError }: { asset: string; a
   const [vp, setVp] = useState<Record<string, number>>({})
   const [ruleIdx, setRuleIdx] = useState(0)
   const [candleId, setCandleId] = useState('')
+  const [smcKind, setSmcKind] = useState('')
   const [mode, setMode] = useState<'follow' | 'fade'>('follow')
   const [label, setLabel] = useState('')
 
@@ -95,11 +98,11 @@ export default function ReplayLab({ asset, assets, onError }: { asset: string; a
   useEffect(() => {
     try {
       const p = JSON.parse(localStorage.getItem(PREF_KEY) ?? 'null')
-      if (p) { if (p.tf) setTf(p.tf); if (p.count) setCount(p.count); if (p.payout) setPayout(p.payout); if (p.stake) setStake(p.stake); if (p.expiry) setExpiry(p.expiry); if (p.script) setScript(p.script) }
+      if (p) { if (p.tf) setTf(p.tf); if (p.count) setCount(p.count); if (p.payout) setPayout(p.payout); if (p.stake) setStake(p.stake); if (p.expiryMin) setExpiry(p.expiryMin); if (p.script) setScript(p.script) }
     } catch { /* ignore */ }
     const take = (h: ReplayHandoff | null) => {
       if (!h?.script) return
-      setKind('script'); setScript(h.script); if (h.label) setLabel(h.label); if (h.asset) setPair(h.asset); if (h.tf) setTf(h.tf); if (h.expiryBars) setExpiry(h.expiryBars)
+      setKind('script'); setScript(h.script); if (h.label) setLabel(h.label); if (h.asset) setPair(h.asset); if (h.tf) setTf(h.tf); if (h.expiryMin) setExpiry(h.expiryMin); else if (h.expiryBars) setExpiry(Math.max(1, Math.round((h.expiryBars * (TF_SEC[h.tf ?? '1m'] ?? 60)) / 60)))
       setMsg(`Loaded "${h.label ?? 'script'}" from the Fuzz Lab - press Run replay.`)
     }
     try { const raw = localStorage.getItem(HANDOFF_KEY); if (raw) { take(JSON.parse(raw)); localStorage.removeItem(HANDOFF_KEY) } } catch { /* ignore */ }
@@ -107,7 +110,7 @@ export default function ReplayLab({ asset, assets, onError }: { asset: string; a
     window.addEventListener('replay-handoff', h)
     return () => window.removeEventListener('replay-handoff', h)
   }, [])
-  useEffect(() => { try { localStorage.setItem(PREF_KEY, JSON.stringify({ tf, count, payout, stake, expiry, script })) } catch { /* ignore */ } }, [tf, count, payout, stake, expiry, script])
+  useEffect(() => { try { localStorage.setItem(PREF_KEY, JSON.stringify({ tf, count, payout, stake, expiryMin: expiry, script })) } catch { /* ignore */ } }, [tf, count, payout, stake, expiry, script])
   useEffect(() => { if (asset) setPair((p) => p || asset) }, [asset])
   useEffect(() => {
     getMetaStrategies().then((r) => setSaved(r.strategies.filter((s) => s.script && s.script.trim()))).catch(() => {})
@@ -121,7 +124,7 @@ export default function ReplayLab({ asset, assets, onError }: { asset: string; a
   const pairList: Opt[] = useMemo(() => (pairOpts.some((o) => o.id === pair) || !pair ? pairOpts : [{ id: pair, label: pair }, ...pairOpts]), [pairOpts, pair])
   const liveOnly = (sc?: string) => !!sc && /\blive\s*\(\s*\)|\bbinance\s*\.\s*live\b|\bage\s*\(\s*\)/.test(sc)
   const stratOpts: Opt[] = useMemo(() => [
-    ...(cat?.strategies ?? []).map((s) => ({ id: `lab:${s.id}`, label: s.name, sub: s.description, group: 'Strategy Lab', badge: s.mslConvertible ? undefined : 'no MSL form' })),
+    ...(cat?.strategies ?? []).map((s) => ({ id: `lab:${s.id}`, label: s.name, sub: s.description, group: 'Strategy Lab', badge: s.mslConvertible ? undefined : 'native' })),
     ...saved.filter((s) => s.id.startsWith('meta:builtin')).map((s) => ({ id: s.id, label: s.name.replace(/^Builtin\s*/i, ''), group: 'Built-in scripts', badge: liveOnly(s.script) ? 'live only' : undefined })),
   ], [cat, saved])
 
@@ -186,7 +189,7 @@ export default function ReplayLab({ asset, assets, onError }: { asset: string; a
     linesRef.current = []
     for (const t of baseTrades) {
       const ex = t.index + t.expiryBars
-      if (t.index <= closed - 1 && ex > closed - 1) linesRef.current.push(series.createPriceLine({ price: t.entry, color: t.direction === 'call' ? UP : DOWN, lineWidth: 1, lineStyle: 2, axisLabelVisible: true, title: `${t.direction.toUpperCase()} ${ex - closed + 1} bars left` }))
+      if (t.index <= closed - 1 && ex > closed - 1) linesRef.current.push(series.createPriceLine({ price: t.entry, color: t.direction === 'call' ? UP : DOWN, lineWidth: 1, lineStyle: 2, axisLabelVisible: true, title: `${t.direction.toUpperCase()} ${fmtMin(((ex - closed + 1) * (data?.barSeconds ?? 60)) / 60)} left` }))
     }
   }, [candles, baseTrades])
 
@@ -216,26 +219,27 @@ export default function ReplayLab({ asset, assets, onError }: { asset: string; a
   }, [candles, paint])
 
   // ---- run
+  const expBars = Math.max(1, Math.ceil((expiry * 60) / (TF_SEC[tf] ?? 60)))
   const buildSource = (): ReplaySourceInput | string => {
-    if (kind === 'script') return script.trim() ? { kind, script, name: label || 'Script' } : 'write or generate a script first'
-    if (kind === 'saved') return savedId ? { kind, id: savedId } : 'pick a saved strategy'
+    if (kind === 'script') return script.trim() ? { kind, script, name: label || 'Script', mode } : 'write or generate a script first'
+    if (kind === 'saved') return savedId ? { kind, id: savedId, mode } : 'pick a saved strategy'
     if (kind === 'strategy') {
       if (!stratId) return 'pick a strategy'
       if (stratId.startsWith('lab:')) {
-        const c = cat?.strategies.find((x) => x.id === stratId.slice(4))
-        return c && !c.mslConvertible ? `'${c.name}' runs on models / order-flow feeds that have no MSL form, so it cannot be replayed here` : { kind: 'strategy', id: stratId.slice(4), expiryBars: expiry }
+        return { kind: 'strategy', id: stratId.slice(4), expiryBars: expBars, mode }
       }
-      return { kind: 'saved', id: stratId }
+      return { kind: 'saved', id: stratId, mode }
     }
-    if (kind === 'indicator') { const r = rules[ruleIdx]; return indId && r ? { kind, ind: indId.replace(/^lab:/, ''), vp, rule: r.rule, rp: r.params, mode, expiryBars: expiry } : 'pick an indicator and a rule' }
-    return candleId ? { kind, pattern: candleId.replace(/^candle:/, ''), mode, expiryBars: expiry } : 'pick a candle pattern'
+    if (kind === 'indicator') { const r = rules[ruleIdx]; return indId && r ? { kind, ind: indId.replace(/^lab:/, ''), vp, rule: r.rule, rp: r.params, mode, expiryBars: expBars } : 'pick an indicator and a rule' }
+    if (kind === 'smc') return smcKind ? { kind, smcKind, mode, expiryBars: expBars } : 'pick an SMC concept'
+    return candleId ? { kind, pattern: candleId.replace(/^candle:/, ''), mode, expiryBars: expBars } : 'pick a candle pattern'
   }
   const run = async () => {
     const src = buildSource()
     if (typeof src === 'string') { setMsg(src); return }
     setBusy(true); setMsg(null); setPlaying(false)
     try {
-      const r = await replayRun({ source: src, asset: pair, tf, candles: count, ...(kind === 'script' || kind === 'saved' ? {} : { expiryBars: expiry }), payout: payout / 100 })
+      const r = await replayRun({ source: src, asset: pair, tf, candles: count, ...(kind === 'script' ? (/^\s*expiry\s*=/m.test(script) ? {} : { expiryMin: expiry }) : kind === 'saved' ? {} : { expiryBars: expBars }), payout: payout / 100 })
       if (!r.ok) { setMsg(r.error ?? 'replay failed'); onError?.(r.error ?? 'replay failed'); return }
       setData(r)
       drawnRef.current = -1
@@ -267,19 +271,19 @@ export default function ReplayLab({ asset, assets, onError }: { asset: string; a
   const input = 'rounded border border-[#2a3750] bg-[#080d16] px-1.5 py-0.5 font-mono text-[10px] text-[#dbe4f0] outline-none focus:border-cyan-500/50'
   const chip = (on: boolean) => `rounded border px-1.5 py-0.5 font-mono text-[9.5px] ${on ? 'border-cyan-500/50 bg-cyan-500/10 text-cyan-300' : 'border-[#2a3750] text-[#7c8aa5] hover:text-[#aab6cc]'}`
   const lab = 'flex items-center gap-1 font-mono text-[9px] uppercase text-[#4b5a72]'
-  const needsExpiry = kind === 'strategy' || kind === 'indicator' || kind === 'candle'
+  const needsExpiry = kind === 'strategy' || kind === 'indicator' || kind === 'candle' || kind === 'smc'
 
   return (
     <div className="flex h-full min-h-0 flex-col gap-2 overflow-auto p-2">
       <div className="flex flex-col gap-1.5 rounded border border-[#1c2739] bg-[#0a101b] p-2">
         <div className="flex flex-wrap items-center gap-2">
           <div className="flex gap-1">
-            {([['script', 'describe / script'], ['saved', 'my strategies'], ['strategy', 'built-in strategy'], ['indicator', 'indicator rule'], ['candle', 'candle pattern']] as [SrcKind, string][]).map(([k, l]) => <button key={k} type="button" className={chip(kind === k)} onClick={() => setKind(k)}>{l}</button>)}
+            {([['script', 'describe / script'], ['saved', 'my strategies'], ['strategy', 'built-in strategy'], ['indicator', 'indicator rule'], ['candle', 'candle pattern'], ['smc', 'SMC concept']] as [SrcKind, string][]).map(([k, l]) => <button key={k} type="button" className={chip(kind === k)} onClick={() => setKind(k)}>{l}</button>)}
           </div>
           <SearchSelect label="pair" options={pairList} value={pair ? [pair] : []} onChange={(v) => setPair(v[0] ?? pair)} placeholder="search pairs…" width="w-40" />
           <SearchSelect label="tf" options={TFS.map((t) => ({ id: t, label: t }))} value={[tf]} onChange={(v) => setTf(v[0] ?? tf)} placeholder="tf" width="w-20" />
           <label className={lab}>candles <input className={`${input} w-16`} type="number" min={100} max={5000} step={100} value={count} onChange={(e) => setCount(Math.max(100, Math.min(5000, Number(e.target.value) || 1500)))} /></label>
-          {(needsExpiry || kind === 'script') && <label className={lab} title={kind === 'script' ? 'used only when the script has no expiry line' : 'bars the trade stays open'}>expiry (bars) <input className={`${input} w-12`} type="number" min={1} max={60} value={expiry} onChange={(e) => setExpiry(Math.max(1, Number(e.target.value) || 1))} /></label>}
+          {(needsExpiry || kind === 'script') && <label className={lab} title={kind === 'script' ? 'used only when the script has no expiry line' : 'how long the trade stays open, in minutes (rounded up to whole candles of the timeframe)'}>expiry (min) <input className={`${input} w-14`} type="number" min={1} max={600} value={expiry} onChange={(e) => setExpiry(Math.max(1, Number(e.target.value) || 1))} />{needsExpiry && expBars * (TF_SEC[tf] ?? 60) !== expiry * 60 ? <span className="normal-case text-amber-300/80">= {fmtMin((expBars * (TF_SEC[tf] ?? 60)) / 60)}</span> : null}</label>}
           <label className={lab}>payout % <input className={`${input} w-12`} type="number" min={50} max={100} value={payout} onChange={(e) => setPayout(Math.max(50, Math.min(100, Number(e.target.value) || 85)))} /></label>
           <label className={lab}>stake <input className={`${input} w-14`} type="number" min={1} value={stake} onChange={(e) => setStake(Math.max(1, Number(e.target.value) || 10))} /></label>
           <label className="flex items-center gap-1 font-mono text-[9px] uppercase text-[#7c8aa5]" title="skip a signal while a trade is still open, like the live traders do"><input type="checkbox" checked={oneAtATime} onChange={(e) => setOneAtATime(e.target.checked)} />one at a time</label>
@@ -308,14 +312,17 @@ export default function ReplayLab({ asset, assets, onError }: { asset: string; a
         {kind === 'candle' && (
           <SearchSelect label="pattern" options={candleFams.map((f) => ({ id: f.id, label: f.label, group: f.group, sub: f.desc }))} value={candleId ? [candleId] : []} onChange={(v) => setCandleId(v[0] ?? '')} placeholder="search candle patterns…" width="w-72" />
         )}
-        {(kind === 'indicator' || kind === 'candle') && (
+        {kind === 'smc' && (
+          <SearchSelect label="SMC concept" options={[{ id: 'ALL', label: 'All concepts (aggregate read)', sub: 'every concept that fires on the candle, majority direction' }, ...ALL_SMC_KINDS.map((k) => ({ id: k, label: k.replace(/_/g, ' ').toLowerCase().replace(/\b\w/g, (m) => m.toUpperCase()), sub: k }))]} value={smcKind ? [smcKind] : []} onChange={(v) => setSmcKind(v[0] ?? '')} placeholder="search SMC concepts…" width="w-72" />
+        )}
+        {(
           <div className="flex gap-1"><button type="button" className={chip(mode === 'follow')} onClick={() => setMode('follow')}>follow the signal</button><button type="button" className={chip(mode === 'fade')} onClick={() => setMode('fade')}>fade it (opposite)</button></div>
         )}
 
         <div className="flex flex-wrap items-center gap-2">
           <button type="button" disabled={busy} onClick={run} className="rounded border border-cyan-500/50 bg-cyan-500/10 px-3 py-1 font-mono text-[10px] uppercase text-cyan-300 hover:bg-cyan-500/20 disabled:opacity-50">{busy ? 'running…' : 'run replay'}</button>
           {data?.script && <button type="button" className={chip(showScript)} onClick={() => setShowScript((v) => !v)}>{showScript ? 'hide' : 'show'} the script that ran</button>}
-          {data?.ok && <span className="font-mono text-[9.5px] text-[#7c8aa5]">{data.label} · {data.asset} {data.tf} · {total} candles · expiry {data.expiryBars} bar{data.expiryBars === 1 ? '' : 's'}{data.scriptExpiry ? ' (from script)' : ''} · {data.trades?.length ?? 0} signals</span>}
+          {data?.ok && <span className="font-mono text-[9.5px] text-[#7c8aa5]">{data.label} · {data.asset} {data.tf} · {total} candles · expiry {fmtMin(((data.expiryBars ?? 1) * (data.barSeconds ?? 60)) / 60)}{data.scriptExpiry ? ' (from script)' : ''} · {data.trades?.length ?? 0} signals</span>}
         </div>
         {msg && <div className="rounded border border-amber-500/30 bg-amber-500/5 px-2 py-1 font-mono text-[10px] text-amber-300">{msg}</div>}
         {data?.unavailableSources && data.unavailableSources.length > 0 && <div className="font-mono text-[9.5px] text-amber-300/80">not available in this replay: {data.unavailableSources.join(', ')}</div>}
@@ -357,15 +364,15 @@ export default function ReplayLab({ asset, assets, onError }: { asset: string; a
         </div>
         <div className="max-h-56 overflow-auto rounded border border-[#1c2739] bg-[#0a101b] p-2">
           <table className="w-full font-mono text-[9.5px] text-[#aab6cc]">
-            <thead className="text-left text-[#4b5a72]"><tr><th>#</th><th>time (UTC)</th><th>side</th><th>entry</th><th>exit</th><th>result</th></tr></thead>
+            <thead className="text-left text-[#4b5a72]"><tr><th>#</th><th>time (UTC)</th><th>side</th><th>expiry</th><th>entry</th><th>exit</th><th>result</th></tr></thead>
             <tbody>
               {[...stats.open.map((t) => ({ t, open: true })), ...[...stats.settled].reverse().map((t) => ({ t, open: false }))].map(({ t, open }) => (
                 <tr key={t.index} className="cursor-pointer hover:bg-[#101a2b]" onClick={() => { setPlaying(false); seek(t.index + 1) }}>
-                  <td>{baseTrades.indexOf(t) + 1}</td><td>{fmtT(t.time)}</td><td className={t.direction === 'call' ? 'text-emerald-400' : 'text-rose-400'}>{t.direction}</td><td>{t.entry}</td><td>{open ? '…' : t.exit}</td>
+                  <td>{baseTrades.indexOf(t) + 1}</td><td>{fmtT(t.time)}</td><td className={t.direction === 'call' ? 'text-emerald-400' : 'text-rose-400'}>{t.direction}</td><td>{fmtMin((t.expiryBars * (data?.barSeconds ?? 60)) / 60)}</td><td>{t.entry}</td><td>{open ? '…' : t.exit}</td>
                   <td className={open ? 'text-amber-300' : t.win ? 'text-emerald-400' : 'text-rose-400'}>{open ? 'open' : t.win ? `WIN +${(stake * payout / 100).toFixed(2)}` : `LOSS -${stake.toFixed(2)}`}</td>
                 </tr>
               ))}
-              {!baseTrades.length && <tr><td colSpan={6} className="py-2 text-[#4b5a72]">trades appear here as the replay plays</td></tr>}
+              {!baseTrades.length && <tr><td colSpan={7} className="py-2 text-[#4b5a72]">trades appear here as the replay plays</td></tr>}
             </tbody>
           </table>
         </div>
