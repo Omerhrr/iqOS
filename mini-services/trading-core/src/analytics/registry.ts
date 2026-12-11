@@ -16,6 +16,7 @@ import { scanSmc, type SmcScanResult, type SmcSignal } from './smc'
 import { ICT_KINDS, SMC_KINDS } from './chartindicators'
 import { realizedUpProb } from './ivhv'
 import { weisWaveSeries } from './weiswave'
+import { EXTRA_INDICATORS } from './extraindicators'
 
 const isn = TA.isn
 
@@ -1526,7 +1527,7 @@ const zlhmaIndicators: IndicatorDef[] = [
   },
 ]
 
-export const REGISTRY: IndicatorDef[] = [...overlap, ...momentum, ...volume, ...volatility, ...trend, ...statistic, ...extras, ...extras2, ...vskIndicators, ...tskIndicators, ...structuralIndicators, ...zlhmaIndicators]
+export const REGISTRY: IndicatorDef[] = [...overlap, ...momentum, ...volume, ...volatility, ...trend, ...statistic, ...extras, ...extras2, ...vskIndicators, ...tskIndicators, ...structuralIndicators, ...zlhmaIndicators, ...EXTRA_INDICATORS]
 
 const REGISTRY_MAP = new Map(REGISTRY.map((d) => [d.id, d]))
 
