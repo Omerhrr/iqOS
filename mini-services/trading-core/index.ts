@@ -89,6 +89,8 @@ import { fuzzLabPlugin, FuzzLabService } from './src/plugins/fuzzlab'
 import { copyTradePlugin, CopyTradeService } from './src/plugins/copytrade'
 import { combineRegimeScripts } from './src/analytics/fuzzlab-regime-combine'
 import { strategyToMsl } from './src/strategies/tomsl'
+import { resolveReplaySource, type ReplaySource } from './src/analytics/replaysource'
+import { labPrepare } from './src/analytics/fuzzlab-lab'
 import { smtScanPlugin, SmtScanService } from './src/plugins/smtscan'
 import { otcWatchPlugin, OtcWatchService } from './src/plugins/otcwatch'
 import { dayLevels } from './src/analytics/daylevels'
@@ -6732,6 +6734,59 @@ const httpServer = createServer(async (req, res) => {
           ].join('\n')
           const critique = await aiVet(script, evidence)
           return json(200, { ok: true, asset, tf: tfv, trades, wins, winRate: rate, wilsonLow: low, breakEven: be, firstHalf: { n: n1, wins: w1 }, secondHalf: { n: n2, wins: w2 }, evidence, critique, ts: Date.now() })
+        } catch (err) {
+          return json(400, { ok: false, error: String(err instanceof Error ? err.message : err) })
+        }
+      }
+
+      // POST /replay_run {source, asset, tf, candles?, expiryBars?|expiryMin?, payout?, warmupBars?} - Replay Lab: resolve ANY source (script / saved strategy / built-in strategy / indicator rule / candle pattern) to
+      // one MSL script, backtest it on the last N closed candles and hand back the candles + every trade (signal bar, entry, settle bar) so the browser can replay it candle by candle. Same engine as /meta_strategy_backtest.
+      if (path === '/replay_run') {
+        try {
+          const tfv = tfStrict(String(body.tf ?? ''))
+          if (tfv === null) return json(400, { ok: false, error: tfErr(String(body.tf ?? '')) })
+          const asset = String(body.asset ?? market.activeAsset)
+          const meta = kernel.context().use<MetaStrategyService>('metaStrategy')
+          const rs = resolveReplaySource(body.source as ReplaySource, { getSaved: (id) => { const sp = meta.get(id); return sp ? { name: sp.name, script: (sp as { script?: string }).script } : null } })
+          if (!rs.ok) return json(400, { ok: false, error: rs.error })
+          const script = rs.script
+          const candleCount = Math.max(100, Math.min(5000, Math.round(Number(body.candles) || 1500)))
+          const candles = market.getCandlesDeep(asset, tfv, candleCount, true)
+          const barSec = TIMEFRAME_SECONDS[tfv]
+          const hasScriptExpiry = /^\s*expiry\s*=/m.test(script)
+          const expiryBars = body.expiryBars !== undefined ? Math.max(1, Math.round(Number(body.expiryBars))) : body.expiryMin !== undefined ? Math.max(1, Math.ceil((Number(body.expiryMin) * 60) / barSec)) : rs.expiryBars ?? 3
+          const useScriptExpiry = body.expiryBars === undefined && body.expiryMin === undefined && hasScriptExpiry
+          const mslOpts: Parameters<typeof backtestMslScript>[2] = {
+            asset, expiryBars, barSeconds: barSec,
+            scriptExpiry: useScriptExpiry ? { barSeconds: barSec, maxBars: 60 } : undefined,
+            warmupBars: body.warmupBars !== undefined ? Math.max(1, Math.round(Number(body.warmupBars))) : 60,
+            payout: body.payout !== undefined ? Math.max(0, Number(body.payout)) : 0.85,
+            inputs: body.inputs && typeof body.inputs === 'object' && !Array.isArray(body.inputs) ? (body.inputs as Record<string, number | boolean | string>) : undefined,
+          }
+          const feedless = !LAB_TICK_RE.test(script) && !LAB_FAST_RE.test(script) && !/\b(?:binance|otc|ai)\s*\./.test(script)
+          const result = await runHeavy<ReturnType<typeof backtestMslScript>>({ label: 'msl-backtest', fn: 'mslBacktest', args: [candles, script, mslOpts], offload: feedless, inline: () => { setLabFeeds(asset, script); try { return backtestMslScript(candles, script, mslOpts) } finally { clearLabFeeds() } } })
+          return json(200, {
+            ok: result.ok, error: result.error, asset, tf: tfv, label: rs.label, script, barSeconds: barSec, expiryBars, scriptExpiry: useScriptExpiry, warmupBars: mslOpts.warmupBars,
+            payout: mslOpts.payout, unavailableSources: result.unavailableSources, barsEvaluated: result.barsEvaluated,
+            candles: candles.map((c) => [c.time, c.open, c.high, c.low, c.close]),
+            trades: result.trades.map((t) => ({ index: t.index, time: t.time, direction: t.direction, confidence: t.confidence, entry: t.entry, exit: t.exit, win: t.win, expiryBars: t.expiryBars ?? expiryBars })),
+            ts: Date.now(),
+          })
+        } catch (err) {
+          return heavyErr(err)
+        }
+      }
+
+      // POST /replay_rules {asset, tf, ind, candles?} - the Fuzz Lab scenarios that exist for one Indicator Lab indicator on this pair's candles (cross a level, breakout, re-entry, turn ...), with the default settings
+      if (path === '/replay_rules') {
+        try {
+          const tfv = tfStrict(String(body.tf ?? ''))
+          if (tfv === null) return json(400, { ok: false, error: tfErr(String(body.tf ?? '')) })
+          const asset = String(body.asset ?? market.activeAsset)
+          const candles = market.getCandlesDeep(asset, tfv, Math.max(300, Math.min(3000, Math.round(Number(body.candles) || 1500))), true)
+          const pr = labPrepare(candles, String(body.ind ?? ''), new Map(), 3000, { depth: 2 })
+          if (!pr.ok) return json(200, { ok: false, error: pr.why ?? 'this indicator has no usable rule' })
+          return json(200, { ok: true, name: pr.name, variants: pr.variants.slice(0, 6), rules: pr.rules.filter((r) => r.rule !== 'state') })
         } catch (err) {
           return json(400, { ok: false, error: String(err instanceof Error ? err.message : err) })
         }

@@ -1,0 +1,360 @@
+'use client'
+// IQAIR//OS - Replay Lab: backtest any strategy / indicator rule / candle pattern / copilot-described idea and WATCH it trade as if live.
+// The kernel runs ONE MSL script through the normal backtester (same as the live traders); this panel replays the candles + trades:
+// the forming candle moves along a simulated O -> H/L -> C path inside its real OHLC, the strategy decides on bar close (entry at the signal bar's
+// close), each trade settles at the close `expiryBars` later, and the stats / equity / trade log grow as it plays.
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { CandlestickSeries, ColorType, createChart, createSeriesMarkers, type IChartApi, type IPriceLine, type ISeriesApi, type ISeriesMarkersPluginApi, type SeriesMarker, type Time, type UTCTimestamp } from 'lightweight-charts'
+import CodeAssistBar from './CodeAssistBar'
+import { getFuzzCatalog, getMetaStrategies, replayRules, replayRun, type FuzzCatalog, type MetaStrategySpec, type ReplayRunResult, type ReplaySourceInput, type ReplayTrade } from '@/lib/os/client'
+
+const UP = '#26a69a'
+const DOWN = '#ef5350'
+const HANDOFF_KEY = 'iqos.replay.handoff'
+const PREF_KEY = 'iqos.replay.prefs'
+const TFS = ['1m', '2m', '5m', '15m', '30m', '1h']
+const SPEEDS = [1, 3, 10, 30, 100, 300, 1000]
+const STARTER = `// describe it to the copilot above, or type MSL here
+// example: first 15 minutes of every hour - green start = call, red start = put
+let m = clock.minuteOfDay() % 60
+call when m == 15 and ohlc(-1).c > ohlc(-15).o
+put when m == 15 and ohlc(-1).c < ohlc(-15).o
+expiry = 45
+`
+type SrcKind = 'script' | 'saved' | 'strategy' | 'indicator' | 'candle'
+export interface ReplayHandoff { script: string; label?: string; asset?: string; tf?: string; expiryBars?: number }
+
+/** hand a script to the Replay Lab from anywhere (Fuzz Lab card, ...) and open its tab */
+export function openInReplayLab(h: ReplayHandoff) {
+  try { localStorage.setItem(HANDOFF_KEY, JSON.stringify(h)) } catch { /* ignore */ }
+  window.dispatchEvent(new CustomEvent('replay-handoff', { detail: h }))
+  window.dispatchEvent(new CustomEvent('msl-open-tab', { detail: { name: 'replay' } }))
+}
+
+/** deterministic 0..1 from a number, so a bar always animates the same way */
+const hash01 = (n: number) => { const x = Math.sin(n * 12.9898) * 43758.5453; return x - Math.floor(x) }
+/** simulated price path of one bar: open -> (high|low) -> (low|high) -> close, by progress p in 0..1; returns the forming candle so far */
+function forming(b: [number, number, number, number, number], p: number) {
+  const [t, o, h, l, c] = b
+  const hiFirst = hash01(t) > 0.5
+  const pts = hiFirst ? [o, h, l, c] : [o, l, h, c]
+  const seg = Math.min(2.9999, p * 3)
+  const k = Math.floor(seg)
+  const f = seg - k
+  const cur = pts[k] + (pts[k + 1] - pts[k]) * f
+  let hh = o, ll = o
+  for (let i = 0; i <= k; i++) { hh = Math.max(hh, pts[i]); ll = Math.min(ll, pts[i]) }
+  hh = Math.max(hh, cur); ll = Math.min(ll, cur)
+  return { time: t as UTCTimestamp, open: o, high: Math.min(h, hh), low: Math.max(l, ll), close: p >= 1 ? c : cur }
+}
+
+const fmtT = (t: number) => new Date(t * 1000).toISOString().replace('T', ' ').slice(5, 16)
+
+export default function ReplayLab({ asset, assets, onError }: { asset: string; assets?: string[]; onError?: (m: string) => void }) {
+  const [kind, setKind] = useState<SrcKind>('script')
+  const [script, setScript] = useState(STARTER)
+  const [pair, setPair] = useState(asset)
+  const [tf, setTf] = useState('1m')
+  const [count, setCount] = useState(1500)
+  const [expiry, setExpiry] = useState(3)
+  const [payout, setPayout] = useState(85)
+  const [stake, setStake] = useState(10)
+  const [oneAtATime, setOneAtATime] = useState(true)
+  const [saved, setSaved] = useState<MetaStrategySpec[]>([])
+  const [savedId, setSavedId] = useState('')
+  const [cat, setCat] = useState<FuzzCatalog | null>(null)
+  const [stratId, setStratId] = useState('')
+  const [indId, setIndId] = useState('')
+  const [rules, setRules] = useState<{ rule: string; label: string; params: Record<string, number | string> }[]>([])
+  const [vp, setVp] = useState<Record<string, number>>({})
+  const [ruleIdx, setRuleIdx] = useState(0)
+  const [candleId, setCandleId] = useState('')
+  const [mode, setMode] = useState<'follow' | 'fade'>('follow')
+  const [label, setLabel] = useState('')
+
+  const [busy, setBusy] = useState(false)
+  const [msg, setMsg] = useState<string | null>(null)
+  const [data, setData] = useState<ReplayRunResult | null>(null)
+  const [playing, setPlaying] = useState(false)
+  const [speed, setSpeed] = useState(30)
+  const [pos, setPos] = useState(0) // float: integer part = bars fully closed, fraction = progress of the forming bar
+  const [showScript, setShowScript] = useState(false)
+
+  const boxRef = useRef<HTMLDivElement | null>(null)
+  const chartRef = useRef<IChartApi | null>(null)
+  const seriesRef = useRef<ISeriesApi<'Candlestick'> | null>(null)
+  const markersRef = useRef<ISeriesMarkersPluginApi<Time> | null>(null)
+  const linesRef = useRef<IPriceLine[]>([])
+  const drawnRef = useRef(-1) // how many closed bars are in the series
+  const posRef = useRef(0)
+  const speedRef = useRef(speed)
+  speedRef.current = speed
+
+  // ---- restore prefs + handoff
+  useEffect(() => {
+    try {
+      const p = JSON.parse(localStorage.getItem(PREF_KEY) ?? 'null')
+      if (p) { if (p.tf) setTf(p.tf); if (p.count) setCount(p.count); if (p.payout) setPayout(p.payout); if (p.stake) setStake(p.stake); if (p.expiry) setExpiry(p.expiry); if (p.script) setScript(p.script) }
+    } catch { /* ignore */ }
+    const take = (h: ReplayHandoff | null) => {
+      if (!h?.script) return
+      setKind('script'); setScript(h.script); if (h.label) setLabel(h.label); if (h.asset) setPair(h.asset); if (h.tf) setTf(h.tf); if (h.expiryBars) setExpiry(h.expiryBars)
+      setMsg(`Loaded "${h.label ?? 'script'}" from the Fuzz Lab - press Run replay.`)
+    }
+    try { const raw = localStorage.getItem(HANDOFF_KEY); if (raw) { take(JSON.parse(raw)); localStorage.removeItem(HANDOFF_KEY) } } catch { /* ignore */ }
+    const h = (e: Event) => { take((e as CustomEvent).detail as ReplayHandoff); try { localStorage.removeItem(HANDOFF_KEY) } catch { /* ignore */ } }
+    window.addEventListener('replay-handoff', h)
+    return () => window.removeEventListener('replay-handoff', h)
+  }, [])
+  useEffect(() => { try { localStorage.setItem(PREF_KEY, JSON.stringify({ tf, count, payout, stake, expiry, script })) } catch { /* ignore */ } }, [tf, count, payout, stake, expiry, script])
+  useEffect(() => { if (asset) setPair((p) => p || asset) }, [asset])
+  useEffect(() => {
+    getMetaStrategies().then((r) => setSaved(r.strategies.filter((s) => s.script && s.script.trim()))).catch(() => {})
+    getFuzzCatalog().then(setCat).catch(() => {})
+  }, [])
+
+  const indFams = useMemo(() => (cat?.families ?? []).filter((f) => f.id.startsWith('lab:')), [cat])
+  const candleFams = useMemo(() => (cat?.families ?? []).filter((f) => f.id.startsWith('candle:')), [cat])
+  const strats = useMemo(() => (cat?.strategies ?? []).filter((s) => s.mslConvertible), [cat])
+
+  // indicator picked -> load its rules
+  useEffect(() => {
+    if (kind !== 'indicator' || !indId || !pair) return
+    let dead = false
+    setRules([]); setRuleIdx(0)
+    replayRules({ asset: pair, tf, ind: indId.replace(/^lab:/, '') }).then((r) => {
+      if (dead) return
+      if (!r.ok) { setMsg(r.error ?? 'no rules for this indicator'); return }
+      setRules(r.rules ?? []); setVp(r.variants?.[0] ?? {})
+    }).catch((e) => { if (!dead) setMsg(String(e instanceof Error ? e.message : e)) })
+    return () => { dead = true }
+  }, [kind, indId, pair, tf])
+
+  // ---- chart
+  useEffect(() => {
+    const el = boxRef.current
+    if (!el) return
+    const chart = createChart(el, { autoSize: true, layout: { background: { type: ColorType.Solid, color: 'transparent' }, textColor: '#7c8aa5', fontSize: 10 }, grid: { vertLines: { color: '#111a2a' }, horzLines: { color: '#111a2a' } }, timeScale: { timeVisible: true, secondsVisible: false, borderColor: '#1c2739', rightOffset: 6 }, rightPriceScale: { borderColor: '#1c2739' }, crosshair: { mode: 0 } })
+    const series = chart.addSeries(CandlestickSeries, { upColor: UP, downColor: DOWN, borderUpColor: UP, borderDownColor: DOWN, wickUpColor: UP, wickDownColor: DOWN })
+    chartRef.current = chart; seriesRef.current = series; markersRef.current = createSeriesMarkers(series, [])
+    return () => { chart.remove(); chartRef.current = null; seriesRef.current = null; markersRef.current = null; linesRef.current = []; drawnRef.current = -1 }
+  }, [])
+
+  const candles = data?.candles ?? null
+  const baseTrades: ReplayTrade[] = useMemo(() => {
+    const all = data?.trades ?? []
+    if (!oneAtATime) return all
+    const out: ReplayTrade[] = []
+    let busyUntil = -1
+    for (const t of all) { if (t.index <= busyUntil) continue; out.push(t); busyUntil = t.index + t.expiryBars - 1 }
+    return out
+  }, [data, oneAtATime])
+
+  /** (re)draw the whole chart for position p; cheap incremental path used while playing */
+  const paint = useCallback((p: number, full: boolean) => {
+    const series = seriesRef.current
+    if (!series || !candles) return
+    const closed = Math.min(candles.length, Math.floor(p))
+    const frac = p - Math.floor(p)
+    if (full || drawnRef.current > closed || drawnRef.current < 0) {
+      series.setData(candles.slice(0, closed).map((b) => ({ time: b[0] as UTCTimestamp, open: b[1], high: b[2], low: b[3], close: b[4] })))
+      drawnRef.current = closed
+    } else {
+      for (let i = drawnRef.current; i < closed; i++) { const b = candles[i]; series.update({ time: b[0] as UTCTimestamp, open: b[1], high: b[2], low: b[3], close: b[4] }); }
+      drawnRef.current = closed
+    }
+    if (closed < candles.length && frac > 0) series.update(forming(candles[closed], frac))
+    // markers + open-trade lines
+    const mk: SeriesMarker<Time>[] = []
+    for (const t of baseTrades) {
+      if (t.index > closed - 1) continue
+      mk.push({ time: candles[t.index][0] as UTCTimestamp, position: t.direction === 'call' ? 'belowBar' : 'aboveBar', color: t.direction === 'call' ? UP : DOWN, shape: t.direction === 'call' ? 'arrowUp' : 'arrowDown', text: t.direction === 'call' ? 'CALL' : 'PUT' })
+      const ex = t.index + t.expiryBars
+      if (ex <= closed && ex < candles.length) mk.push({ time: candles[ex][0] as UTCTimestamp, position: 'inBar', color: t.win ? '#ffd54f' : '#9e9e9e', shape: 'circle', text: t.win ? 'WIN' : 'LOSS' })
+    }
+    mk.sort((a, b) => (a.time as number) - (b.time as number))
+    markersRef.current?.setMarkers(mk)
+    for (const l of linesRef.current) { try { series.removePriceLine(l) } catch { /* ignore */ } }
+    linesRef.current = []
+    for (const t of baseTrades) {
+      const ex = t.index + t.expiryBars
+      if (t.index <= closed - 1 && ex > closed - 1) linesRef.current.push(series.createPriceLine({ price: t.entry, color: t.direction === 'call' ? UP : DOWN, lineWidth: 1, lineStyle: 2, axisLabelVisible: true, title: `${t.direction.toUpperCase()} ${ex - closed + 1} bars left` }))
+    }
+  }, [candles, baseTrades])
+
+  // ---- playback loop
+  useEffect(() => {
+    if (!playing || !candles) return
+    let raf = 0
+    let last = performance.now()
+    const tick = (now: number) => {
+      const dt = Math.min(0.1, (now - last) / 1000); last = now
+      const next = Math.min(candles.length, posRef.current + speedRef.current * dt)
+      posRef.current = next
+      paint(next, false)
+      setPos(next)
+      if (next >= candles.length) { setPlaying(false); return }
+      raf = requestAnimationFrame(tick)
+    }
+    raf = requestAnimationFrame(tick)
+    return () => cancelAnimationFrame(raf)
+  }, [playing, candles, paint])
+
+  const seek = useCallback((p: number) => {
+    const n = candles?.length ?? 0
+    const v = Math.max(0, Math.min(n, p))
+    posRef.current = v; setPos(v); paint(v, true)
+    chartRef.current?.timeScale().scrollToRealTime()
+  }, [candles, paint])
+
+  // ---- run
+  const buildSource = (): ReplaySourceInput | string => {
+    if (kind === 'script') return script.trim() ? { kind, script, name: label || 'Script' } : 'write or generate a script first'
+    if (kind === 'saved') return savedId ? { kind, id: savedId } : 'pick a saved strategy'
+    if (kind === 'strategy') return stratId ? { kind, id: stratId, expiryBars: expiry } : 'pick a strategy'
+    if (kind === 'indicator') { const r = rules[ruleIdx]; return indId && r ? { kind, ind: indId.replace(/^lab:/, ''), vp, rule: r.rule, rp: r.params, mode, expiryBars: expiry } : 'pick an indicator and a rule' }
+    return candleId ? { kind, pattern: candleId.replace(/^candle:/, ''), mode, expiryBars: expiry } : 'pick a candle pattern'
+  }
+  const run = async () => {
+    const src = buildSource()
+    if (typeof src === 'string') { setMsg(src); return }
+    setBusy(true); setMsg(null); setPlaying(false)
+    try {
+      const r = await replayRun({ source: src, asset: pair, tf, candles: count, ...(kind === 'script' || kind === 'saved' ? {} : { expiryBars: expiry }), payout: payout / 100 })
+      if (!r.ok) { setMsg(r.error ?? 'replay failed'); onError?.(r.error ?? 'replay failed'); return }
+      setData(r)
+      drawnRef.current = -1
+      const start = Math.min(r.warmupBars ?? 0, Math.max(0, (r.candles?.length ?? 0) - 1))
+      posRef.current = start; setPos(start)
+      setTimeout(() => { setPlaying(true) }, 50)
+      setMsg((r.trades?.length ?? 0) === 0 ? 'No trades fired on these candles - try more candles, a different pair or loosen the idea.' : null)
+    } catch (e) { const m = e instanceof Error ? e.message : String(e); setMsg(m); onError?.(m) } finally { setBusy(false) }
+  }
+  // when new data lands, paint its initial frame
+  useEffect(() => { if (candles) paint(posRef.current, true) }, [candles, baseTrades, paint])
+
+  // ---- stats (trades settled so far)
+  const closedBars = Math.floor(pos)
+  const stats = useMemo(() => {
+    const settled = baseTrades.filter((t) => t.index + t.expiryBars <= closedBars)
+    const open = baseTrades.filter((t) => t.index <= closedBars - 1 && t.index + t.expiryBars > closedBars)
+    let w = 0, eq = 0, peak = 0, dd = 0, streak = 0, bestW = 0, worstL = 0
+    const curve: number[] = [0]
+    for (const t of settled) {
+      const pnl = t.win ? stake * (payout / 100) : -stake
+      eq += pnl; if (t.win) { w++; streak = streak > 0 ? streak + 1 : 1; bestW = Math.max(bestW, streak) } else { streak = streak < 0 ? streak - 1 : -1; worstL = Math.max(worstL, -streak) }
+      peak = Math.max(peak, eq); dd = Math.max(dd, peak - eq); curve.push(eq)
+    }
+    return { settled, open, wins: w, losses: settled.length - w, wr: settled.length ? (w / settled.length) * 100 : null, pnl: eq, dd, bestW, worstL, curve, be: (1 / (1 + payout / 100)) * 100 }
+  }, [baseTrades, closedBars, stake, payout])
+
+  const total = candles?.length ?? 0
+  const input = 'rounded border border-[#2a3750] bg-[#080d16] px-1.5 py-0.5 font-mono text-[10px] text-[#dbe4f0] outline-none focus:border-cyan-500/50'
+  const chip = (on: boolean) => `rounded border px-1.5 py-0.5 font-mono text-[9.5px] ${on ? 'border-cyan-500/50 bg-cyan-500/10 text-cyan-300' : 'border-[#2a3750] text-[#7c8aa5] hover:text-[#aab6cc]'}`
+  const lab = 'flex items-center gap-1 font-mono text-[9px] uppercase text-[#4b5a72]'
+  const pairs = useMemo(() => Array.from(new Set([pair, asset, ...(assets ?? [])].filter(Boolean))), [pair, asset, assets])
+  const needsExpiry = kind === 'strategy' || kind === 'indicator' || kind === 'candle'
+
+  return (
+    <div className="flex h-full min-h-0 flex-col gap-2 overflow-auto p-2">
+      <div className="flex flex-col gap-1.5 rounded border border-[#1c2739] bg-[#0a101b] p-2">
+        <div className="flex flex-wrap items-center gap-2">
+          <div className="flex gap-1">
+            {([['script', 'describe / script'], ['saved', 'my strategies'], ['strategy', 'built-in strategy'], ['indicator', 'indicator rule'], ['candle', 'candle pattern']] as [SrcKind, string][]).map(([k, l]) => <button key={k} type="button" className={chip(kind === k)} onClick={() => setKind(k)}>{l}</button>)}
+          </div>
+          <label className={lab}>pair <select className={input} value={pair} onChange={(e) => setPair(e.target.value)}>{pairs.map((p) => <option key={p} value={p}>{p}</option>)}</select></label>
+          <label className={lab}>tf <select className={input} value={tf} onChange={(e) => setTf(e.target.value)}>{TFS.map((t) => <option key={t} value={t}>{t}</option>)}</select></label>
+          <label className={lab}>candles <input className={`${input} w-16`} type="number" min={100} max={5000} step={100} value={count} onChange={(e) => setCount(Math.max(100, Math.min(5000, Number(e.target.value) || 1500)))} /></label>
+          {(needsExpiry || kind === 'script') && <label className={lab} title={kind === 'script' ? 'used only when the script has no expiry line' : 'bars the trade stays open'}>expiry (bars) <input className={`${input} w-12`} type="number" min={1} max={60} value={expiry} onChange={(e) => setExpiry(Math.max(1, Number(e.target.value) || 1))} /></label>}
+          <label className={lab}>payout % <input className={`${input} w-12`} type="number" min={50} max={100} value={payout} onChange={(e) => setPayout(Math.max(50, Math.min(100, Number(e.target.value) || 85)))} /></label>
+          <label className={lab}>stake <input className={`${input} w-14`} type="number" min={1} value={stake} onChange={(e) => setStake(Math.max(1, Number(e.target.value) || 10))} /></label>
+          <label className="flex items-center gap-1 font-mono text-[9px] uppercase text-[#7c8aa5]" title="skip a signal while a trade is still open, like the live traders do"><input type="checkbox" checked={oneAtATime} onChange={(e) => setOneAtATime(e.target.checked)} />one at a time</label>
+        </div>
+
+        {kind === 'script' && (
+          <div className="flex flex-col gap-1">
+            <CodeAssistBar kind="msl" currentCode={script} onApply={setScript} context={{ asset: pair, tf }} />
+            <textarea className={`${input} h-28 w-full resize-y`} spellCheck={false} value={script} onChange={(e) => setScript(e.target.value)} />
+          </div>
+        )}
+        {kind === 'saved' && (
+          <label className={lab}>strategy <select className={`${input} w-80`} value={savedId} onChange={(e) => setSavedId(e.target.value)}><option value="">pick one…</option>{saved.map((s) => <option key={s.id} value={s.id}>{s.name}</option>)}</select>
+            <span className="normal-case text-[#4b5a72]">{saved.length ? `${saved.length} script strategies (includes everything sent from the Fuzz Lab)` : 'no script strategies saved yet'}</span></label>
+        )}
+        {kind === 'strategy' && (
+          <label className={lab}>strategy <select className={`${input} w-80`} value={stratId} onChange={(e) => setStratId(e.target.value)}><option value="">pick one…</option>{strats.map((s) => <option key={s.id} value={s.id}>{s.name}</option>)}</select></label>
+        )}
+        {kind === 'indicator' && (
+          <div className="flex flex-wrap items-center gap-2">
+            <label className={lab}>indicator <select className={`${input} w-56`} value={indId} onChange={(e) => setIndId(e.target.value)}><option value="">pick one…</option>{indFams.map((f) => <option key={f.id} value={f.id}>{f.label}</option>)}</select></label>
+            <label className={lab}>rule <select className={`${input} w-80`} value={ruleIdx} onChange={(e) => setRuleIdx(Number(e.target.value))}>{rules.length === 0 && <option>{indId ? 'loading…' : 'pick an indicator'}</option>}{rules.map((r, i) => <option key={i} value={i}>{r.label}</option>)}</select></label>
+          </div>
+        )}
+        {kind === 'candle' && (
+          <label className={lab}>pattern <select className={`${input} w-64`} value={candleId} onChange={(e) => setCandleId(e.target.value)}><option value="">pick one…</option>{candleFams.map((f) => <option key={f.id} value={f.id}>{f.label}</option>)}</select></label>
+        )}
+        {(kind === 'indicator' || kind === 'candle') && (
+          <div className="flex gap-1"><button type="button" className={chip(mode === 'follow')} onClick={() => setMode('follow')}>follow the signal</button><button type="button" className={chip(mode === 'fade')} onClick={() => setMode('fade')}>fade it (opposite)</button></div>
+        )}
+
+        <div className="flex flex-wrap items-center gap-2">
+          <button type="button" disabled={busy} onClick={run} className="rounded border border-cyan-500/50 bg-cyan-500/10 px-3 py-1 font-mono text-[10px] uppercase text-cyan-300 hover:bg-cyan-500/20 disabled:opacity-50">{busy ? 'running…' : 'run replay'}</button>
+          {data?.script && <button type="button" className={chip(showScript)} onClick={() => setShowScript((v) => !v)}>{showScript ? 'hide' : 'show'} the script that ran</button>}
+          {data?.ok && <span className="font-mono text-[9.5px] text-[#7c8aa5]">{data.label} · {data.asset} {data.tf} · {total} candles · expiry {data.expiryBars} bar{data.expiryBars === 1 ? '' : 's'}{data.scriptExpiry ? ' (from script)' : ''} · {data.trades?.length ?? 0} signals</span>}
+        </div>
+        {msg && <div className="rounded border border-amber-500/30 bg-amber-500/5 px-2 py-1 font-mono text-[10px] text-amber-300">{msg}</div>}
+        {data?.unavailableSources && data.unavailableSources.length > 0 && <div className="font-mono text-[9.5px] text-amber-300/80">not available in this replay: {data.unavailableSources.join(', ')}</div>}
+        {showScript && data?.script && <pre className="max-h-40 overflow-auto rounded border border-[#1c2739] bg-[#080d16] p-2 font-mono text-[10px] text-[#aab6cc]">{data.script}</pre>}
+      </div>
+
+      <div className="flex min-h-[320px] flex-1 flex-col gap-1 rounded border border-[#1c2739] bg-[#0a101b] p-2">
+        <div className="relative min-h-[260px] flex-1"><div ref={boxRef} className="absolute inset-0" />
+          {!data && <div className="pointer-events-none absolute inset-0 flex items-center justify-center font-mono text-[11px] text-[#4b5a72]">pick or describe something, then press run replay</div>}
+        </div>
+        <div className="flex flex-wrap items-center gap-2">
+          <button type="button" className={chip(false)} disabled={!total} onClick={() => seek(Math.min(data?.warmupBars ?? 0, total))} title="restart">⏮</button>
+          <button type="button" className={chip(playing)} disabled={!total} onClick={() => { if (pos >= total) seek(data?.warmupBars ?? 0); setPlaying((v) => !v) }}>{playing ? '⏸ pause' : '▶ play'}</button>
+          <button type="button" className={chip(false)} disabled={!total} onClick={() => { setPlaying(false); seek(Math.floor(pos) + 1) }} title="next candle">step ▸</button>
+          <button type="button" className={chip(false)} disabled={!total} onClick={() => { setPlaying(false); const nx = baseTrades.find((t) => t.index + 1 > Math.floor(pos)); if (nx) seek(nx.index + 1) }} title="jump to the next trade">next trade ⏭</button>
+          <div className="flex items-center gap-1"><span className="font-mono text-[9px] uppercase text-[#7c8aa5]">speed</span>{SPEEDS.map((s) => <button key={s} type="button" className={chip(speed === s)} onClick={() => setSpeed(s)}>{s}×</button>)}</div>
+          <input type="range" className="min-w-[160px] flex-1" min={0} max={Math.max(1, total)} step={1} value={Math.floor(pos)} disabled={!total} onChange={(e) => { setPlaying(false); seek(Number(e.target.value)) }} />
+          <span className="font-mono text-[9.5px] text-[#7c8aa5]">{Math.min(total, Math.floor(pos))}/{total}{candles && candles[Math.min(total - 1, Math.floor(pos))] ? ` · ${fmtT(candles[Math.min(total - 1, Math.floor(pos))][0])} UTC` : ''}</span>
+        </div>
+      </div>
+
+      <div className="grid gap-2 md:grid-cols-[minmax(260px,1fr)_minmax(260px,2fr)]">
+        <div className="flex flex-col gap-1 rounded border border-[#1c2739] bg-[#0a101b] p-2 font-mono text-[10px] text-[#aab6cc]">
+          <div className="grid grid-cols-2 gap-x-3 gap-y-0.5">
+            <span>trades</span><span className="text-right">{stats.settled.length}{stats.open.length ? ` (+${stats.open.length} open)` : ''}</span>
+            <span>wins / losses</span><span className="text-right"><b className="text-emerald-400">{stats.wins}</b> / <b className="text-rose-400">{stats.losses}</b></span>
+            <span>win rate</span><span className="text-right">{stats.wr === null ? '-' : `${stats.wr.toFixed(1)}%`} <span className="text-[#4b5a72]">(break-even {stats.be.toFixed(1)}%)</span></span>
+            <span>profit / loss</span><span className={`text-right ${stats.pnl >= 0 ? 'text-emerald-400' : 'text-rose-400'}`}>{stats.pnl >= 0 ? '+' : ''}{stats.pnl.toFixed(2)}</span>
+            <span>max drawdown</span><span className="text-right">{stats.dd.toFixed(2)}</span>
+            <span>best win / loss streak</span><span className="text-right">{stats.bestW} / {stats.worstL}</span>
+          </div>
+          <svg viewBox="0 0 200 50" className="mt-1 h-14 w-full" preserveAspectRatio="none">
+            {stats.curve.length > 1 && (() => {
+              const lo = Math.min(...stats.curve, 0), hi = Math.max(...stats.curve, 0), sp = hi - lo || 1
+              const pts = stats.curve.map((v, i) => `${(i / (stats.curve.length - 1)) * 200},${48 - ((v - lo) / sp) * 46}`).join(' ')
+              return <><line x1="0" x2="200" y1={48 - ((0 - lo) / sp) * 46} y2={48 - ((0 - lo) / sp) * 46} stroke="#2a3750" strokeDasharray="2 2" /><polyline points={pts} fill="none" stroke={stats.pnl >= 0 ? UP : DOWN} strokeWidth="1.2" vectorEffect="non-scaling-stroke" /></>
+            })()}
+          </svg>
+        </div>
+        <div className="max-h-56 overflow-auto rounded border border-[#1c2739] bg-[#0a101b] p-2">
+          <table className="w-full font-mono text-[9.5px] text-[#aab6cc]">
+            <thead className="text-left text-[#4b5a72]"><tr><th>#</th><th>time (UTC)</th><th>side</th><th>entry</th><th>exit</th><th>result</th></tr></thead>
+            <tbody>
+              {[...stats.open.map((t) => ({ t, open: true })), ...[...stats.settled].reverse().map((t) => ({ t, open: false }))].map(({ t, open }) => (
+                <tr key={t.index} className="cursor-pointer hover:bg-[#101a2b]" onClick={() => { setPlaying(false); seek(t.index + 1) }}>
+                  <td>{baseTrades.indexOf(t) + 1}</td><td>{fmtT(t.time)}</td><td className={t.direction === 'call' ? 'text-emerald-400' : 'text-rose-400'}>{t.direction}</td><td>{t.entry}</td><td>{open ? '…' : t.exit}</td>
+                  <td className={open ? 'text-amber-300' : t.win ? 'text-emerald-400' : 'text-rose-400'}>{open ? 'open' : t.win ? `WIN +${(stake * payout / 100).toFixed(2)}` : `LOSS -${stake.toFixed(2)}`}</td>
+                </tr>
+              ))}
+              {!baseTrades.length && <tr><td colSpan={6} className="py-2 text-[#4b5a72]">trades appear here as the replay plays</td></tr>}
+            </tbody>
+          </table>
+        </div>
+      </div>
+    </div>
+  )
+}

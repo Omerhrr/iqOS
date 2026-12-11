@@ -10,6 +10,7 @@
 
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import type { AssetRow, FuzzCatalog, FuzzHistory, FuzzMslResult, FuzzMslSetup, FuzzRegimeId, FuzzRegimeSection, FuzzPairResult, FuzzSetup, FuzzState, FuzzVerdict, FuzzWhen, FuzzWhenSlice, MetaStrategySpec } from '@/lib/os/client'
+import { openInReplayLab } from './ReplayLab'
 import { combineRegimeScripts, cancelFuzz, clearFuzz, getFuzz, getFuzzCatalog, getFuzzHistory, sendSetupToTrader, setFuzzSchedule, getMetaStrategies, saveMetaStrategy, startFuzz } from '@/lib/os/client'
 
 interface FuzzLabPanelProps {
@@ -303,6 +304,7 @@ function BuiltinCard({ s, be, onSave, onSend }: { s: FuzzSetup; be: number; onSa
           {(!s.structured || view === 'flat') && <div className="flex gap-1.5">
             <button type="button" onClick={() => copy(s.msl)} className="rounded border border-[#2a3750] px-2 py-0.5 font-mono text-[9px] uppercase text-[#aab6cc] hover:border-cyan-500/50 hover:text-cyan-300">copy MSL</button>
             <button type="button" onClick={() => onSave(`Fuzz: ${s.title}`.slice(0, 60), s.msl)} className="rounded border border-[#2a3750] px-2 py-0.5 font-mono text-[9px] uppercase text-[#aab6cc] hover:border-emerald-500/50 hover:text-emerald-300" title="saves it as a Meta-Strategy you can assign to a trader slot">save as strategy</button>
+            <button type="button" onClick={() => openInReplayLab({ script: (s.structured?.script ?? s.msl), label: `Fuzz: ${s.title}`.slice(0, 60), expiryBars: s.expiryBars })} className="rounded border border-cyan-500/40 px-2 py-0.5 font-mono text-[9px] uppercase text-cyan-300 hover:bg-cyan-500/10" title="open this setup in the Replay Lab and watch it trade candle by candle">replay it</button>
             {onSend && (['omni', 'meta'] as const).map((eng) => (
               <button key={eng} type="button" onClick={() => { if (window.confirm(`Save this setup as a strategy and make it the signal of the ${eng === 'omni' ? 'Omni' : 'Meta'} Trader (expiry ${s.expiryMin} min)? The trader's on/off switch, stake and pairs are NOT changed.`)) onSend(eng, `Fuzz: ${s.title}`.slice(0, 60), (s.structured?.script ?? s.msl), s.expiryMin) }} className="rounded border border-[#2a3750] px-2 py-0.5 font-mono text-[9px] uppercase text-[#aab6cc] hover:border-cyan-500/50 hover:text-cyan-300" title="saves the strategy and points the trader at it; you still switch the trader on yourself">send to {eng === 'omni' ? 'omni' : 'meta'} trader</button>
             ))}
