@@ -190,9 +190,15 @@ export default function ScreenerPanel2({ onSelectSetup, onError }: ScreenerPanel
           placeholder="filter symbol…"
           className="h-6 w-28 border-[#1c2739] bg-[#0b111c] font-mono text-[10px] text-[#dbe4f0] placeholder:text-[#3d4d66]"
         />
-        <span className="ml-auto font-mono text-[9px] text-[#4b5a72]">
+        <button
+          type="button"
+          onClick={async () => { try { await osPost('/screener2_config', { enabled: status?.enabled === false }); await load() } catch (err) { onError((err as Error).message) } }}
+          title="Pause or resume this scanner. While paused the kernel does no scanning for it (less CPU); the list below keeps its last results. Saved across restarts."
+          className={`ml-auto rounded border px-2 py-0.5 font-mono text-[9px] uppercase ${status?.enabled === false ? 'border-amber-500/50 bg-amber-500/10 text-amber-300' : 'border-[#2a3750] text-[#7c8aa5] hover:text-amber-300'}`}
+        >{status?.enabled === false ? '▶ resume scanner' : '⏸ pause scanner'}</button>
+        <span className="font-mono text-[9px] text-[#4b5a72]">
           {status
-            ? `${status.instruments} instruments · ${status.pairs} pairs · ${status.sweeping ? `sweeping ${status.queue} left` : 'feed fresh'}`
+            ? `${status.enabled === false ? 'PAUSED · ' : ''}${status.instruments} instruments · ${status.pairs} pairs · ${status.sweeping ? `sweeping ${status.queue} left` : 'feed fresh'}`
             : 'connecting…'}
         </span>
       </div>

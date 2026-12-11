@@ -5601,6 +5601,8 @@ export interface ConfluenceRow {
 }
 
 export interface ScreenerStatus {
+  /** false while the scanner is paused */
+  enabled?: boolean
   pairs: number
   tfs: Timeframe[]
   category: string

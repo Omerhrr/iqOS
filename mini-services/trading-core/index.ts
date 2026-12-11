@@ -6979,6 +6979,11 @@ const httpServer = createServer(async (req, res) => {
 
       // ---------- discovery control ----------
 
+      if (path === '/screener2_config') {
+        const scr = kernel.context().use<Screener2Service>('screener2')
+        return json(200, scr.configure(body as Parameters<typeof scr.configure>[0]))
+      }
+
       if (path === '/screener_config') {
         const scr = kernel.context().use<ScreenerService>('screener')
         return json(200, scr.configure(body as Parameters<typeof scr.configure>[0]))

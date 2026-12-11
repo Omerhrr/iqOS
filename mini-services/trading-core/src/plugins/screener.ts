@@ -8,6 +8,8 @@
 
 import type { AssetCategory, Timeframe } from '../types'
 import type { KernelContext, Plugin } from '../kernel'
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
+import { join } from 'node:path'
 import type { MarketDataService } from './market-data'
 import { scanSnapshot } from '../analytics/engine'
 import { searchInstruments } from '../universe'
@@ -55,6 +57,8 @@ export interface ScreenRow {
 }
 
 export interface ScreenerConfig {
+  /** false = the sweep is paused (no scanning, rows stay as they were). Saved across restarts. */
+  enabled: boolean
   tfs: Timeframe[]
   /** category filter for the sweep; 'all' covers every instrument (OTC included) */
   category: 'all' | AssetCategory | 'otc'
@@ -65,6 +69,7 @@ export interface ScreenerConfig {
 }
 
 export const DEFAULT_SCREENER_CONFIG: ScreenerConfig = {
+  enabled: true,
   tfs: ['1m', '5m', '15m'],
   category: 'all',
   batch: 6,
@@ -92,6 +97,7 @@ export class ScreenerService {
     this.ctx = ctx
     this.market = ctx.use<MarketDataService>('market')
     this.started = Math.floor(Date.now() / 1000)
+    try { const f = join(process.cwd(), 'data', 'screener-enabled.json'); if (existsSync(f)) this.config.enabled = JSON.parse(readFileSync(f, 'utf8')).enabled !== false } catch { /* default: on */ }
 
     // candle close -> invalidate that pair so the next loop tick rescores it
     ctx.bus.on('candle', ({ asset, tf, closed }) => {
@@ -114,6 +120,11 @@ export class ScreenerService {
   // ---------- configuration ----------
 
   configure(patch: Partial<ScreenerConfig>): { ok: boolean; config: ScreenerConfig; error?: string } {
+    if (patch.enabled !== undefined) {
+      this.config.enabled = Boolean(patch.enabled)
+      try { mkdirSync(join(process.cwd(), 'data'), { recursive: true }); writeFileSync(join(process.cwd(), 'data', 'screener-enabled.json'), JSON.stringify({ enabled: this.config.enabled })) } catch { /* not saved - still applies until restart */ }
+      this.ctx.log('screener', this.config.enabled ? 'resumed' : 'paused - no scanning until resumed')
+    }
     if (patch.tfs !== undefined) {
       const tfs = (Array.isArray(patch.tfs) ? patch.tfs : [])
         .map((t) => String(t) as Timeframe)
@@ -150,6 +161,7 @@ export class ScreenerService {
     this.timer = setTimeout(() => {
       const t = Date.now()
       const lag = Number((globalThis as { __kernelLagMs?: number }).__kernelLagMs ?? 0)
+      if (!this.config.enabled) { this.scheduleNext(5_000); return }
       const done = () => {
         const work = Date.now() - t
         this.scheduleNext(Math.min(30_000, Math.max(1_200, work * 3, lag > 400 ? 4_000 : 0)))
@@ -338,6 +350,7 @@ export class ScreenerService {
     lastSweepTs: number
     sweeping: boolean
     uptimeSec: number
+    enabled: boolean
   } {
     const instruments = new Set([...this.rows.values()].map((r) => r.asset)).size
     return {
@@ -347,6 +360,7 @@ export class ScreenerService {
       queue: this.queue.length,
       stale: this.stale.size,
       instruments,
+      enabled: this.config.enabled,
       lastSweepTs: this.lastSweepTs,
       sweeping: this.queue.length > 0,
       uptimeSec: Math.floor(Date.now() / 1000) - this.started,
