@@ -53,3 +53,10 @@ describe('replay source resolver', () => {
     const st = resolveReplaySource({ kind: 'strategy', id: 'does-not-exist' }, deps); expect(st.ok).toBe(false)
   })
 })
+
+import { fixComments } from '../src/analytics/replaysource'
+describe('replay comments', () => {
+  it('turns leading // comments into #', () => {
+    expect(fixComments('// hi\nlet a = 1\n  // x')).toBe('# hi\nlet a = 1\n  # x')
+  })
+})

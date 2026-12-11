@@ -29,7 +29,7 @@
 // Transpiler's syntax check for the two real-TypeScript kinds) are still
 // the thing that actually validates and persists it.
 import type { ChatMessage } from './llm'
-import { COPILOT_IDENTITY, AI_LEARNING_AGENT_KNOWLEDGE, MSL_SYNTAX_CORE_KNOWLEDGE, META_STRATEGY_MSL_KNOWLEDGE, MSL_RAW_PRIMITIVES_KNOWLEDGE, MSL_MODEL_NAMESPACES_KNOWLEDGE } from './copilotKnowledge'
+import { COPILOT_IDENTITY, MSL_SYNTAX_CORE_KNOWLEDGE, AI_LEARNING_AGENT_KNOWLEDGE, MSL_SYNTAX_CORE_KNOWLEDGE, META_STRATEGY_MSL_KNOWLEDGE, MSL_RAW_PRIMITIVES_KNOWLEDGE, MSL_MODEL_NAMESPACES_KNOWLEDGE } from './copilotKnowledge'
 
 export type CodeAssistKind = 'msl' | 'ai_lab_script' | 'builtin_strategy_ts' | 'meta_source_ts'
 
@@ -127,7 +127,14 @@ private pickOracle(): MetaTraderRow[] {
 }
 NEVER rename the method - whatever name the current code (or the context) says this method must keep, keep it exactly; pickCandidates()'s own dispatch table calls these methods by name.`
 
-function systemPromptFor(kind: CodeAssistKind): string {
+const REPLAY_NOTE = `\n\nREPLAY LAB RULES (this script will be BACKTESTED on the last N closed candles and replayed candle by candle, so it must run offline): comments start with "#" (never "//"). Use only closed-bar reads: ohlc(-1) is the latest closed bar, ind.* series, clock.*, session.*, smc/regime/signal namespaces. NEVER use live(), tick.*, binance.live(), age(), now*() reads or anything that needs the forming bar or a live feed - they fail in a backtest. Indicators from the library are ind.builtin("id", params...) or the ind.* functions listed above. Entry is at the close of the signal bar, so reason about "the bar that just closed". Use let (not var) for per-bar values and counters; var persists across bars. Always end with an expiry line (minutes = bars of the chart timeframe) and make sure the described condition really fires on some bars: prefer simple, checkable logic that matches the user's words exactly (times are UTC, minute of the hour is clock.minuteOfDay() % 60). If the user describes a time window like "first 15 minutes of every hour", read the open of the window with ohlc(-N).o and the current close with ohlc(-1).c.`
+
+function systemPromptFor(kind: CodeAssistKind, replay = false): string {
+  const base = systemPromptBase(kind)
+  return replay && kind === 'msl' ? base + REPLAY_NOTE : base
+}
+
+function systemPromptBase(kind: CodeAssistKind): string {
   // Same identity + same domain knowledge the chat Copilot's own
   // SYSTEM_BASE carries (imported, not re-described) - the ONLY thing
   // added here is the output-format constraint: return one code block as
@@ -143,7 +150,7 @@ function systemPromptFor(kind: CodeAssistKind): string {
 }
 
 export function buildCodeAssistMessages(req: CodeAssistRequest): ChatMessage[] {
-  const system = systemPromptFor(req.kind)
+  const system = systemPromptFor(req.kind, req.context?.replay === 'yes')
   const ctxLines = Object.entries(req.context ?? {})
     .filter(([, v]) => v !== undefined && v !== '')
     .map(([k, v]) => `${k}: ${v}`)

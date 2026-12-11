@@ -18,19 +18,22 @@ export type ReplaySource =
 export interface ReplayDeps { getSaved: (id: string) => { name: string; script?: string } | null | undefined }
 export type Resolved = { ok: true; script: string; label: string; expiryBars?: number } | { ok: false; error: string }
 
+/** MSL comments start with #; scripts pasted from elsewhere often use // - turn a leading // into # so they still parse */
+export const fixComments = (s: string): string => s.replace(/^(\s*)\/\/+/gm, '$1#')
+
 export function resolveReplaySource(src: ReplaySource | undefined, deps: ReplayDeps): Resolved {
   if (!src || typeof src !== 'object') return { ok: false, error: 'pick what to replay (a script, a saved strategy, a built-in strategy, an indicator rule or a candle pattern)' }
   switch (src.kind) {
     case 'script': {
       const s = String(src.script ?? '')
       if (!s.trim()) return { ok: false, error: 'the script is empty' }
-      return { ok: true, script: s, label: src.name?.trim() || 'Script' }
+      return { ok: true, script: fixComments(s), label: src.name?.trim() || 'Script' }
     }
     case 'saved': {
       const sp = deps.getSaved(String(src.id ?? ''))
       if (!sp) return { ok: false, error: `no saved strategy '${String(src.id)}'` }
       if (!sp.script || !sp.script.trim()) return { ok: false, error: `'${sp.name}' is a conditions-built strategy with no script, so it cannot be replayed here (open it in Meta-Strategy and use its script view)` }
-      return { ok: true, script: sp.script, label: sp.name }
+      return { ok: true, script: fixComments(sp.script), label: sp.name }
     }
     case 'strategy': {
       const eb = Math.max(1, Math.min(60, Math.round(Number(src.expiryBars) || 1)))

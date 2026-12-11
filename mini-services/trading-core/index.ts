@@ -166,6 +166,8 @@ import { EXPIRY_ORACLE_MIN_CANDLES } from './src/analytics/nextexpiry'
 // shown to each evaluated bar only up to that bar's close (analytics/mslbacktest.ts). Always reset first so a feed can never leak from one request into the next.
 const LAB_TICK_RE = /\btick\s*\.|story\s*\.\s*pm|story\s*\.\s*of\s*\(\s*["']ticks["']/
 const LAB_FAST_RE = /\b(snr|fibs|zone|trend)\s*\./
+// reads that need things only the main thread has (the indicator-library resolver, chart-type / drawing resolvers): never offload these to the worker
+const LAB_MAIN_THREAD_RE = /\bind\s*\.\s*builtin\b|\bchart\s*\.\s*[a-z]|\bdraw\s*\.\s*[a-z]|\bshape\s*\./
 const labCache = new Map<string, { at: number; ticks: { ts: number; price: number }[]; fast: Candle[] }>()
 function labFeedsFor(asset: string, script: string): { ticks?: { ts: number; price: number }[]; fast?: Record<string, Candle[]> } {
   const wantT = LAB_TICK_RE.test(script), wantF = LAB_FAST_RE.test(script)
@@ -6750,6 +6752,7 @@ const httpServer = createServer(async (req, res) => {
           const rs = resolveReplaySource(body.source as ReplaySource, { getSaved: (id) => { const sp = meta.get(id); return sp ? { name: sp.name, script: (sp as { script?: string }).script } : null } })
           if (!rs.ok) return json(400, { ok: false, error: rs.error })
           const script = rs.script
+          if (/\blive\s*\(\s*\)|\bbinance\s*\.\s*live\b|\bnow(?:Volume|Buy|Sell|Delta|DeltaPct|Trades|Poc|Open|High|Low)\s*\(|\bage\s*\(\s*\)/.test(script)) return json(200, { ok: false, error: `'${rs.label}' reads the bar that is still forming (live() / age() / now*()), which only exists in the live Omni Trader - a replay only has closed candles, so it cannot be replayed. Pick another strategy, or remove those live reads.` })
           const candleCount = Math.max(100, Math.min(5000, Math.round(Number(body.candles) || 1500)))
           const candles = market.getCandlesDeep(asset, tfv, candleCount, true)
           const barSec = TIMEFRAME_SECONDS[tfv]
@@ -6763,7 +6766,7 @@ const httpServer = createServer(async (req, res) => {
             payout: body.payout !== undefined ? Math.max(0, Number(body.payout)) : 0.85,
             inputs: body.inputs && typeof body.inputs === 'object' && !Array.isArray(body.inputs) ? (body.inputs as Record<string, number | boolean | string>) : undefined,
           }
-          const feedless = !LAB_TICK_RE.test(script) && !LAB_FAST_RE.test(script) && !/\b(?:binance|otc|ai)\s*\./.test(script)
+          const feedless = !LAB_TICK_RE.test(script) && !LAB_FAST_RE.test(script) && !/\b(?:binance|otc|ai)\s*\./.test(script) && !LAB_MAIN_THREAD_RE.test(script)
           const result = await runHeavy<ReturnType<typeof backtestMslScript>>({ label: 'msl-backtest', fn: 'mslBacktest', args: [candles, script, mslOpts], offload: feedless, inline: () => { setLabFeeds(asset, script); try { return backtestMslScript(candles, script, mslOpts) } finally { clearLabFeeds() } } })
           return json(200, {
             ok: result.ok, error: result.error, asset, tf: tfv, label: rs.label, script, barSeconds: barSec, expiryBars, scriptExpiry: useScriptExpiry, warmupBars: mslOpts.warmupBars,
@@ -6831,7 +6834,7 @@ const httpServer = createServer(async (req, res) => {
             inputs: body.inputs && typeof body.inputs === 'object' && !Array.isArray(body.inputs) ? (body.inputs as Record<string, number | boolean | string>) : undefined,
           }
           // worker thread when the script needs no live feeds (no tick / fast-bar / Binance / OTC reads): the kernel stays responsive; otherwise one at a time under the time budget
-          const feedless = !LAB_TICK_RE.test(script) && !LAB_FAST_RE.test(script) && !/\b(?:binance|otc|ai)\s*\./.test(script)
+          const feedless = !LAB_TICK_RE.test(script) && !LAB_FAST_RE.test(script) && !/\b(?:binance|otc|ai)\s*\./.test(script) && !LAB_MAIN_THREAD_RE.test(script)
           let wantsTicks = false
           const result = await runHeavy<ReturnType<typeof backtestMslScript>>({ label: 'msl-backtest', fn: 'mslBacktest', args: [candles, script, mslOpts], offload: feedless, inline: () => { wantsTicks = setLabFeeds(asset, script); try { return backtestMslScript(candles, script, mslOpts) } finally { clearLabFeeds() } } })
           return json(200, { ...result, asset, tf: tfv, candlesUsed: candles.length, ...(wantsTicks ? { tickCoverage: getBacktestTickCoverage() ?? null } : {}), ts: Date.now() })

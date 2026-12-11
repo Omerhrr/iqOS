@@ -6,6 +6,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { CandlestickSeries, ColorType, createChart, createSeriesMarkers, type IChartApi, type IPriceLine, type ISeriesApi, type ISeriesMarkersPluginApi, type SeriesMarker, type Time, type UTCTimestamp } from 'lightweight-charts'
 import CodeAssistBar from './CodeAssistBar'
+import { SearchSelect, type Opt } from './FuzzLabPanel'
 import { getFuzzCatalog, getMetaStrategies, replayRules, replayRun, type AssetRow, type FuzzCatalog, type MetaStrategySpec, type ReplayRunResult, type ReplaySourceInput, type ReplayTrade } from '@/lib/os/client'
 
 const UP = '#26a69a'
@@ -63,7 +64,7 @@ export default function ReplayLab({ asset, assets, onError }: { asset: string; a
   const [saved, setSaved] = useState<MetaStrategySpec[]>([])
   const [savedId, setSavedId] = useState('')
   const [cat, setCat] = useState<FuzzCatalog | null>(null)
-  const [stratId, setStratId] = useState('')
+  const [stratId, setStratId] = useState('') // 'lab:<id>' = Strategy Lab, 'meta:<id>' = built-in script
   const [indId, setIndId] = useState('')
   const [rules, setRules] = useState<{ rule: string; label: string; params: Record<string, number | string> }[]>([])
   const [vp, setVp] = useState<Record<string, number>>({})
@@ -115,7 +116,14 @@ export default function ReplayLab({ asset, assets, onError }: { asset: string; a
 
   const indFams = useMemo(() => (cat?.families ?? []).filter((f) => f.id.startsWith('lab:')), [cat])
   const candleFams = useMemo(() => (cat?.families ?? []).filter((f) => f.id.startsWith('candle:')), [cat])
-  const strats = useMemo(() => (cat?.strategies ?? []).filter((s) => s.mslConvertible), [cat])
+  const mine = useMemo(() => saved.filter((s) => !s.id.startsWith('meta:builtin')), [saved])
+  const pairOpts: Opt[] = useMemo(() => (assets ?? []).map((a) => ({ id: a.ticker, label: a.ticker, sub: a.name, badge: `${a.otc ? 'otc ' : ''}${a.payout ? `${Math.round(a.payout * 100)}%` : ''}`.trim() || undefined })), [assets])
+  const pairList: Opt[] = useMemo(() => (pairOpts.some((o) => o.id === pair) || !pair ? pairOpts : [{ id: pair, label: pair }, ...pairOpts]), [pairOpts, pair])
+  const liveOnly = (sc?: string) => !!sc && /\blive\s*\(\s*\)|\bbinance\s*\.\s*live\b|\bage\s*\(\s*\)/.test(sc)
+  const stratOpts: Opt[] = useMemo(() => [
+    ...(cat?.strategies ?? []).map((s) => ({ id: `lab:${s.id}`, label: s.name, sub: s.description, group: 'Strategy Lab', badge: s.mslConvertible ? undefined : 'no MSL form' })),
+    ...saved.filter((s) => s.id.startsWith('meta:builtin')).map((s) => ({ id: s.id, label: s.name.replace(/^Builtin\s*/i, ''), group: 'Built-in scripts', badge: liveOnly(s.script) ? 'live only' : undefined })),
+  ], [cat, saved])
 
   // indicator picked -> load its rules
   useEffect(() => {
@@ -211,7 +219,14 @@ export default function ReplayLab({ asset, assets, onError }: { asset: string; a
   const buildSource = (): ReplaySourceInput | string => {
     if (kind === 'script') return script.trim() ? { kind, script, name: label || 'Script' } : 'write or generate a script first'
     if (kind === 'saved') return savedId ? { kind, id: savedId } : 'pick a saved strategy'
-    if (kind === 'strategy') return stratId ? { kind, id: stratId, expiryBars: expiry } : 'pick a strategy'
+    if (kind === 'strategy') {
+      if (!stratId) return 'pick a strategy'
+      if (stratId.startsWith('lab:')) {
+        const c = cat?.strategies.find((x) => x.id === stratId.slice(4))
+        return c && !c.mslConvertible ? `'${c.name}' runs on models / order-flow feeds that have no MSL form, so it cannot be replayed here` : { kind: 'strategy', id: stratId.slice(4), expiryBars: expiry }
+      }
+      return { kind: 'saved', id: stratId }
+    }
     if (kind === 'indicator') { const r = rules[ruleIdx]; return indId && r ? { kind, ind: indId.replace(/^lab:/, ''), vp, rule: r.rule, rp: r.params, mode, expiryBars: expiry } : 'pick an indicator and a rule' }
     return candleId ? { kind, pattern: candleId.replace(/^candle:/, ''), mode, expiryBars: expiry } : 'pick a candle pattern'
   }
@@ -252,7 +267,6 @@ export default function ReplayLab({ asset, assets, onError }: { asset: string; a
   const input = 'rounded border border-[#2a3750] bg-[#080d16] px-1.5 py-0.5 font-mono text-[10px] text-[#dbe4f0] outline-none focus:border-cyan-500/50'
   const chip = (on: boolean) => `rounded border px-1.5 py-0.5 font-mono text-[9.5px] ${on ? 'border-cyan-500/50 bg-cyan-500/10 text-cyan-300' : 'border-[#2a3750] text-[#7c8aa5] hover:text-[#aab6cc]'}`
   const lab = 'flex items-center gap-1 font-mono text-[9px] uppercase text-[#4b5a72]'
-  const pairs = useMemo(() => Array.from(new Set([pair, asset, ...(assets ?? []).map((a) => a.ticker)].filter(Boolean))), [pair, asset, assets])
   const needsExpiry = kind === 'strategy' || kind === 'indicator' || kind === 'candle'
 
   return (
@@ -262,8 +276,8 @@ export default function ReplayLab({ asset, assets, onError }: { asset: string; a
           <div className="flex gap-1">
             {([['script', 'describe / script'], ['saved', 'my strategies'], ['strategy', 'built-in strategy'], ['indicator', 'indicator rule'], ['candle', 'candle pattern']] as [SrcKind, string][]).map(([k, l]) => <button key={k} type="button" className={chip(kind === k)} onClick={() => setKind(k)}>{l}</button>)}
           </div>
-          <label className={lab}>pair <select className={input} value={pair} onChange={(e) => setPair(e.target.value)}>{pairs.map((p) => <option key={p} value={p}>{p}</option>)}</select></label>
-          <label className={lab}>tf <select className={input} value={tf} onChange={(e) => setTf(e.target.value)}>{TFS.map((t) => <option key={t} value={t}>{t}</option>)}</select></label>
+          <SearchSelect label="pair" options={pairList} value={pair ? [pair] : []} onChange={(v) => setPair(v[0] ?? pair)} placeholder="search pairs…" width="w-40" />
+          <SearchSelect label="tf" options={TFS.map((t) => ({ id: t, label: t }))} value={[tf]} onChange={(v) => setTf(v[0] ?? tf)} placeholder="tf" width="w-20" />
           <label className={lab}>candles <input className={`${input} w-16`} type="number" min={100} max={5000} step={100} value={count} onChange={(e) => setCount(Math.max(100, Math.min(5000, Number(e.target.value) || 1500)))} /></label>
           {(needsExpiry || kind === 'script') && <label className={lab} title={kind === 'script' ? 'used only when the script has no expiry line' : 'bars the trade stays open'}>expiry (bars) <input className={`${input} w-12`} type="number" min={1} max={60} value={expiry} onChange={(e) => setExpiry(Math.max(1, Number(e.target.value) || 1))} /></label>}
           <label className={lab}>payout % <input className={`${input} w-12`} type="number" min={50} max={100} value={payout} onChange={(e) => setPayout(Math.max(50, Math.min(100, Number(e.target.value) || 85)))} /></label>
@@ -273,25 +287,26 @@ export default function ReplayLab({ asset, assets, onError }: { asset: string; a
 
         {kind === 'script' && (
           <div className="flex flex-col gap-1">
-            <CodeAssistBar kind="msl" currentCode={script} onApply={setScript} context={{ asset: pair, tf }} />
+            <CodeAssistBar kind="msl" currentCode={script} onApply={setScript} context={{ asset: pair, tf, replay: 'yes', candles: count }} />
             <textarea className={`${input} h-28 w-full resize-y`} spellCheck={false} value={script} onChange={(e) => setScript(e.target.value)} />
           </div>
         )}
         {kind === 'saved' && (
-          <label className={lab}>strategy <select className={`${input} w-80`} value={savedId} onChange={(e) => setSavedId(e.target.value)}><option value="">pick one…</option>{saved.map((s) => <option key={s.id} value={s.id}>{s.name}</option>)}</select>
-            <span className="normal-case text-[#4b5a72]">{saved.length ? `${saved.length} script strategies (includes everything sent from the Fuzz Lab)` : 'no script strategies saved yet'}</span></label>
+          <div className="flex items-center gap-2"><SearchSelect label="strategy" options={mine.map((s) => ({ id: s.id, label: s.name, badge: liveOnly(s.script) ? 'live only' : undefined }))} value={savedId ? [savedId] : []} onChange={(v) => setSavedId(v[0] ?? '')} placeholder="search my strategies…" width="w-80" />
+            <span className="font-mono text-[9px] text-[#4b5a72]">{mine.length ? `${mine.length} script strategies (includes everything sent from the Fuzz Lab)` : 'no script strategies saved yet'}</span></div>
         )}
         {kind === 'strategy' && (
-          <label className={lab}>strategy <select className={`${input} w-80`} value={stratId} onChange={(e) => setStratId(e.target.value)}><option value="">pick one…</option>{strats.map((s) => <option key={s.id} value={s.id}>{s.name}</option>)}</select></label>
+          <div className="flex items-center gap-2"><SearchSelect label="strategy" options={stratOpts} value={stratId ? [stratId] : []} onChange={(v) => setStratId(v[0] ?? '')} placeholder="search all built-in strategies…" width="w-96" />
+            <span className="font-mono text-[9px] text-[#4b5a72]">{stratOpts.length} built-in (Strategy Lab + built-in scripts)</span></div>
         )}
         {kind === 'indicator' && (
           <div className="flex flex-wrap items-center gap-2">
-            <label className={lab}>indicator <select className={`${input} w-56`} value={indId} onChange={(e) => setIndId(e.target.value)}><option value="">pick one…</option>{indFams.map((f) => <option key={f.id} value={f.id}>{f.label}</option>)}</select></label>
-            <label className={lab}>rule <select className={`${input} w-80`} value={ruleIdx} onChange={(e) => setRuleIdx(Number(e.target.value))}>{rules.length === 0 && <option>{indId ? 'loading…' : 'pick an indicator'}</option>}{rules.map((r, i) => <option key={i} value={i}>{r.label}</option>)}</select></label>
+            <SearchSelect label="indicator" options={indFams.map((f) => ({ id: f.id, label: f.label, group: f.group, sub: f.desc }))} value={indId ? [indId] : []} onChange={(v) => setIndId(v[0] ?? '')} placeholder="search indicators…" width="w-64" />
+            <SearchSelect label="rule" options={rules.map((r, i) => ({ id: String(i), label: r.label }))} value={rules.length ? [String(ruleIdx)] : []} onChange={(v) => setRuleIdx(Number(v[0] ?? 0))} placeholder={indId ? 'loading…' : 'pick an indicator first'} width="w-96" />
           </div>
         )}
         {kind === 'candle' && (
-          <label className={lab}>pattern <select className={`${input} w-64`} value={candleId} onChange={(e) => setCandleId(e.target.value)}><option value="">pick one…</option>{candleFams.map((f) => <option key={f.id} value={f.id}>{f.label}</option>)}</select></label>
+          <SearchSelect label="pattern" options={candleFams.map((f) => ({ id: f.id, label: f.label, group: f.group, sub: f.desc }))} value={candleId ? [candleId] : []} onChange={(v) => setCandleId(v[0] ?? '')} placeholder="search candle patterns…" width="w-72" />
         )}
         {(kind === 'indicator' || kind === 'candle') && (
           <div className="flex gap-1"><button type="button" className={chip(mode === 'follow')} onClick={() => setMode('follow')}>follow the signal</button><button type="button" className={chip(mode === 'fade')} onClick={() => setMode('fade')}>fade it (opposite)</button></div>

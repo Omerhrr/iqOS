@@ -48,7 +48,7 @@ function applyInputs(script: string, values: Record<string, number | boolean | s
 }
 
 // ------------------------------------------------------------------ searchable dropdowns
-interface Opt { id: string; label: string; sub?: string; group?: string; badge?: string }
+export interface Opt { id: string; label: string; sub?: string; group?: string; badge?: string }
 
 function useOutside(onOut: () => void) {
   const ref = useRef<HTMLDivElement | null>(null)
@@ -61,7 +61,7 @@ function useOutside(onOut: () => void) {
 }
 
 /** searchable dropdown; `multi` allows many picks, with select-shown and clear-all */
-function SearchSelect({ options, value, onChange, multi, placeholder, label, max, width = 'w-72' }: {
+export function SearchSelect({ options, value, onChange, multi, placeholder, label, max, width = 'w-72' }: {
   options: Opt[]; value: string[]; onChange: (v: string[]) => void; multi?: boolean; placeholder: string; label?: string; max?: number; width?: string
 }) {
   const [open, setOpen] = useState(false)
