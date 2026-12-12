@@ -6,6 +6,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { CandlestickSeries, ColorType, createChart, createSeriesMarkers, type IChartApi, type IPriceLine, type ISeriesApi, type ISeriesMarkersPluginApi, type SeriesMarker, type Time, type UTCTimestamp } from 'lightweight-charts'
 import CodeAssistBar from './CodeAssistBar'
+import { simulateBalance } from '@/lib/replayBalance'
 import { SearchSelect, type Opt } from './FuzzLabPanel'
 import { getFuzzCatalog, getMetaStrategies, replayRules, replayRun, ALL_SMC_KINDS, type AssetRow, type FuzzCatalog, type MetaStrategySpec, type ReplayRunResult, type ReplaySourceInput, type ReplayTrade } from '@/lib/os/client'
 
@@ -75,6 +76,10 @@ export default function ReplayLab({ asset, assets, onError }: { asset: string; a
   const [expiry, setExpiry] = useState(3) // minutes
   const [payout, setPayout] = useState(85)
   const [stake, setStake] = useState(10)
+  const [useBal, setUseBal] = useState(false) // balance mode: a starting balance that can be wiped out
+  const [startBal, setStartBal] = useState(1000)
+  const [compound, setCompound] = useState(false) // stake = a % of the CURRENT balance
+  const [stakePct, setStakePct] = useState(5)
   const [oneAtATime, setOneAtATime] = useState(true)
   const [saved, setSaved] = useState<MetaStrategySpec[]>([])
   const [savedId, setSavedId] = useState('')
@@ -111,7 +116,7 @@ export default function ReplayLab({ asset, assets, onError }: { asset: string; a
   useEffect(() => {
     try {
       const p = JSON.parse(localStorage.getItem(PREF_KEY) ?? 'null')
-      if (p) { if (p.tf) setTf(p.tf); if (p.count) setCount(p.count); if (p.payout) setPayout(p.payout); if (p.stake) setStake(p.stake); if (p.expiryMin) setExpiry(p.expiryMin); if (p.script) setScript(p.script) }
+      if (p) { if (p.tf) setTf(p.tf); if (p.count) setCount(p.count); if (p.payout) setPayout(p.payout); if (p.stake) setStake(p.stake); if (p.useBal) setUseBal(true); if (p.startBal) setStartBal(p.startBal); if (p.compound) setCompound(true); if (p.stakePct) setStakePct(p.stakePct); if (p.expiryMin) setExpiry(p.expiryMin); if (p.script) setScript(p.script) }
     } catch { /* ignore */ }
     const take = (h: ReplayHandoff | null) => {
       if (!h?.script) return
@@ -123,7 +128,7 @@ export default function ReplayLab({ asset, assets, onError }: { asset: string; a
     window.addEventListener('replay-handoff', h)
     return () => window.removeEventListener('replay-handoff', h)
   }, [])
-  useEffect(() => { try { localStorage.setItem(PREF_KEY, JSON.stringify({ tf, count, payout, stake, expiryMin: expiry, script })) } catch { /* ignore */ } }, [tf, count, payout, stake, expiry, script])
+  useEffect(() => { try { localStorage.setItem(PREF_KEY, JSON.stringify({ tf, count, payout, stake, useBal, startBal, compound, stakePct, expiryMin: expiry, script })) } catch { /* ignore */ } }, [tf, count, payout, stake, useBal, startBal, compound, stakePct, expiry, script])
   useEffect(() => { if (asset) setPair((p) => p || asset) }, [asset])
   useEffect(() => {
     getMetaStrategies().then((r) => setSaved(r.strategies.filter((s) => s.script && s.script.trim()))).catch(() => {})
@@ -269,24 +274,34 @@ export default function ReplayLab({ asset, assets, onError }: { asset: string; a
   // when new data lands, paint its initial frame
   useEffect(() => { if (candles) paint(posRef.current, true) }, [candles, baseTrades, paint])
 
+  // ---- balance simulation: what stake each trade gets (fixed, or a % of the current balance when compounding) and whether the account is wiped out.
+  // Cash is taken at entry and paid back (stake + profit) at settlement; a trade the balance can no longer cover is skipped; once nothing is left the account is wiped out.
+  const bsx = data?.barSeconds ?? 60
+  const exOf = useCallback((t: ReplayTrade) => t.exitTime ?? t.time + bsx + t.expiryBars * bsx, [bsx])
+  const sim = useMemo(() => simulateBalance(baseTrades, { useBal, startBal, compound, stakePct, stake, payoutPct: payout, barSec: bsx }), [baseTrades, useBal, startBal, compound, stakePct, stake, payout, bsx])
+
   // ---- stats (trades settled so far)
   const closedBars = Math.floor(pos)
-  const nowKey = candles ? Math.floor(timeAtPos(candles, data?.barSeconds ?? 60, pos) / 10) : 0
+  const nowKey = candles ? Math.floor(timeAtPos(candles, bsx, pos) / 10) : 0
   const stats = useMemo(() => {
     const nowT = nowKey * 10
-    const bsx = data?.barSeconds ?? 60
-    const exOf = (t: ReplayTrade) => t.exitTime ?? t.time + bsx + t.expiryBars * bsx
-    const settled = baseTrades.filter((t) => exOf(t) <= nowT)
-    const open = baseTrades.filter((t) => t.index <= closedBars - 1 && exOf(t) > nowT)
-    let w = 0, eq = 0, peak = 0, dd = 0, streak = 0, bestW = 0, worstL = 0
-    const curve: number[] = [0]
+    const placed = baseTrades.filter((t) => !sim.info.get(t)?.skipped)
+    const settled = placed.filter((t) => exOf(t) <= nowT).sort((a, b) => exOf(a) - exOf(b))
+    const open = placed.filter((t) => t.index <= closedBars - 1 && exOf(t) > nowT)
+    const base = useBal ? startBal : 0
+    let w = 0, eq = base, peak = base, low = base, dd = 0, streak = 0, bestW = 0, worstL = 0
+    const curve: number[] = [base]
     for (const t of settled) {
-      const pnl = t.win ? stake * (payout / 100) : -stake
+      const st = sim.info.get(t)?.stake ?? stake
+      const pnl = t.win ? st * (payout / 100) : -st
       eq += pnl; if (t.win) { w++; streak = streak > 0 ? streak + 1 : 1; bestW = Math.max(bestW, streak) } else { streak = streak < 0 ? streak - 1 : -1; worstL = Math.max(worstL, -streak) }
-      peak = Math.max(peak, eq); dd = Math.max(dd, peak - eq); curve.push(eq)
+      peak = Math.max(peak, eq); low = Math.min(low, eq); dd = Math.max(dd, peak - eq); curve.push(eq)
     }
-    return { settled, open, wins: w, losses: settled.length - w, wr: settled.length ? (w / settled.length) * 100 : null, pnl: eq, dd, bestW, worstL, curve, be: (1 / (1 + payout / 100)) * 100 }
-  }, [baseTrades, closedBars, nowKey, stake, payout, data])
+    const reserved = open.reduce((a, t) => a + (sim.info.get(t)?.stake ?? 0), 0)
+    const skipped = baseTrades.filter((t) => sim.info.get(t)?.skipped && t.time + bsx <= nowT).length
+    const wiped = useBal && sim.wipedAt !== null && nowT >= sim.wipedAt
+    return { settled, open, wins: w, losses: settled.length - w, wr: settled.length ? (w / settled.length) * 100 : null, pnl: eq - base, balance: eq, reserved, low, peak, dd, bestW, worstL, curve, skipped, wiped, be: (1 / (1 + payout / 100)) * 100 }
+  }, [baseTrades, closedBars, nowKey, stake, payout, sim, useBal, startBal, exOf, bsx])
 
   const total = candles?.length ?? 0
   const input = 'rounded border border-[#2a3750] bg-[#080d16] px-1.5 py-0.5 font-mono text-[10px] text-[#dbe4f0] outline-none focus:border-cyan-500/50'
@@ -306,7 +321,12 @@ export default function ReplayLab({ asset, assets, onError }: { asset: string; a
           <label className={lab}>candles <input className={`${input} w-16`} type="number" min={100} max={5000} step={100} value={count} onChange={(e) => setCount(Math.max(100, Math.min(5000, Number(e.target.value) || 1500)))} /></label>
           {(needsExpiry || kind === 'script') && <label className={lab} title={kind === 'script' ? 'used only when the script has no expiry line' : 'how long the trade stays open, in minutes - exact on any chart timeframe (1 min is 1 min)'}>expiry (min) <input className={`${input} w-14`} type="number" min={1} max={600} value={expiry} onChange={(e) => setExpiry(Math.max(1, Number(e.target.value) || 1))} /></label>}
           <label className={lab}>payout % <input className={`${input} w-12`} type="number" min={50} max={100} value={payout} onChange={(e) => setPayout(Math.max(50, Math.min(100, Number(e.target.value) || 85)))} /></label>
-          <label className={lab}>stake <input className={`${input} w-14`} type="number" min={1} value={stake} onChange={(e) => setStake(Math.max(1, Number(e.target.value) || 10))} /></label>
+          <label className="flex items-center gap-1 font-mono text-[9px] uppercase text-[#7c8aa5]" title="off = every trade risks the same fixed stake and nothing can run out. On = you start with a balance, and the replay shows whether it grows or is wiped out."><input type="checkbox" checked={useBal} onChange={(e) => setUseBal(e.target.checked)} />use starting balance</label>
+          {useBal && <label className={lab}>balance <input className={`${input} w-20`} type="number" min={1} value={startBal} onChange={(e) => setStartBal(Math.max(1, Number(e.target.value) || 1000))} /></label>}
+          {useBal && <label className="flex items-center gap-1 font-mono text-[9px] uppercase text-[#7c8aa5]" title="stake = a percentage of the CURRENT balance: it grows after wins and shrinks after losses"><input type="checkbox" checked={compound} onChange={(e) => setCompound(e.target.checked)} />compounding</label>}
+          {useBal && compound
+            ? <label className={lab}>stake % of balance <input className={`${input} w-14`} type="number" min={0.1} max={100} step={0.5} value={stakePct} onChange={(e) => setStakePct(Math.max(0.1, Math.min(100, Number(e.target.value) || 5)))} /></label>
+            : <label className={lab}>stake <input className={`${input} w-14`} type="number" min={1} value={stake} onChange={(e) => setStake(Math.max(1, Number(e.target.value) || 10))} /></label>}
           <label className="flex items-center gap-1 font-mono text-[9px] uppercase text-[#7c8aa5]" title="skip a signal while a trade is still open, like the live traders do"><input type="checkbox" checked={oneAtATime} onChange={(e) => setOneAtATime(e.target.checked)} />one at a time</label>
         </div>
 
@@ -367,6 +387,16 @@ export default function ReplayLab({ asset, assets, onError }: { asset: string; a
 
       <div className="grid gap-2 md:grid-cols-[minmax(260px,1fr)_minmax(260px,2fr)]">
         <div className="flex flex-col gap-1 rounded border border-[#1c2739] bg-[#0a101b] p-2 font-mono text-[10px] text-[#aab6cc]">
+          {useBal && stats.wiped && <div className="mb-1 rounded border border-rose-500/60 bg-rose-500/15 px-2 py-1 text-center text-[11px] font-bold uppercase tracking-wider text-rose-300">account wiped out{sim.wipedAt ? ` · ${fmtT(sim.wipedAt)} UTC` : ''}{stats.skipped ? ` · ${stats.skipped} later signal${stats.skipped === 1 ? '' : 's'} could not be taken` : ''}</div>}
+          {useBal && (
+            <div className="mb-1 grid grid-cols-2 gap-x-3 gap-y-0.5 rounded border border-[#1c2739] bg-[#080d16] px-2 py-1">
+              <span>balance</span><span className={`text-right font-bold ${stats.balance >= startBal ? 'text-emerald-400' : 'text-rose-400'}`}>{stats.balance.toFixed(2)}{stats.reserved ? <span className="font-normal text-[#4b5a72]"> (+{stats.reserved.toFixed(2)} in open trades)</span> : null}</span>
+              <span>started with</span><span className="text-right">{startBal.toFixed(2)}</span>
+              <span>return</span><span className={`text-right ${stats.balance >= startBal ? 'text-emerald-400' : 'text-rose-400'}`}>{(((stats.balance - startBal) / startBal) * 100).toFixed(1)}%</span>
+              <span>lowest / highest</span><span className="text-right">{stats.low.toFixed(2)} / {stats.peak.toFixed(2)}</span>
+              <span>stake</span><span className="text-right text-[#7c8aa5]">{compound ? `${stakePct}% of balance` : `fixed ${stake}`}</span>
+            </div>
+          )}
           <div className="grid grid-cols-2 gap-x-3 gap-y-0.5">
             <span>trades</span><span className="text-right">{stats.settled.length}{stats.open.length ? ` (+${stats.open.length} open)` : ''}</span>
             <span>wins / losses</span><span className="text-right"><b className="text-emerald-400">{stats.wins}</b> / <b className="text-rose-400">{stats.losses}</b></span>
@@ -377,9 +407,10 @@ export default function ReplayLab({ asset, assets, onError }: { asset: string; a
           </div>
           <svg viewBox="0 0 200 50" className="mt-1 h-14 w-full" preserveAspectRatio="none">
             {stats.curve.length > 1 && (() => {
-              const lo = Math.min(...stats.curve, 0), hi = Math.max(...stats.curve, 0), sp = hi - lo || 1
+              const z = useBal ? startBal : 0
+              const lo = Math.min(...stats.curve, z), hi = Math.max(...stats.curve, z), sp = hi - lo || 1
               const pts = stats.curve.map((v, i) => `${(i / (stats.curve.length - 1)) * 200},${48 - ((v - lo) / sp) * 46}`).join(' ')
-              return <><line x1="0" x2="200" y1={48 - ((0 - lo) / sp) * 46} y2={48 - ((0 - lo) / sp) * 46} stroke="#2a3750" strokeDasharray="2 2" /><polyline points={pts} fill="none" stroke={stats.pnl >= 0 ? UP : DOWN} strokeWidth="1.2" vectorEffect="non-scaling-stroke" /></>
+              return <><line x1="0" x2="200" y1={48 - ((z - lo) / sp) * 46} y2={48 - ((z - lo) / sp) * 46} stroke="#2a3750" strokeDasharray="2 2" /><polyline points={pts} fill="none" stroke={stats.pnl >= 0 ? UP : DOWN} strokeWidth="1.2" vectorEffect="non-scaling-stroke" /></>
             })()}
           </svg>
         </div>
@@ -390,7 +421,7 @@ export default function ReplayLab({ asset, assets, onError }: { asset: string; a
               {[...stats.open.map((t) => ({ t, open: true })), ...[...stats.settled].reverse().map((t) => ({ t, open: false }))].map(({ t, open }) => (
                 <tr key={t.index} className="cursor-pointer hover:bg-[#101a2b]" onClick={() => { setPlaying(false); seek(t.index + 1) }}>
                   <td>{baseTrades.indexOf(t) + 1}</td><td>{fmtT(t.time)}</td><td className={t.direction === 'call' ? 'text-emerald-400' : 'text-rose-400'}>{t.direction}</td><td>{fmtMin((t.expirySec ?? t.expiryBars * (data?.barSeconds ?? 60)) / 60)}</td><td>{t.entry}</td><td>{open ? '…' : t.exit}</td>
-                  <td className={open ? 'text-amber-300' : t.win ? 'text-emerald-400' : 'text-rose-400'}>{open ? 'open' : t.win ? `WIN +${(stake * payout / 100).toFixed(2)}` : `LOSS -${stake.toFixed(2)}`}</td>
+                  <td className={open ? 'text-amber-300' : t.win ? 'text-emerald-400' : 'text-rose-400'}>{open ? `open · ${(sim.info.get(t)?.stake ?? stake).toFixed(2)}` : t.win ? `WIN +${(((sim.info.get(t)?.stake ?? stake) * payout) / 100).toFixed(2)}` : `LOSS -${(sim.info.get(t)?.stake ?? stake).toFixed(2)}`}</td>
                 </tr>
               ))}
               {!baseTrades.length && <tr><td colSpan={7} className="py-2 text-[#4b5a72]">trades appear here as the replay plays</td></tr>}
