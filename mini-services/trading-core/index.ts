@@ -89,7 +89,7 @@ import { fuzzLabPlugin, FuzzLabService } from './src/plugins/fuzzlab'
 import { copyTradePlugin, CopyTradeService } from './src/plugins/copytrade'
 import { combineRegimeScripts } from './src/analytics/fuzzlab-regime-combine'
 import { strategyToMsl } from './src/strategies/tomsl'
-import { resolveReplaySource, runNativeReplay, type ReplaySource } from './src/analytics/replaysource'
+import { resolveReplaySource, runNativeReplay, settleExact, type ReplaySource } from './src/analytics/replaysource'
 import { labPrepare } from './src/analytics/fuzzlab-lab'
 import { smtScanPlugin, SmtScanService } from './src/plugins/smtscan'
 import { otcWatchPlugin, OtcWatchService } from './src/plugins/otcwatch'
@@ -6755,34 +6755,44 @@ const httpServer = createServer(async (req, res) => {
           if (/\blive\s*\(\s*\)|\bbinance\s*\.\s*live\b|\bnow(?:Volume|Buy|Sell|Delta|DeltaPct|Trades|Poc|Open|High|Low)\s*\(|\bage\s*\(\s*\)/.test(script)) return json(200, { ok: false, error: `'${rs.label}' reads the bar that is still forming (live() / age() / now*()), which only exists in the live Omni Trader - a replay only has closed candles, so it cannot be replayed. Pick another strategy, or remove those live reads.` })
           const candleCount = Math.max(100, Math.min(5000, Math.round(Number(body.candles) || 1500)))
           const candles = market.getCandlesDeep(asset, tfv, candleCount, true)
-          if (rs.native) {
-            const barSecN = TIMEFRAME_SECONDS[tfv]
-            const warm = body.warmupBars !== undefined ? Math.max(1, Math.round(Number(body.warmupBars))) : 60
-            const pay = body.payout !== undefined ? Math.max(0, Number(body.payout)) : 0.85
-            const nat = runNativeReplay(candles, asset, tfv, { ...rs.native, expiryBars: body.expiryBars !== undefined ? Math.max(1, Math.round(Number(body.expiryBars))) : rs.native.expiryBars }, pay, warm)
-            if (!nat.ok) return json(200, { ok: false, error: nat.error })
-            return json(200, { ok: true, asset, tf: tfv, label: rs.label, script: '# native replay - this source runs on its own engine, not an MSL script', barSeconds: barSecN, expiryBars: nat.trades[0]?.expiryBars ?? rs.native.expiryBars, scriptExpiry: false, warmupBars: warm, payout: pay, unavailableSources: [], barsEvaluated: nat.barsEvaluated, candles: candles.map((c) => [c.time, c.open, c.high, c.low, c.close]), trades: nat.trades, ts: Date.now() })
-          }
           const barSec = TIMEFRAME_SECONDS[tfv]
+          const warm = body.warmupBars !== undefined ? Math.max(1, Math.round(Number(body.warmupBars))) : 60
+          const pay = body.payout !== undefined ? Math.max(0, Number(body.payout)) : 0.85
           const hasScriptExpiry = /^\s*expiry\s*=/m.test(script)
-          const expiryBars = body.expiryBars !== undefined ? Math.max(1, Math.round(Number(body.expiryBars))) : body.expiryMin !== undefined ? Math.max(1, Math.ceil((Number(body.expiryMin) * 60) / barSec)) : rs.expiryBars ?? 3
-          const useScriptExpiry = body.expiryBars === undefined && body.expiryMin === undefined && hasScriptExpiry
+          // EXPIRY IS TIME, never "bars": N minutes settle exactly N minutes after the signal bar's close on any chart timeframe.
+          //   expiryMin (explicit)  -> every trade uses it
+          //   else the script's own `expiry = <minutes>` (scripts / saved strategies), else fallbackExpiryMin / the source's default
+          const explicitMin = body.expiryMin !== undefined && Number.isFinite(Number(body.expiryMin)) ? Math.max(1, Math.min(600, Number(body.expiryMin))) : body.expiryBars !== undefined ? Math.max(1, Math.min(600, (Number(body.expiryBars) * barSec) / 60)) : undefined
+          const fallbackMin = body.fallbackExpiryMin !== undefined && Number.isFinite(Number(body.fallbackExpiryMin)) ? Math.max(1, Math.min(600, Number(body.fallbackExpiryMin))) : rs.expiryBars ? Math.max(1, (rs.expiryBars * barSec) / 60) : Math.max(1, (3 * barSec) / 60)
+          const useScriptExpiry = explicitMin === undefined && hasScriptExpiry
+          // finer prices for exits that fall inside a chart bar (1 minute candles); the chart's own bar closes cover the rest
+          const spanSec = candles.length ? candles[candles.length - 1].time + barSec - candles[0].time : 0
+          const maxExpMin = explicitMin ?? (useScriptExpiry ? 60 : fallbackMin)
+          const fine: Candle[] = barSec > 60 ? market.getCandlesDeep(asset, '1m' as Timeframe, Math.min(40000, Math.ceil(spanSec / 60) + Math.ceil(maxExpMin) + 5), true) : []
+          const done = (r: { ok: boolean; error?: string; trades: { expirySec?: number }[]; barsEvaluated?: number; unavailableSources?: string[] }, script2: string) => json(200, {
+            ok: r.ok, error: r.error, asset, tf: tfv, label: rs.label, script: script2, barSeconds: barSec,
+            expiryMin: explicitMin ?? null, scriptExpiry: useScriptExpiry, fineBars: fine.length, warmupBars: warm, payout: pay,
+            unavailableSources: r.unavailableSources ?? [], barsEvaluated: r.barsEvaluated,
+            candles: candles.map((c) => [c.time, c.open, c.high, c.low, c.close]),
+            trades: r.trades, ts: Date.now(),
+          })
+          if (rs.native) {
+            const nat = runNativeReplay(candles, fine, asset, tfv, rs.native, explicitMin ?? fallbackMin, pay, warm)
+            if (!nat.ok) return json(200, { ok: false, error: nat.error })
+            return done({ ok: true, trades: nat.trades, barsEvaluated: nat.barsEvaluated }, '# native replay - this source runs on its own engine, not an MSL script')
+          }
           const mslOpts: Parameters<typeof backtestMslScript>[2] = {
-            asset, expiryBars, barSeconds: barSec,
-            scriptExpiry: useScriptExpiry ? { barSeconds: barSec, maxBars: 60 } : undefined,
-            warmupBars: body.warmupBars !== undefined ? Math.max(1, Math.round(Number(body.warmupBars))) : 60,
-            payout: body.payout !== undefined ? Math.max(0, Number(body.payout)) : 0.85,
+            asset, expiryBars: 1, barSeconds: barSec,
+            scriptExpiry: useScriptExpiry ? { barSeconds: 60, maxBars: 1, rawMinutes: true } : undefined,
+            warmupBars: warm, payout: pay,
             inputs: body.inputs && typeof body.inputs === 'object' && !Array.isArray(body.inputs) ? (body.inputs as Record<string, number | boolean | string>) : undefined,
           }
           const feedless = !LAB_TICK_RE.test(script) && !LAB_FAST_RE.test(script) && !/\b(?:binance|otc|ai)\s*\./.test(script) && !LAB_MAIN_THREAD_RE.test(script)
           const result = await runHeavy<ReturnType<typeof backtestMslScript>>({ label: 'msl-backtest', fn: 'mslBacktest', args: [candles, script, mslOpts], offload: feedless, inline: () => { setLabFeeds(asset, script); try { return backtestMslScript(candles, script, mslOpts) } finally { clearLabFeeds() } } })
-          return json(200, {
-            ok: result.ok, error: result.error, asset, tf: tfv, label: rs.label, script, barSeconds: barSec, expiryBars, scriptExpiry: useScriptExpiry, warmupBars: mslOpts.warmupBars,
-            payout: mslOpts.payout, unavailableSources: result.unavailableSources, barsEvaluated: result.barsEvaluated,
-            candles: candles.map((c) => [c.time, c.open, c.high, c.low, c.close]),
-            trades: result.trades.map((t) => ({ index: t.index, time: t.time, direction: t.direction, confidence: t.confidence, entry: t.entry, exit: t.exit, win: t.win, expiryBars: t.expiryBars ?? expiryBars })),
-            ts: Date.now(),
-          })
+          // the backtester only found the SIGNALS (settled 1 bar ahead); settle them at the exact expiry
+          const sigs = result.trades.map((t) => ({ index: t.index, direction: t.direction, confidence: t.confidence, expirySec: Math.round((explicitMin ?? (useScriptExpiry && t.expiryBars ? t.expiryBars : fallbackMin)) * 60) }))
+          const trades = settleExact(candles, barSec, fine, sigs, false)
+          return done({ ok: result.ok, error: result.error, trades, barsEvaluated: result.barsEvaluated, unavailableSources: result.unavailableSources }, script)
         } catch (err) {
           return heavyErr(err)
         }

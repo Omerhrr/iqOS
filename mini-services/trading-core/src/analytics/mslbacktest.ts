@@ -445,8 +445,9 @@ function settleFired(fired: FiredSignal[], candles: Candle[], bars: number, payo
   const out: MslBacktestTrade[] = []
   for (const f of fired) {
     // per-signal horizon: the script's own `expiry = <minutes>` converted to bars of this series, else the run's fixed horizon
-    const own = scriptExpiry && f.expiryMin !== undefined ? Math.max(1, Math.round((f.expiryMin * 60) / scriptExpiry.barSeconds)) : undefined
-    const h = own ?? bars
+    const raw = !!scriptExpiry?.rawMinutes && f.expiryMin !== undefined
+    const own = raw ? f.expiryMin : scriptExpiry && f.expiryMin !== undefined ? Math.max(1, Math.round((f.expiryMin * 60) / scriptExpiry.barSeconds)) : undefined
+    const h = raw ? 1 : own ?? bars
     if (f.index + h > candles.length - 1) continue
     const entry = candles[f.index].close
     const exit = candles[f.index + h].close
@@ -561,6 +562,9 @@ export interface MslScriptExpiry {
   /** seconds per bar of the candle series (TIMEFRAME_SECONDS[tf]) */
   barSeconds: number
   maxBars?: number
+  /** report the script's own `expiry = <minutes>` AS minutes (trade.expiryBars = minutes, not bars) and settle each fire only 1 bar ahead - for a caller that re-settles the
+   * fired signals itself at exact clock times (the Replay Lab), whatever the chart timeframe is */
+  rawMinutes?: boolean
 }
 
 export function backtestMslScript(candles: Candle[], script: string, opts: MslBacktestOpts = {}): MslBacktestResult {

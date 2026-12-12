@@ -98,48 +98,59 @@ function fadeScript(def: SetupDef, label: string, eb: number): Resolved {
 }
 
 
-export interface ReplayTradeOut { index: number; time: number; direction: 'call' | 'put'; confidence: number; entry: number; exit: number; win: boolean; expiryBars: number }
+export interface ReplayTradeOut { index: number; time: number; direction: 'call' | 'put'; confidence: number; entry: number; exit: number; win: boolean; expiryBars: number; /** exact expiry in seconds (1 min = 60, whatever the chart timeframe) */ expirySec: number; /** unix seconds the trade settles at (signal-bar close + expiry) */ exitTime: number }
+export interface RawSignal { index: number; direction: 'call' | 'put'; confidence?: number; expirySec: number }
 const SMC_WINDOW = 300
 const SMC_MIN = 60
 
-/** settle `signals` (signal bar index + direction) on closed candles: entry at the signal bar's close, exit at the close `e` bars later; a tie is a loss */
-function settle(candles: Candle[], sigs: { index: number; direction: 'call' | 'put'; confidence?: number }[], e: number, fade: boolean): ReplayTradeOut[] {
+/** Settle signals at EXACT clock times: entry = the signal bar's close, exit = the price `expirySec` later - so a 1 minute expiry is 1 minute on a 1m, 5m or 1h chart alike.
+ * Exit prices come from the chart's own bar closes and, where the chart is coarser than the expiry grid, from `fine` (1 minute candles). A tie is a loss; a fire whose
+ * exit time has no price on either series (history gap, or beyond the data) is dropped rather than guessed. */
+export function settleExact(chart: Candle[], barSec: number, fine: Candle[], sigs: RawSignal[], fade: boolean): ReplayTradeOut[] {
+  const closeAt = new Map<number, number>()
+  for (const c of fine) closeAt.set(c.time + 60, c.close)
+  for (const c of chart) closeAt.set(c.time + barSec, c.close)
   const out: ReplayTradeOut[] = []
   for (const g of sigs) {
-    if (g.index + e >= candles.length) continue
+    const bar = chart[g.index]
+    if (!bar) continue
+    const entryTs = bar.time + barSec
+    const exitTs = entryTs + g.expirySec
+    const exit = closeAt.get(exitTs)
+    if (exit === undefined) continue
     const d = fade ? (g.direction === 'call' ? 'put' : 'call') : g.direction
-    const entry = candles[g.index].close, exit = candles[g.index + e].close
-    out.push({ index: g.index, time: candles[g.index].time, direction: d, confidence: g.confidence ?? 70, entry, exit, win: d === 'call' ? exit > entry : exit < entry, expiryBars: e })
+    const entry = bar.close
+    out.push({ index: g.index, time: bar.time, direction: d, confidence: g.confidence ?? 70, entry, exit, win: d === 'call' ? exit > entry : exit < entry, expiryBars: Math.max(1, Math.ceil(g.expirySec / barSec)), expirySec: g.expirySec, exitTime: exitTs })
   }
   return out
 }
 
 /** replay a source that has no MSL form. Returns trades in the same shape as the MSL backtester's */
-export function runNativeReplay(candles: Candle[], asset: string, tf: Timeframe, nat: NativeSource, payout: number, warmupBars: number): { ok: true; trades: ReplayTradeOut[]; barsEvaluated: number } | { ok: false; error: string } {
-  const e = nat.expiryBars
+export function runNativeReplay(candles: Candle[], fine: Candle[], asset: string, tf: Timeframe, nat: NativeSource, expiryMin: number, payout: number, warmupBars: number): { ok: true; trades: ReplayTradeOut[]; barsEvaluated: number } | { ok: false; error: string } {
+  const expirySec = Math.max(1, Math.round(expiryMin * 60))
+  const barSec = TIMEFRAME_SECONDS[tf]
   if (nat.type === 'smc') {
-    const sigs: { index: number; direction: 'call' | 'put'; confidence: number }[] = []
+    const sigs: RawSignal[] = []
     const kind = nat.smcKind === 'ALL' ? undefined : (nat.smcKind as SmcKind)
     const from = Math.max(SMC_MIN, warmupBars)
-    for (let i = from; i < candles.length - e; i++) {
+    for (let i = from; i < candles.length; i++) {
       const sc = scanSmc(candles.slice(Math.max(0, i - SMC_WINDOW + 1), i + 1))
       if (!sc) continue
       const r = smcNowRead(sc, kind)
-      if (r.direction !== 'none') sigs.push({ index: i, direction: r.direction, confidence: r.confidence })
+      if (r.direction !== 'none') sigs.push({ index: i, direction: r.direction, confidence: r.confidence, expirySec })
     }
-    return { ok: true, trades: settle(candles, sigs, e, nat.fade), barsEvaluated: Math.max(0, candles.length - from) }
+    return { ok: true, trades: settleExact(candles, barSec, fine, sigs, nat.fade), barsEvaluated: Math.max(0, candles.length - from) }
   }
   try {
-    const res = backtest(candles, asset, tf, { strategy: nat.id, params: nat.params, mode: 'binary', payout, amount: 10, expiryBars: e, warmupBars })
-    const barSec = TIMEFRAME_SECONDS[tf]
+    const res = backtest(candles, asset, tf, { strategy: nat.id, params: nat.params, mode: 'binary', payout, amount: 10, expiryBars: 1, warmupBars })
     const byTime = new Map<number, number>()
     candles.forEach((c, i) => byTime.set(c.time, i))
-    const sigs: { index: number; direction: 'call' | 'put' }[] = []
+    const sigs: RawSignal[] = []
     for (const t of res.trades) {
       const idx = t.entryTs !== undefined ? byTime.get(t.entryTs - barSec) : undefined
-      if (idx !== undefined) sigs.push({ index: idx, direction: t.side })
+      if (idx !== undefined) sigs.push({ index: idx, direction: t.side, expirySec })
     }
-    return { ok: true, trades: settle(candles, sigs, e, nat.fade), barsEvaluated: Math.max(0, candles.length - warmupBars) }
+    return { ok: true, trades: settleExact(candles, barSec, fine, sigs, nat.fade), barsEvaluated: Math.max(0, candles.length - warmupBars) }
   } catch (err) {
     return { ok: false, error: String(err instanceof Error ? err.message : err) }
   }

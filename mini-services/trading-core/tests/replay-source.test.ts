@@ -70,11 +70,11 @@ describe('replay native + fade', () => {
     const r = resolveReplaySource({ kind: 'strategy', id: 'supertrend-follow', expiryBars: 2 }, deps)
     expect(r.ok && !!r.native).toBe(true)
     const cs = series(1500, 11)
-    const a = runNativeReplay(cs, 'EURUSD', '1m' as any, (r as any).native, 0.85, 60)
+    const a = runNativeReplay(cs, [], 'EURUSD', '1m' as any, (r as any).native, 2, 0.85, 60)
     expect(a.ok).toBe(true)
     if (!a.ok) return
     expect(a.trades.length).toBeGreaterThan(5)
-    const f = runNativeReplay(cs, 'EURUSD', '1m' as any, { ...(r as any).native, fade: true }, 0.85, 60)
+    const f = runNativeReplay(cs, [], 'EURUSD', '1m' as any, { ...(r as any).native, fade: true }, 2, 0.85, 60)
     expect(f.ok && f.trades.length).toBe(a.trades.length)
     if (f.ok) expect(f.trades.every((t, i) => t.direction !== a.trades[i].direction && t.index === a.trades[i].index)).toBe(true)
     // entry is the signal bar's close, exit the close 2 bars later
@@ -84,9 +84,53 @@ describe('replay native + fade', () => {
     const r = resolveReplaySource({ kind: 'smc', smcKind: 'FVG', expiryBars: 3 }, deps)
     expect(r.ok && !!r.native).toBe(true)
     const t0 = Date.now()
-    const a = runNativeReplay(series(1500, 5), 'EURUSD', '1m' as any, (r as any).native, 0.85, 60)
+    const a = runNativeReplay(series(1500, 5), [], 'EURUSD', '1m' as any, (r as any).native, 3, 0.85, 60)
     console.log('smc 1500 bars ms', Date.now() - t0, a.ok && a.trades.length)
     expect(a.ok).toBe(true)
     expect(resolveReplaySource({ kind: 'smc', smcKind: 'NOPE' }, deps).ok).toBe(false)
+  })
+})
+
+import { settleExact } from '../src/analytics/replaysource'
+describe('exact-time expiry', () => {
+  // 1m candles; a 5m chart is built from them so both series agree
+  const m1 = series(600, 21)
+  const m5: any[] = []
+  for (let i = 0; i + 5 <= m1.length; i += 5) { const g = m1.slice(i, i + 5); m5.push({ time: g[0].time, open: g[0].open, high: Math.max(...g.map((x: any) => x.high)), low: Math.min(...g.map((x: any) => x.low)), close: g[4].close, volume: 1 }) }
+  it('1 minute on a 5m chart settles exactly 1 minute after the signal bar closes', () => {
+    const idx = 40
+    const t = settleExact(m5, 300, m1, [{ index: idx, direction: 'call', expirySec: 60 }], false)
+    expect(t.length).toBe(1)
+    const entryTs = m5[idx].time + 300
+    expect(t[0].exitTime).toBe(entryTs + 60)
+    const m = m1.find((x: any) => x.time + 60 === entryTs + 60)
+    expect(t[0].exit).toBe(m.close)
+    expect(t[0].entry).toBe(m5[idx].close)
+    expect(t[0].expirySec).toBe(60)
+  })
+  it('2 minutes, 5 minutes and 7 minutes are each their own exact time', () => {
+    for (const min of [2, 5, 7]) {
+      const t = settleExact(m5, 300, m1, [{ index: 30, direction: 'put', expirySec: min * 60 }], false)
+      expect(t[0].exitTime - (m5[30].time + 300)).toBe(min * 60)
+      const m = m1.find((x: any) => x.time + 60 === t[0].exitTime)
+      expect(t[0].exit).toBe(m.close)
+    }
+  })
+  it('without 1m data, only bar-aligned expiries settle (never a guessed price); fade flips', () => {
+    expect(settleExact(m5, 300, [], [{ index: 30, direction: 'call', expirySec: 60 }], false).length).toBe(0)
+    const a = settleExact(m5, 300, [], [{ index: 30, direction: 'call', expirySec: 600 }], false)
+    const b = settleExact(m5, 300, [], [{ index: 30, direction: 'call', expirySec: 600 }], true)
+    expect(a.length).toBe(1); expect(b[0].direction).toBe('put'); expect(a[0].exit).toBe(m5[32].close)
+  })
+})
+
+describe('script expiry as raw minutes', () => {
+  it('reports the script\'s expiry in minutes and keeps trades near the end of a coarse chart', () => {
+    const cs = series(800, 3)
+    const script = 'call when ohlc(-1).c > ohlc(-1).o\nput when ohlc(-1).c < ohlc(-1).o\nexpiry = 45'
+    const r = backtestMslScript(cs, script, { asset: 'X', expiryBars: 1, barSeconds: 3600, scriptExpiry: { barSeconds: 60, maxBars: 1, rawMinutes: true }, warmupBars: 60 })
+    expect(r.trades.length).toBeGreaterThan(100)
+    expect(r.trades.every((t) => t.expiryBars === 45)).toBe(true)
+    expect(Math.max(...r.trades.map((t) => t.index))).toBeGreaterThan(cs.length - 5)
   })
 })

@@ -51,6 +51,19 @@ function forming(b: [number, number, number, number, number], p: number) {
   return { time: t as UTCTimestamp, open: o, high: Math.min(h, hh), low: Math.max(l, ll), close: p >= 1 ? c : cur }
 }
 
+/** the replay clock (unix seconds) at position p: the close time of the last closed bar plus the forming bar's progress */
+function timeAtPos(cs: [number, number, number, number, number][], barSec: number, p: number): number {
+  const c = Math.floor(p)
+  if (c >= cs.length) return cs.length ? cs[cs.length - 1][0] + barSec : 0
+  return cs[c][0] + (p - c) * barSec
+}
+/** index of the last bar that opens before ts (the bar a settlement at ts happens inside / at the end of) */
+function barBefore(cs: [number, number, number, number, number][], ts: number): number {
+  let lo = 0, hi = cs.length - 1, r = -1
+  while (lo <= hi) { const m = (lo + hi) >> 1; if (cs[m][0] < ts) { r = m; lo = m + 1 } else hi = m - 1 }
+  return r
+}
+const fmtLeft = (sec: number) => (sec >= 90 ? `${Math.round(sec / 60)} min` : `${Math.max(0, Math.round(sec))} s`)
 const fmtT = (t: number) => new Date(t * 1000).toISOString().replace('T', ' ').slice(5, 16)
 
 export default function ReplayLab({ asset, assets, onError }: { asset: string; assets?: AssetRow[]; onError?: (m: string) => void }) {
@@ -156,8 +169,9 @@ export default function ReplayLab({ asset, assets, onError }: { asset: string; a
     const all = data?.trades ?? []
     if (!oneAtATime) return all
     const out: ReplayTrade[] = []
+    const bs = data?.barSeconds ?? 60
     let busyUntil = -1
-    for (const t of all) { if (t.index <= busyUntil) continue; out.push(t); busyUntil = t.index + t.expiryBars - 1 }
+    for (const t of all) { const entryTs = t.time + bs; if (entryTs < busyUntil) continue; out.push(t); busyUntil = t.exitTime ?? entryTs + t.expiryBars * bs }
     return out
   }, [data, oneAtATime])
 
@@ -176,22 +190,25 @@ export default function ReplayLab({ asset, assets, onError }: { asset: string; a
     }
     if (closed < candles.length && frac > 0) series.update(forming(candles[closed], frac))
     // markers + open-trade lines
+    const bs = data?.barSeconds ?? 60
+    const nowTs = timeAtPos(candles, bs, p)
     const mk: SeriesMarker<Time>[] = []
     for (const t of baseTrades) {
       if (t.index > closed - 1) continue
       mk.push({ time: candles[t.index][0] as UTCTimestamp, position: t.direction === 'call' ? 'belowBar' : 'aboveBar', color: t.direction === 'call' ? UP : DOWN, shape: t.direction === 'call' ? 'arrowUp' : 'arrowDown', text: t.direction === 'call' ? 'CALL' : 'PUT' })
-      const ex = t.index + t.expiryBars
-      if (ex <= closed && ex < candles.length) mk.push({ time: candles[ex][0] as UTCTimestamp, position: 'inBar', color: t.win ? '#ffd54f' : '#9e9e9e', shape: 'circle', text: t.win ? 'WIN' : 'LOSS' })
+      const exTs = t.exitTime ?? t.time + bs + t.expiryBars * bs
+      const exBar = barBefore(candles, exTs)
+      if (exTs <= nowTs && exBar >= 0) mk.push({ time: candles[exBar][0] as UTCTimestamp, position: 'inBar', color: t.win ? '#ffd54f' : '#9e9e9e', shape: 'circle', text: t.win ? 'WIN' : 'LOSS' })
     }
     mk.sort((a, b) => (a.time as number) - (b.time as number))
     markersRef.current?.setMarkers(mk)
     for (const l of linesRef.current) { try { series.removePriceLine(l) } catch { /* ignore */ } }
     linesRef.current = []
     for (const t of baseTrades) {
-      const ex = t.index + t.expiryBars
-      if (t.index <= closed - 1 && ex > closed - 1) linesRef.current.push(series.createPriceLine({ price: t.entry, color: t.direction === 'call' ? UP : DOWN, lineWidth: 1, lineStyle: 2, axisLabelVisible: true, title: `${t.direction.toUpperCase()} ${fmtMin(((ex - closed + 1) * (data?.barSeconds ?? 60)) / 60)} left` }))
+      const exTs = t.exitTime ?? t.time + bs + t.expiryBars * bs
+      if (t.index <= closed - 1 && exTs > nowTs) linesRef.current.push(series.createPriceLine({ price: t.entry, color: t.direction === 'call' ? UP : DOWN, lineWidth: 1, lineStyle: 2, axisLabelVisible: true, title: `${t.direction.toUpperCase()} ${fmtLeft(exTs - nowTs)} left` }))
     }
-  }, [candles, baseTrades])
+  }, [candles, baseTrades, data])
 
   // ---- playback loop
   useEffect(() => {
@@ -239,7 +256,7 @@ export default function ReplayLab({ asset, assets, onError }: { asset: string; a
     if (typeof src === 'string') { setMsg(src); return }
     setBusy(true); setMsg(null); setPlaying(false)
     try {
-      const r = await replayRun({ source: src, asset: pair, tf, candles: count, ...(kind === 'script' ? (/^\s*expiry\s*=/m.test(script) ? {} : { expiryMin: expiry }) : kind === 'saved' ? {} : { expiryBars: expBars }), payout: payout / 100 })
+      const r = await replayRun({ source: src, asset: pair, tf, candles: count, ...(kind === 'script' || kind === 'saved' ? { fallbackExpiryMin: expiry } : { expiryMin: expiry }), payout: payout / 100 })
       if (!r.ok) { setMsg(r.error ?? 'replay failed'); onError?.(r.error ?? 'replay failed'); return }
       setData(r)
       drawnRef.current = -1
@@ -254,9 +271,13 @@ export default function ReplayLab({ asset, assets, onError }: { asset: string; a
 
   // ---- stats (trades settled so far)
   const closedBars = Math.floor(pos)
+  const nowKey = candles ? Math.floor(timeAtPos(candles, data?.barSeconds ?? 60, pos) / 10) : 0
   const stats = useMemo(() => {
-    const settled = baseTrades.filter((t) => t.index + t.expiryBars <= closedBars)
-    const open = baseTrades.filter((t) => t.index <= closedBars - 1 && t.index + t.expiryBars > closedBars)
+    const nowT = nowKey * 10
+    const bsx = data?.barSeconds ?? 60
+    const exOf = (t: ReplayTrade) => t.exitTime ?? t.time + bsx + t.expiryBars * bsx
+    const settled = baseTrades.filter((t) => exOf(t) <= nowT)
+    const open = baseTrades.filter((t) => t.index <= closedBars - 1 && exOf(t) > nowT)
     let w = 0, eq = 0, peak = 0, dd = 0, streak = 0, bestW = 0, worstL = 0
     const curve: number[] = [0]
     for (const t of settled) {
@@ -265,7 +286,7 @@ export default function ReplayLab({ asset, assets, onError }: { asset: string; a
       peak = Math.max(peak, eq); dd = Math.max(dd, peak - eq); curve.push(eq)
     }
     return { settled, open, wins: w, losses: settled.length - w, wr: settled.length ? (w / settled.length) * 100 : null, pnl: eq, dd, bestW, worstL, curve, be: (1 / (1 + payout / 100)) * 100 }
-  }, [baseTrades, closedBars, stake, payout])
+  }, [baseTrades, closedBars, nowKey, stake, payout, data])
 
   const total = candles?.length ?? 0
   const input = 'rounded border border-[#2a3750] bg-[#080d16] px-1.5 py-0.5 font-mono text-[10px] text-[#dbe4f0] outline-none focus:border-cyan-500/50'
@@ -283,7 +304,7 @@ export default function ReplayLab({ asset, assets, onError }: { asset: string; a
           <SearchSelect label="pair" options={pairList} value={pair ? [pair] : []} onChange={(v) => setPair(v[0] ?? pair)} placeholder="search pairs…" width="w-40" />
           <SearchSelect label="tf" options={TFS.map((t) => ({ id: t, label: t }))} value={[tf]} onChange={(v) => setTf(v[0] ?? tf)} placeholder="tf" width="w-20" />
           <label className={lab}>candles <input className={`${input} w-16`} type="number" min={100} max={5000} step={100} value={count} onChange={(e) => setCount(Math.max(100, Math.min(5000, Number(e.target.value) || 1500)))} /></label>
-          {(needsExpiry || kind === 'script') && <label className={lab} title={kind === 'script' ? 'used only when the script has no expiry line' : 'how long the trade stays open, in minutes (rounded up to whole candles of the timeframe)'}>expiry (min) <input className={`${input} w-14`} type="number" min={1} max={600} value={expiry} onChange={(e) => setExpiry(Math.max(1, Number(e.target.value) || 1))} />{needsExpiry && expBars * (TF_SEC[tf] ?? 60) !== expiry * 60 ? <span className="normal-case text-amber-300/80">= {fmtMin((expBars * (TF_SEC[tf] ?? 60)) / 60)}</span> : null}</label>}
+          {(needsExpiry || kind === 'script') && <label className={lab} title={kind === 'script' ? 'used only when the script has no expiry line' : 'how long the trade stays open, in minutes - exact on any chart timeframe (1 min is 1 min)'}>expiry (min) <input className={`${input} w-14`} type="number" min={1} max={600} value={expiry} onChange={(e) => setExpiry(Math.max(1, Number(e.target.value) || 1))} /></label>}
           <label className={lab}>payout % <input className={`${input} w-12`} type="number" min={50} max={100} value={payout} onChange={(e) => setPayout(Math.max(50, Math.min(100, Number(e.target.value) || 85)))} /></label>
           <label className={lab}>stake <input className={`${input} w-14`} type="number" min={1} value={stake} onChange={(e) => setStake(Math.max(1, Number(e.target.value) || 10))} /></label>
           <label className="flex items-center gap-1 font-mono text-[9px] uppercase text-[#7c8aa5]" title="skip a signal while a trade is still open, like the live traders do"><input type="checkbox" checked={oneAtATime} onChange={(e) => setOneAtATime(e.target.checked)} />one at a time</label>
@@ -322,7 +343,7 @@ export default function ReplayLab({ asset, assets, onError }: { asset: string; a
         <div className="flex flex-wrap items-center gap-2">
           <button type="button" disabled={busy} onClick={run} className="rounded border border-cyan-500/50 bg-cyan-500/10 px-3 py-1 font-mono text-[10px] uppercase text-cyan-300 hover:bg-cyan-500/20 disabled:opacity-50">{busy ? 'running…' : 'run replay'}</button>
           {data?.script && <button type="button" className={chip(showScript)} onClick={() => setShowScript((v) => !v)}>{showScript ? 'hide' : 'show'} the script that ran</button>}
-          {data?.ok && <span className="font-mono text-[9.5px] text-[#7c8aa5]">{data.label} · {data.asset} {data.tf} · {total} candles · expiry {fmtMin(((data.expiryBars ?? 1) * (data.barSeconds ?? 60)) / 60)}{data.scriptExpiry ? ' (from script)' : ''} · {data.trades?.length ?? 0} signals</span>}
+          {data?.ok && <span className="font-mono text-[9.5px] text-[#7c8aa5]">{data.label} · {data.asset} {data.tf} · {total} candles · expiry {data.expiryMin ? fmtMin(data.expiryMin) : data.scriptExpiry ? "script's own (minutes)" : fmtMin(expiry)}{data.scriptExpiry ? ' (from script)' : ''} · {data.trades?.length ?? 0} signals</span>}
         </div>
         {msg && <div className="rounded border border-amber-500/30 bg-amber-500/5 px-2 py-1 font-mono text-[10px] text-amber-300">{msg}</div>}
         {data?.unavailableSources && data.unavailableSources.length > 0 && <div className="font-mono text-[9.5px] text-amber-300/80">not available in this replay: {data.unavailableSources.join(', ')}</div>}
@@ -368,7 +389,7 @@ export default function ReplayLab({ asset, assets, onError }: { asset: string; a
             <tbody>
               {[...stats.open.map((t) => ({ t, open: true })), ...[...stats.settled].reverse().map((t) => ({ t, open: false }))].map(({ t, open }) => (
                 <tr key={t.index} className="cursor-pointer hover:bg-[#101a2b]" onClick={() => { setPlaying(false); seek(t.index + 1) }}>
-                  <td>{baseTrades.indexOf(t) + 1}</td><td>{fmtT(t.time)}</td><td className={t.direction === 'call' ? 'text-emerald-400' : 'text-rose-400'}>{t.direction}</td><td>{fmtMin((t.expiryBars * (data?.barSeconds ?? 60)) / 60)}</td><td>{t.entry}</td><td>{open ? '…' : t.exit}</td>
+                  <td>{baseTrades.indexOf(t) + 1}</td><td>{fmtT(t.time)}</td><td className={t.direction === 'call' ? 'text-emerald-400' : 'text-rose-400'}>{t.direction}</td><td>{fmtMin((t.expirySec ?? t.expiryBars * (data?.barSeconds ?? 60)) / 60)}</td><td>{t.entry}</td><td>{open ? '…' : t.exit}</td>
                   <td className={open ? 'text-amber-300' : t.win ? 'text-emerald-400' : 'text-rose-400'}>{open ? 'open' : t.win ? `WIN +${(stake * payout / 100).toFixed(2)}` : `LOSS -${stake.toFixed(2)}`}</td>
                 </tr>
               ))}

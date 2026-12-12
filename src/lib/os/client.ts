@@ -6684,7 +6684,7 @@ export type ReplaySourceInput =
   | { kind: 'smc'; smcKind: string; mode?: 'follow' | 'fade'; expiryBars?: number }
   | { kind: 'indicator'; ind: string; vp?: Record<string, number>; rule: string; rp?: Record<string, number | string>; mode?: 'follow' | 'fade'; expiryBars?: number; name?: string }
   | { kind: 'candle'; pattern: string; mode?: 'follow' | 'fade'; expiryBars?: number }
-export interface ReplayTrade { index: number; time: number; direction: 'call' | 'put'; confidence?: number; entry: number; exit: number; win: boolean; expiryBars: number }
+export interface ReplayTrade { index: number; time: number; direction: 'call' | 'put'; confidence?: number; entry: number; exit: number; win: boolean; expiryBars: number; /** exact expiry in seconds */ expirySec?: number; /** unix seconds the trade settles at */ exitTime?: number }
 export interface ReplayRunResult {
   ok: boolean
   error?: string
@@ -6694,6 +6694,8 @@ export interface ReplayRunResult {
   script?: string
   barSeconds?: number
   expiryBars?: number
+  /** the exact expiry (minutes) every trade used, or null when each trade used its script's own `expiry =` */
+  expiryMin?: number | null
   scriptExpiry?: boolean
   warmupBars?: number
   payout?: number
@@ -6702,7 +6704,7 @@ export interface ReplayRunResult {
   candles?: [number, number, number, number, number][]
   trades?: ReplayTrade[]
 }
-export async function replayRun(input: { source: ReplaySourceInput; asset: string; tf: string; candles?: number; expiryBars?: number; expiryMin?: number; payout?: number; warmupBars?: number; inputs?: Record<string, number | string> }): Promise<ReplayRunResult> {
+export async function replayRun(input: { source: ReplaySourceInput; asset: string; tf: string; candles?: number; expiryBars?: number; expiryMin?: number; fallbackExpiryMin?: number; payout?: number; warmupBars?: number; inputs?: Record<string, number | string> }): Promise<ReplayRunResult> {
   return osPost('/replay_run', input)
 }
 export interface ReplayRulesResult { ok: boolean; error?: string; name?: string; variants?: Record<string, number>[]; rules?: { rule: string; label: string; params: Record<string, number | string> }[] }
