@@ -76,6 +76,8 @@ export default function ReplayLab({ asset, assets, onError }: { asset: string; a
   const [expiry, setExpiry] = useState(3) // minutes
   const [payout, setPayout] = useState(85)
   const [stake, setStake] = useState(10)
+  const [gateOn, setGateOn] = useState(false) // win-streak gate: only trade after the last N signals won
+  const [gateN, setGateN] = useState(2)
   const [useBal, setUseBal] = useState(false) // balance mode: a starting balance that can be wiped out
   const [startBal, setStartBal] = useState(1000)
   const [compound, setCompound] = useState(false) // stake = a % of the CURRENT balance
@@ -171,14 +173,25 @@ export default function ReplayLab({ asset, assets, onError }: { asset: string; a
 
   const candles = data?.candles ?? null
   const baseTrades: ReplayTrade[] = useMemo(() => {
-    const all = data?.trades ?? []
+    const raw = data?.trades ?? []
+    const bs = data?.barSeconds ?? 60
+    // win-streak gate (any source): take a signal only when the last N signals that had ALREADY settled by its entry all won
+    let all = raw
+    if (gateOn) {
+      const n = Math.max(1, gateN)
+      all = raw.filter((t) => {
+        const entryTs = t.time + bs
+        const settled = raw.filter((u) => u !== t && u.time < t.time && (u.exitTime ?? u.time + bs + u.expiryBars * bs) <= entryTs)
+        const last = settled.slice(-n)
+        return last.length >= n && last.every((u) => u.win)
+      })
+    }
     if (!oneAtATime) return all
     const out: ReplayTrade[] = []
-    const bs = data?.barSeconds ?? 60
     let busyUntil = -1
     for (const t of all) { const entryTs = t.time + bs; if (entryTs < busyUntil) continue; out.push(t); busyUntil = t.exitTime ?? entryTs + t.expiryBars * bs }
     return out
-  }, [data, oneAtATime])
+  }, [data, oneAtATime, gateOn, gateN])
 
   /** (re)draw the whole chart for position p; cheap incremental path used while playing */
   const paint = useCallback((p: number, full: boolean) => {
@@ -320,6 +333,7 @@ export default function ReplayLab({ asset, assets, onError }: { asset: string; a
           <SearchSelect label="tf" options={TFS.map((t) => ({ id: t, label: t }))} value={[tf]} onChange={(v) => setTf(v[0] ?? tf)} placeholder="tf" width="w-20" />
           <label className={lab}>candles <input className={`${input} w-16`} type="number" min={100} max={5000} step={100} value={count} onChange={(e) => setCount(Math.max(100, Math.min(5000, Number(e.target.value) || 1500)))} /></label>
           {(needsExpiry || kind === 'script') && <label className={lab} title={kind === 'script' ? 'used only when the script has no expiry line' : 'how long the trade stays open, in minutes - exact on any chart timeframe (1 min is 1 min)'}>expiry (min) <input className={`${input} w-14`} type="number" min={1} max={600} value={expiry} onChange={(e) => setExpiry(Math.max(1, Number(e.target.value) || 1))} /></label>}
+          <label className="flex items-center gap-1 font-mono text-[9px] uppercase text-[#7c8aa5]" title="works on ANY source (built-in, native, indicator, candle, SMC, script): a signal is only taken when the last N signals that had already settled by then all won. Until N have settled nothing is taken."><input type="checkbox" checked={gateOn} onChange={(e) => setGateOn(e.target.checked)} />only after last <input className={`${input} w-10`} type="number" min={1} max={10} value={gateN} onChange={(e) => setGateN(Math.max(1, Math.min(10, Number(e.target.value) || 2)))} /> won</label>
           <label className={lab}>payout % <input className={`${input} w-12`} type="number" min={50} max={100} value={payout} onChange={(e) => setPayout(Math.max(50, Math.min(100, Number(e.target.value) || 85)))} /></label>
           <label className="flex items-center gap-1 font-mono text-[9px] uppercase text-[#7c8aa5]" title="off = every trade risks the same fixed stake and nothing can run out. On = you start with a balance, and the replay shows whether it grows or is wiped out."><input type="checkbox" checked={useBal} onChange={(e) => setUseBal(e.target.checked)} />use starting balance</label>
           {useBal && <label className={lab}>balance <input className={`${input} w-20`} type="number" min={1} value={startBal} onChange={(e) => setStartBal(Math.max(1, Number(e.target.value) || 1000))} /></label>}

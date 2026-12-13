@@ -478,10 +478,11 @@ export interface MslSeriesCtx {
  * to be repeated correctly at every call site. */
 export interface EvalEnv {
   /** `sig.*`: re-runs THIS script on the series with its newest j bars removed (null inside such a replay, where `sig.*` reads neutral) */
-  selfReplay?: (j: number) => { direction: 'call' | 'put' | 'none'; error?: string }
+  selfReplay?: (j: number) => { direction: 'call' | 'put' | 'none'; error?: string; expiryMin?: number; barSec?: number }
   /** true while this evaluation IS a `sig.*` replay */
   inReplay?: boolean
   sigScan?: Map<number, { dirs: number[]; errors: number; firstError: string }>
+  sigOut?: Map<string, number>
   reads: Record<string, MslSourceRead>
   /** values for the script's `input` statements (a slot's edits); anything missing / invalid uses the script default */
   inputs?: Record<string, MslInputValue>
@@ -4792,7 +4793,33 @@ function cnnMethod(name: string, args: MslValue[], ctx: EvalEnv, tf: string | un
 function sigMethod(name: string, args: MslValue[], ctx: EvalEnv): MslValue {
   const num = (i: number, d: number, lo: number, hi: number): number => { const v = args[i]; return typeof v === 'number' && Number.isFinite(v) ? Math.max(lo, Math.min(hi, Math.round(v))) : d }
   if (ctx.inReplay) {
-    switch (name) { case 'fresh': return true; case 'dir': case 'started': case 'age': case 'callAge': case 'putAge': case 'count': return 0; default: throw new MslRuntimeError(`unknown sig method "sig.${name}(...)" - use age/callAge/putAge/dir/started/fresh/count`) }
+    switch (name) { case 'won': return true; case 'winRate': return 100; case 'fresh': return true; case 'dir': case 'started': case 'age': case 'callAge': case 'putAge': case 'count': return 0; default: throw new MslRuntimeError(`unknown sig method "sig.${name}(...)" - use age/callAge/putAge/dir/started/fresh/count`) }
+  }
+  if (name === 'won' || name === 'winRate') {
+    if (!ctx.selfReplay) throw new MslRuntimeError(`sig.${name}() needs the evaluated series with candle times, which this context does not carry`)
+    const n = num(0, 2, 1, 20), lookback = num(1, 300, 5, 600)
+    const key = `${name}:${n}:${lookback}`
+    const hit = ctx.sigOut?.get(key)
+    if (hit !== undefined) return name === 'won' ? hit === 1 : hit
+    const cl = ctx.series?.close
+    if (!cl) throw new MslRuntimeError(`sig.${name}() needs the evaluated series`)
+    const L = cl.length
+    let settled = 0, wins = 0, errs = 0, tried = 0, firstErr = ''
+    for (let j = 1; j <= lookback && settled < n && L - 1 - j >= 60; j++) {
+      const r = ctx.selfReplay(j); tried++
+      if (r.error) { errs++; if (!firstErr) firstErr = r.error; continue }
+      if (r.direction === 'none') continue
+      const h = Math.max(1, Math.round(((r.expiryMin ?? 1) * 60) / (r.barSec || 60)))
+      if (j < h) continue // not yet settled
+      const entry = cl[L - 1 - j], exit = cl[L - 1 - (j - h)]
+      settled++
+      if ((r.direction === 'call' && exit > entry) || (r.direction === 'put' && exit < entry)) wins++
+    }
+    if (tried > 0 && errs === tried) throw new MslRuntimeError(`sig.${name}() cannot replay this script (it uses something that is not candle-derived, or the history is too thin): ${firstErr}`)
+    // fewer than n settled signals in the lookback = no proof yet -> gate stays shut
+    const out = name === 'won' ? (settled >= n && wins === settled ? 1 : 0) : (settled ? Math.round((wins / settled) * 100) : 0)
+    ;(ctx.sigOut ??= new Map()).set(key, out)
+    return name === 'won' ? out === 1 : out
   }
   if (!['age', 'callAge', 'putAge', 'dir', 'started', 'fresh', 'count'].includes(name)) throw new MslRuntimeError(`unknown sig method "sig.${name}(...)" - use age/callAge/putAge/dir/started/fresh/count`)
   if (!ctx.selfReplay) throw new MslRuntimeError(`sig.${name}() needs the evaluated series with candle times, which this context does not carry`)
@@ -9146,7 +9173,7 @@ export function evaluateStrategyScript(
       const sub: MslSeriesCtx = { open: cut(series.open), high: cut(series.high), low: cut(series.low), close: cut(series.close), volume: cut(series.volume), time: cut(series.time!), asset: series.asset }
       const sp = sub.time!.length > 1 ? sub.time![sub.time!.length - 1] - sub.time![sub.time!.length - 2] : 60
       const r = evaluateStrategyScript(ast, {}, undefined, sub, undefined, { nowMs: (sub.time![sub.time!.length - 1] + sp) * 1000 }, undefined, undefined, inputs, true)
-      return { direction: r.direction, ...(r.error ? { error: r.error } : {}) }
+      return { direction: r.direction, expiryMin: r.expiryMin, barSec: sp, ...(r.error ? { error: r.error } : {}) }
     }
   }
   const env: Record<string, MslValue> = {}
