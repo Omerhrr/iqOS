@@ -6515,6 +6515,8 @@ export interface FuzzMslResult {
   top: FuzzMslSetup[]; note: string
   /** the best settings re-searched with ONE extra indicator filter each, with a replica script per kept combination */
   combos?: FuzzCombo[]; comboNote?: string
+  /** the best settings re-tried with the entry rules: wait k bars in favour / only after the last g signals won */
+  entryMods?: FuzzEntryMod[]; entryNote?: string
   regime?: FuzzRegimeSection
 }
 export type FuzzRegimeId = 'up' | 'down' | 'range' | 'noise'
@@ -6546,6 +6548,7 @@ export interface FuzzRegimeSection { reports: FuzzRegimeReport[]; profiles: Fuzz
 export async function combineRegimeScripts(parts: { regime: FuzzRegimeId; script: string }[]): Promise<{ ok: boolean; script?: string; error?: string }> {
   return osPost<{ ok: boolean; script?: string; error?: string }>('/regime_combine', { parts })
 }
+export interface FuzzEntryMod extends Omit<FuzzCombo, 'filter'> { confirm: number; gate: number }
 export interface FuzzCombo {
   rank: number; baseRank: number
   filter: { label: string; family: string; params: Record<string, number | string>; mode: string; window: number }

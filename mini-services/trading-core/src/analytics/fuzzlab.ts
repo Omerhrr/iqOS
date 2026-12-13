@@ -21,10 +21,13 @@ import { backtestMslScript } from './mslbacktest'
 import { chooseSkips, buildTunedScript, type SkipPlan } from './fuzzlab-tune'
 import { buildStructuredMsl, canStructure } from './fuzzlab-msl'
 import { searchFilters, composeComboScript, type ComboReport } from './fuzzlab-combo'
+import { searchEntryRules, gateScript, type EntryModReport } from './fuzzlab-entry'
+import { bakeLines as bakeLinesE } from './fuzzlab-tune'
 import { combineRegimeScripts, subsetStats } from './fuzzlab-regime-combine'
 import { regimeSeries, regimeSeriesSync, regimeChampions, composeRegimeScript, profileOf, REGIME_IDS, REGIME_KIND, type RegimeSection, type RegimeCombine, type RegimePick, type RegimeCand, type RegTrade, type RegimeId } from './fuzzlab-regime'
 export type { RegimeSection } from './fuzzlab-regime'
 export type { ComboReport } from './fuzzlab-combo'
+export type { EntryModReport } from './fuzzlab-entry'
 import { strategyToMsl, MSL_CONVERTIBLE } from '../strategies/tomsl'
 import { setBudget, clearBudget, BudgetError } from '../lib/budget'
 import { labPrepare, labDir, labMslCore, isFilterRule, type LabCache } from './fuzzlab-lab'
@@ -1288,6 +1291,9 @@ export interface MslFuzzResult {
   /** the best settings re-searched with ONE extra indicator filter each (a base signal is kept only when the filter agrees), with a replica script per combination */
   combos?: ComboReport[]
   comboNote?: string
+  /** the best settings re-tried with the two entry rules (wait k bars in favour / only after the last g signals won) */
+  entryMods?: EntryModReport[]
+  entryNote?: string
   /** the best setting for each market regime (uptrend / downtrend / ranging / noise), re-ranked from the same tried settings */
   regime?: RegimeSection
   note: string
@@ -1490,6 +1496,43 @@ async function sampleAndRank(
       }
     } catch (err) { comboNote = `the extra-filter search failed: ${err instanceof Error ? err.message : String(err)}` }
   }
+  let entryMods: EntryModReport[] | undefined, entryNote: string | undefined
+  if ((opt as { entrySearch?: boolean }).entrySearch !== false && r.detail.length) {
+    try {
+      prog({ phase: 'trying entry rules (wait for confirmation / win-streak gate)', done: 0, total: 1 }); await yieldNow()
+      const nb = Math.min(3, r.detail.length)
+      const er = searchEntryRules(candles, r.detail.slice(0, nb).map((d, i) => ({ rank: i + 1, e: d.e, raw: d.raw })), { lo: r.detail[0].lo, split: r.detail[0].split, hi: r.detail[0].hi },
+        { payout: opt.payout, keep: opt.keep, minTrainTrades: opt.minTrainTrades, minHoldoutTrades: opt.minHoldoutTrades })
+      entryMods = er.reports
+      entryNote = `${er.tried} entry-rule combinations scored on the best ${nb} setting${nb === 1 ? '' : 's'}: wait 0-3 bars for the signal to hold (each must close past the signal bar's close, entry at the last one) x only trade after the last 0-3 signals won (sig.won). Ranked on the training slice, checked once on the holdout with the bound widened for the combinations tried. Scripts are written for the win-streak gate (verified); a wait cannot be attached to an arbitrary script, so those are numbers only.`
+      if (comboCtx) {
+        for (const er1 of entryMods.filter((x) => x.confirm === 0 && x.gate > 0).sort((a, b) => (b.holdout.lowDeflated ?? -1) - (a.holdout.lowDeflated ?? -1)).slice(0, 3)) {
+          if (cancelled()) return fail('cancelled')
+          const d = r.detail[er1.baseRank - 1]
+          const sf = comboCtx.scriptFor(d)
+          const nat = er.kept.get(`${er1.baseRank}:${er1.confirm}:${er1.gate}`)
+          if (!sf || !nat) continue
+          try {
+            const expiryMin = Math.max(1, Math.round(d.e * opt.barMinutes))
+            const baked = bakeLinesE(sf.script, sf.decls, sf.inputs, expiryMin)
+            const header = [`Fuzz Lab - base setting #${er1.baseRank} + win-streak gate: only after the last ${er1.gate} signals won`, `asset ${opt.asset ?? '?'} | expiry ${expiryMin} min | verdict ${er1.verdict.replace(/-/g, ' ')} | holdout ${pct(er1.holdout.winRate)} on ${er1.holdout.trades} trades (base alone ${pct(er1.base.holdoutWinRate)})`]
+            const body = [...baked.lines, ...(baked.hadExpiry ? [] : ['', `expiry = ${expiryMin}`])].join('\n')
+            const g = gateScript(body, er1.gate, header)
+            let verified: NonNullable<EntryModReport['script']>['verified'] = null
+            let error: string | undefined
+            if (g.signalLines === 0) error = 'the base script has no `call when` / `put when` line'
+            else {
+              try {
+                const run = comboCtx.runScript(g.script, d.e, undefined, `entry:${er1.rank}`)
+                if (run) { const t = comboCtx.thin(run, d.e), w1 = t.filter((x) => x.win).length, nw = nat.filter((x) => x.win).length; verified = { match: t.length === nat.length && w1 === nw, searchTrades: nat.length, scriptTrades: t.length, searchWins: nw, scriptWins: w1 } } else error = 'the gated script did not run'
+              } catch { error = 'the gated script ran over the time limit, so it could not be verified' }
+            }
+            er1.script = { script: g.script, verified, signalLines: g.signalLines, ...(error ? { error } : {}) }
+          } catch { /* numbers without a script are still a result */ }
+        }
+      }
+    } catch (err) { entryNote = `the entry-rule search failed: ${err instanceof Error ? err.message : String(err)}` }
+  }
   let regime: RegimeSection | undefined
   if (opt.regimeSearch !== false && r.detail.length) {
     try {
@@ -1555,7 +1598,7 @@ async function sampleAndRank(
   }
   const K = Math.min(opt.keep, rows.length)
   return {
-    ok: true, kind, combos, comboNote, regime, inputs: decls, sweepable: sweep.map((d) => d.name), bars: n, trainBars: r.trainBars, holdoutBars: r.holdoutBars, trialsRun: run, trialsPlanned: planned, stoppedEarly,
+    ok: true, kind, combos, comboNote, entryMods, entryNote, regime, inputs: decls, sweepable: sweep.map((d) => d.name), bars: n, trainBars: r.trainBars, holdoutBars: r.holdoutBars, trialsRun: run, trialsPlanned: planned, stoppedEarly,
     zDeflated: r.zDef, breakeven: be, baseline: r.baseline, top: r.top,
     note: `${slowSkipped ? `${slowSkipped} trial(s) were skipped because one run went over the ${Math.round(TRIAL_BUDGET_MS / 1000)} s per-run limit. ` : ''}The strategy's own defaults are the baseline. Settings were ranked on the first ${Math.round(opt.trainFrac * 100)}% of history, the best ${K} then scored on the unseen rest with a lower bound widened for ${K} candidates.`,
   }

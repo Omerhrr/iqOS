@@ -480,7 +480,7 @@ function ComboCard({ c, be, name, onSave }: { c: NonNullable<FuzzMslResult['comb
     <div className="rounded border border-[#1c2739] bg-[#0a101b] px-2 py-1.5">
       <button type="button" onClick={() => setOpen((o) => !o)} className="flex w-full flex-wrap items-center gap-x-2 gap-y-0.5 text-left">
         <span className="font-mono text-[10px] font-bold text-[#4b5a72]">#{c.baseRank}+</span>
-        <span className="min-w-0 flex-1 truncate font-mono text-[10.5px] font-bold text-[#dbe4f0]" title={c.filter.label}>{c.filter.label} within {c.filter.window} bar{c.filter.window === 1 ? '' : 's'}</span>
+        <span className="min-w-0 flex-1 truncate font-mono text-[10.5px] font-bold text-[#dbe4f0]" title={c.filter.label}>{c.filter.label}{c.filter.window > 0 ? ` within ${c.filter.window} bar${c.filter.window === 1 ? '' : 's'}` : ''}</span>
         <Badge v={c.verdict} />
         <span className="font-mono text-[9px] text-[#aab6cc]">holdout {pct(c.holdout.winRate)} · {c.holdout.trades}t</span>
         <span className="font-mono text-[9px] text-[#7c8aa5]">base alone {pct(c.base.holdoutWinRate)} · {c.base.holdoutTrades}t</span>
@@ -869,6 +869,13 @@ export default function FuzzLabPanel({ asset, assets, onError }: FuzzLabPanelPro
           </div>
           {cur.msl.top.map((s) => <TunedCard key={`${cur.asset}-${s.rank}`} s={s} be={cur.msl!.breakeven} kind={cur.msl!.kind} script={cur.script ?? script} name={cur.label ?? scriptName} onSave={save} />)}
           {cur.msl.regime && <RegimeBoard r={cur.msl.regime} be={cur.msl.breakeven} name={cur.label ?? scriptName} onSave={save} />}
+          {cur.msl.entryMods && cur.msl.entryMods.length > 0 && (
+            <div className="space-y-1 pt-1">
+              <div className="font-mono text-[10px] font-bold uppercase tracking-wide text-[#aab6cc]">Best settings + entry rules (wait for confirmation / win-streak gate)</div>
+              <div className="font-mono text-[9px] leading-snug text-[#7c8aa5]">{cur.msl.entryNote}</div>
+              {cur.msl.entryMods.map((m) => <ComboCard key={`${cur.asset}-e${m.rank}`} c={{ ...m, filter: { label: `${m.confirm > 0 ? `wait ${m.confirm} bar${m.confirm === 1 ? '' : 's'} in favour` : 'enter on the signal'}${m.gate > 0 ? ` + only after the last ${m.gate} won` : ''}`, family: 'entry', params: {}, mode: 'follow', window: 0 } }} be={cur.msl!.breakeven} name={cur.label ?? scriptName} onSave={save} />)}
+            </div>
+          )}
           {cur.msl.combos && cur.msl.combos.length > 0 && (
             <div className="space-y-1 pt-1">
               <div className="font-mono text-[10px] font-bold uppercase tracking-wide text-[#aab6cc]">Best settings + one extra filter</div>

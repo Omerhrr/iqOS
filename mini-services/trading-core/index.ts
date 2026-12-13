@@ -6781,6 +6781,20 @@ const httpServer = createServer(async (req, res) => {
             if (!nat.ok) return json(200, { ok: false, error: nat.error })
             return done({ ok: true, trades: nat.trades, barsEvaluated: nat.barsEvaluated }, '# native replay - this source runs on its own engine, not an MSL script')
           }
+          // timing.hold / sage / limit watch price in the seconds AFTER a signal - candles cannot say what happened there, so such a script is replayed on the archived 5s bars with a real clock
+          // (the same engine as /msl_replay). Entries happen mid-bar, at the moment the wait is confirmed; the trade is drawn on the chart bar it entered in, settled exactly `expiry` later.
+          if (/\btiming\s*\.\s*(?:hold|sage|limit)\s*\(/.test(script)) {
+            const store = kernel.context().use<{ getCandlesArchive: (a: string, t: string, n: number) => Candle[] }>('storeRaw')
+            const okc = (c: Candle) => c && [c.time, c.open, c.high, c.low, c.close].every((v) => Number.isFinite(v))
+            const fastC = store.getCandlesArchive(asset, '5s', 40000).filter(okc)
+            if (fastC.length < 200) return json(200, { ok: false, error: `this script waits seconds after its signal (timing.hold), which needs the archived 5s bars - only ${fastC.length} exist for ${asset}. The kernel has to record 5s bars first (leave it running on this pair for a while).` })
+            const expMin = explicitMin ?? fallbackMin
+            const rr = replayMslScript(candles, fastC, script, { fastTf: '5s', expirySec: Math.round(expMin * 60), stepSec: 10, payout: pay, warmupBars: warm, maxEvals: 20000 })
+            if (!rr.ok) return json(200, { ok: false, error: rr.error ?? 'replay failed' })
+            const idxByTime = new Map<number, number>(); candles.forEach((c, i) => idxByTime.set(c.time, i))
+            const trades2 = rr.trades.map((t) => { const open = Math.floor(t.time / barSec) * barSec - barSec; const index = idxByTime.get(open); return index === undefined ? null : { index, time: open, direction: t.direction, confidence: t.confidence, entry: t.entry, exit: t.exit, win: t.win, expiryBars: Math.max(1, Math.round(expMin * 60 / barSec)), expirySec: Math.round(expMin * 60), exitTime: Math.round(t.time + expMin * 60) } }).filter((x): x is NonNullable<typeof x> => x !== null)
+            return done({ ok: true, trades: trades2 as never, barsEvaluated: rr.evals }, script)
+          }
           const mslOpts: Parameters<typeof backtestMslScript>[2] = {
             asset, expiryBars: 1, barSeconds: barSec,
             scriptExpiry: useScriptExpiry ? { barSeconds: 60, maxBars: 1, rawMinutes: true } : undefined,
