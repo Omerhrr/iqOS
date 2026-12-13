@@ -7,6 +7,8 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { CandlestickSeries, ColorType, createChart, createSeriesMarkers, type IChartApi, type IPriceLine, type ISeriesApi, type ISeriesMarkersPluginApi, type SeriesMarker, type Time, type UTCTimestamp } from 'lightweight-charts'
 import CodeAssistBar from './CodeAssistBar'
 import { simulateBalance } from '@/lib/replayBalance'
+import { gateTrades, thinOneAtATime } from '@/lib/replayFilter'
+import ReplayPortfolio from './ReplayPortfolio'
 import { SearchSelect, type Opt } from './FuzzLabPanel'
 import { getFuzzCatalog, getMetaStrategies, replayRules, replayRun, ALL_SMC_KINDS, type AssetRow, type FuzzCatalog, type MetaStrategySpec, type ReplayRunResult, type ReplaySourceInput, type ReplayTrade } from '@/lib/os/client'
 
@@ -96,6 +98,12 @@ export default function ReplayLab({ asset, assets, onError }: { asset: string; a
   const [mode, setMode] = useState<'follow' | 'fade'>('follow')
   const [label, setLabel] = useState('')
 
+  const [multiOn, setMultiOn] = useState(false) // run the same idea on several pairs at once
+  const [multiPairs, setMultiPairs] = useState<string[]>([])
+  const [maxOpen, setMaxOpen] = useState(0) // portfolio: most trades open at once across pairs (0 = no cap)
+  const [mResults, setMResults] = useState<Record<string, ReplayRunResult>>({})
+  const [mFailed, setMFailed] = useState<Record<string, string>>({})
+  const [mBusy, setMBusy] = useState<string | null>(null)
   const [busy, setBusy] = useState(false)
   const [msg, setMsg] = useState<string | null>(null)
   const [data, setData] = useState<ReplayRunResult | null>(null)
@@ -173,24 +181,10 @@ export default function ReplayLab({ asset, assets, onError }: { asset: string; a
 
   const candles = data?.candles ?? null
   const baseTrades: ReplayTrade[] = useMemo(() => {
-    const raw = data?.trades ?? []
     const bs = data?.barSeconds ?? 60
-    // win-streak gate (any source): take a signal only when the last N signals that had ALREADY settled by its entry all won
-    let all = raw
-    if (gateOn) {
-      const n = Math.max(1, gateN)
-      all = raw.filter((t) => {
-        const entryTs = t.time + bs
-        const settled = raw.filter((u) => u !== t && u.time < t.time && (u.exitTime ?? u.time + bs + u.expiryBars * bs) <= entryTs)
-        const last = settled.slice(-n)
-        return last.length >= n && last.every((u) => u.win)
-      })
-    }
-    if (!oneAtATime) return all
-    const out: ReplayTrade[] = []
-    let busyUntil = -1
-    for (const t of all) { const entryTs = t.time + bs; if (entryTs < busyUntil) continue; out.push(t); busyUntil = t.exitTime ?? entryTs + t.expiryBars * bs }
-    return out
+    let all = data?.trades ?? []
+    if (gateOn) all = gateTrades(all, bs, gateN) // win-streak gate (any source): only after the last N settled signals won
+    return oneAtATime ? thinOneAtATime(all, bs) : all
   }, [data, oneAtATime, gateOn, gateN])
 
   /** (re)draw the whole chart for position p; cheap incremental path used while playing */
@@ -284,6 +278,33 @@ export default function ReplayLab({ asset, assets, onError }: { asset: string; a
       setMsg((r.trades?.length ?? 0) === 0 ? 'No trades fired on these candles - try more candles, a different pair or loosen the idea.' : null)
     } catch (e) { const m = e instanceof Error ? e.message : String(e); setMsg(m); onError?.(m) } finally { setBusy(false) }
   }
+  // ---- several pairs: the same source on each pair (2 at a time); every pair is judged on its OWN signals
+  const runAll = async () => {
+    const src = buildSource()
+    if (typeof src === 'string') { setMsg(src); return }
+    if (!multiPairs.length) { setMsg('pick at least one pair'); return }
+    setMsg(null); setMResults({}); setMFailed({})
+    const queue = [...multiPairs]; let done = 0
+    const worker = async () => {
+      for (;;) {
+        const p = queue.shift(); if (!p) return
+        setMBusy(`${p} (${done + 1}/${multiPairs.length})`)
+        try {
+          const r = await replayRun({ source: src, asset: p, tf, candles: count, ...(kind === 'script' || kind === 'saved' ? { fallbackExpiryMin: expiry } : { expiryMin: expiry }), payout: payout / 100 })
+          if (r.ok) setMResults((m) => ({ ...m, [p]: r })); else setMFailed((m) => ({ ...m, [p]: r.error ?? 'replay failed' }))
+        } catch (e) { setMFailed((m) => ({ ...m, [p]: e instanceof Error ? e.message : String(e) })) }
+        done++
+      }
+    }
+    await Promise.all([worker(), worker()])
+    setMBusy(null)
+  }
+  const openPair = (p: string) => {
+    const r = mResults[p]; if (!r) return
+    setPair(p); setData(r); drawnRef.current = -1
+    const start = Math.min(r.warmupBars ?? 0, Math.max(0, (r.candles?.length ?? 0) - 1))
+    posRef.current = start; setPos(start); setTimeout(() => setPlaying(true), 50)
+  }
   // when new data lands, paint its initial frame
   useEffect(() => { if (candles) paint(posRef.current, true) }, [candles, baseTrades, paint])
 
@@ -329,7 +350,11 @@ export default function ReplayLab({ asset, assets, onError }: { asset: string; a
           <div className="flex gap-1">
             {([['script', 'describe / script'], ['saved', 'my strategies'], ['strategy', 'built-in strategy'], ['indicator', 'indicator rule'], ['candle', 'candle pattern'], ['smc', 'SMC concept']] as [SrcKind, string][]).map(([k, l]) => <button key={k} type="button" className={chip(kind === k)} onClick={() => setKind(k)}>{l}</button>)}
           </div>
-          <SearchSelect label="pair" options={pairList} value={pair ? [pair] : []} onChange={(v) => setPair(v[0] ?? pair)} placeholder="search pairs…" width="w-40" />
+          {multiOn
+            ? <SearchSelect label="pairs" multi max={20} options={pairList} value={multiPairs} onChange={setMultiPairs} placeholder="search & tick pairs…" width="w-56" />
+            : <SearchSelect label="pair" options={pairList} value={pair ? [pair] : []} onChange={(v) => setPair(v[0] ?? pair)} placeholder="search pairs…" width="w-40" />}
+          <label className="flex items-center gap-1 font-mono text-[9px] uppercase text-[#7c8aa5]" title="run the SAME idea on several pairs; each pair is judged on its own signals (own win-streak gate), and the trades share one account"><input type="checkbox" checked={multiOn} onChange={(e) => setMultiOn(e.target.checked)} />multi-pair</label>
+          {multiOn && <label className={lab} title="most trades open at the same time across all pairs (0 = no cap)">max open <input className={`${input} w-10`} type="number" min={0} max={20} value={maxOpen} onChange={(e) => setMaxOpen(Math.max(0, Math.min(20, Number(e.target.value) || 0)))} /></label>}
           <SearchSelect label="tf" options={TFS.map((t) => ({ id: t, label: t }))} value={[tf]} onChange={(v) => setTf(v[0] ?? tf)} placeholder="tf" width="w-20" />
           <label className={lab}>candles <input className={`${input} w-16`} type="number" min={100} max={5000} step={100} value={count} onChange={(e) => setCount(Math.max(100, Math.min(5000, Number(e.target.value) || 1500)))} /></label>
           {(needsExpiry || kind === 'script') && <label className={lab} title={kind === 'script' ? 'used only when the script has no expiry line' : 'how long the trade stays open, in minutes - exact on any chart timeframe (1 min is 1 min)'}>expiry (min) <input className={`${input} w-14`} type="number" min={1} max={600} value={expiry} onChange={(e) => setExpiry(Math.max(1, Number(e.target.value) || 1))} /></label>}
@@ -375,6 +400,7 @@ export default function ReplayLab({ asset, assets, onError }: { asset: string; a
         )}
 
         <div className="flex flex-wrap items-center gap-2">
+          {multiOn && <button type="button" disabled={!!mBusy} onClick={runAll} className="rounded border border-emerald-500/50 bg-emerald-500/10 px-3 py-1 font-mono text-[10px] uppercase text-emerald-300 hover:bg-emerald-500/20 disabled:opacity-50">{mBusy ? `running ${mBusy}…` : `run on ${multiPairs.length} pair${multiPairs.length === 1 ? '' : 's'}`}</button>}
           <button type="button" disabled={busy} onClick={run} className="rounded border border-cyan-500/50 bg-cyan-500/10 px-3 py-1 font-mono text-[10px] uppercase text-cyan-300 hover:bg-cyan-500/20 disabled:opacity-50">{busy ? 'running…' : 'run replay'}</button>
           {data?.script && <button type="button" className={chip(showScript)} onClick={() => setShowScript((v) => !v)}>{showScript ? 'hide' : 'show'} the script that ran</button>}
           {data?.ok && <span className="font-mono text-[9.5px] text-[#7c8aa5]">{data.label} · {data.asset} {data.tf} · {total} candles · expiry {data.expiryMin ? fmtMin(data.expiryMin) : data.scriptExpiry ? "script's own (minutes)" : fmtMin(expiry)}{data.scriptExpiry ? ' (from script)' : ''} · {data.trades?.length ?? 0} signals</span>}
@@ -383,6 +409,10 @@ export default function ReplayLab({ asset, assets, onError }: { asset: string; a
         {data?.unavailableSources && data.unavailableSources.length > 0 && <div className="font-mono text-[9.5px] text-amber-300/80">not available in this replay: {data.unavailableSources.join(', ')}</div>}
         {showScript && data?.script && <pre className="max-h-40 overflow-auto rounded border border-[#1c2739] bg-[#080d16] p-2 font-mono text-[10px] text-[#aab6cc]">{data.script}</pre>}
       </div>
+
+      {multiOn && (Object.keys(mResults).length > 0 || Object.keys(mFailed).length > 0) && (
+        <ReplayPortfolio results={mResults} failed={mFailed} onOpenPair={openPair} opts={{ gateOn, gateN, oneAtATime, maxOpen, useBal, startBal, compound, stakePct, stake, payout }} />
+      )}
 
       <div className="flex min-h-[320px] flex-1 flex-col gap-1 rounded border border-[#1c2739] bg-[#0a101b] p-2">
         <div className="relative min-h-[260px] flex-1"><div ref={boxRef} className="absolute inset-0" />
