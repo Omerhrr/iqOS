@@ -7,6 +7,7 @@ import { join } from 'node:path'
 import type { KernelContext, Plugin } from '../kernel'
 import type { IndicatorDef } from '../types'
 import { registerCustomIndicator, unregisterCustomIndicator } from '../analytics/registry'
+import { STARTER_INDICATORS } from '../analytics/mslstarters'
 import { computeMslIndicator, computeMslChartType, readMslIndicatorMeta, stitchPlots, activeFullCandles, type MslIndCtx } from '../analytics/mslindicator'
 import { setBuiltinIndicatorResolver, setChartTypeResolver, setDrawingResolver, type MslShape } from '../analytics/strategylang'
 import { heikinAshiSeries } from '../analytics/chartsignals'
@@ -173,12 +174,14 @@ export class MslCustomService {
   private timer: ReturnType<typeof setInterval> | null = null
   private livePath = join(process.cwd(), 'data', 'msl_live.json')
   private path = join(process.cwd(), 'data', 'msl_custom.json')
+  private seeded = new Set<string>()
 
   async start(ctx: KernelContext): Promise<void> {
     this.ctx = ctx
     installBuiltinResolver(this)
     try {
-      const raw = JSON.parse(readFileSync(this.path, 'utf8')) as { indicators?: CustomIndicatorSpec[]; chartTypes?: CustomChartTypeSpec[]; drawingTools?: CustomDrawingToolSpec[] }
+      const raw = JSON.parse(readFileSync(this.path, 'utf8')) as { indicators?: CustomIndicatorSpec[]; chartTypes?: CustomChartTypeSpec[]; drawingTools?: CustomDrawingToolSpec[]; seeded?: string[] }
+      for (const id of raw.seeded ?? []) if (typeof id === 'string') this.seeded.add(id)
       for (const s of raw.drawingTools ?? []) if (s && typeof s.id === 'string' && typeof s.script === 'string') this.tools.set(s.id, s)
       for (const s of raw.chartTypes ?? []) if (s && typeof s.id === 'string' && typeof s.script === 'string') this.charts.set(s.id, s)
       for (const s of raw.indicators ?? []) {
@@ -186,6 +189,7 @@ export class MslCustomService {
         try { this.items.set(s.id, s); this.register(s) } catch { /* a script that no longer parses is kept but not offered */ }
       }
     } catch { /* first run */ }
+    this.seedStarters()
     try {
       const rd = JSON.parse(readFileSync(this.drawingsPath, 'utf8')) as Record<string, unknown[]>
       for (const [a, d] of Object.entries(rd)) if (Array.isArray(d)) this.drawings.set(a, d)
@@ -201,10 +205,23 @@ export class MslCustomService {
 
   stop(): void { if (this.timer) clearInterval(this.timer); this.saveLive() }
 
+  /** add each starter indicator once; one the user deleted (or edited) is never put back */
+  private seedStarters(): void {
+    let added = false
+    for (const st of STARTER_INDICATORS) {
+      if (this.seeded.has(st.id)) continue
+      this.seeded.add(st.id)
+      added = true
+      if (this.items.has(st.id)) continue
+      try { const spec: CustomIndicatorSpec = { id: st.id, name: st.name, script: st.script, updatedAt: Date.now() }; this.register(spec); this.items.set(st.id, spec) } catch { /* not offered */ }
+    }
+    if (added) this.persist()
+  }
+
   private persist(): void {
     try {
       mkdirSync(join(process.cwd(), 'data'), { recursive: true })
-      writeFileSync(this.path, JSON.stringify({ indicators: [...this.items.values()], chartTypes: [...this.charts.values()], drawingTools: [...this.tools.values()] }, null, 2))
+      writeFileSync(this.path, JSON.stringify({ indicators: [...this.items.values()], chartTypes: [...this.charts.values()], drawingTools: [...this.tools.values()], seeded: [...this.seeded] }, null, 2))
     } catch { /* never break the kernel */ }
   }
 
