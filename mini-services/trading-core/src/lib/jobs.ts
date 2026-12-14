@@ -83,7 +83,7 @@ let seq = 0
 export const JOB_PATHS = new Set<string>([
   '/backtest', '/optimize', '/walkforward', '/asset_sweep', '/cfd_backtest', '/lab_backtest',
   '/meta_strategy_backtest', '/meta_strategy_backtest_walkforward', '/meta_strategy_backtest_crossasset', '/meta_strategy_test_script',
-  '/msl_replay', '/research_gate', '/vsk_montecarlo', '/tsk_montecarlo', '/binance/replay', '/binance/lead_report',
+  '/msl_replay', '/replay_run', '/research_gate', '/vsk_montecarlo', '/tsk_montecarlo', '/binance/replay', '/binance/lead_report',
   // scans / research / AI routes that loop over many pairs or call a model: same job treatment, so none of them can 524
   '/msl_scan', '/lab_test_script', '/lab_learn', '/lab_relearn', '/story_study', '/chess_research', '/dao_research', '/plan_research', '/pv_scan', '/regime_scan', '/smc_scan', '/ai_vet',
 ])
