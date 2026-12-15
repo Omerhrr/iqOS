@@ -98,3 +98,37 @@ describe('copy trading service', () => {
     f.master.stop(true); f.follower.stop(true)
   })
 })
+
+describe('balance reconcile', () => {
+  it('switches a follower back to its setting when its sidecar reports the other balance', async () => {
+    process.env.COPYTRADE_PATH = `/tmp/ct-rec-${Date.now()}.json`
+    let mode = 'PRACTICE'; const switches: string[] = []
+    const follower = Bun.serve({ port: 0, fetch: async (req) => {
+      const u = new URL(req.url)
+      if (u.pathname === '/connect') return Response.json({ ok: true, connected: true })
+      if (u.pathname === '/health') return Response.json({ ok: true, connected: true })
+      if (u.pathname === '/balance') return Response.json({ ok: true, amount: 50, mode })
+      if (u.pathname === '/balance_mode') { const b: any = await req.json(); mode = b.mode; switches.push(b.mode); return Response.json({ ok: true, balance_mode: mode }) }
+      return Response.json({ ok: false }, { status: 404 })
+    } })
+    const spawnedIds: string[] = []
+    const master = Bun.serve({ port: 0, fetch: async (req) => {
+      const u = new URL(req.url)
+      if (u.pathname === '/follower_spawn') { const b: any = await req.json(); spawnedIds.push(b.id); return Response.json({ ok: true, id: b.id, port: follower.port }) }
+      if (u.pathname === '/followers') return Response.json({ ok: true, followers: spawnedIds.map((id) => ({ id, port: follower.port, run: true, alive: true })) })
+      return Response.json({ ok: true })
+    } })
+    const { ctx } = mkCtx(master.port)
+    const svc = new CopyTradeService(); svc.start(ctx)
+    const added = await svc.add({ label: 'R', email: 'r@example.com', password: 'pw-123', balanceMode: 'REAL' })
+    expect(added.ok).toBe(true)
+    const id = added.follower!.id
+    // right after adding, the sidecar reports PRACTICE although the setting is REAL
+    ;(svc as any).followers.find((x: any) => x.id === id).balanceMode = 'REAL'
+    await svc.status()
+    await new Promise((r) => setTimeout(r, 300))
+    expect(switches).toEqual(['REAL'])
+    expect(mode).toBe('REAL')
+    follower.stop(true); master.stop(true)
+  })
+})

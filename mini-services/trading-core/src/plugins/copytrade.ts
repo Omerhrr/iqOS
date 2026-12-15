@@ -192,6 +192,8 @@ export class CopyTradeService {
     f.balanceMode = m
     this.save()
     this.statusCache.delete(id)
+    this.balanceCache.delete(id)   // the panel read the OLD mode from this cache for up to 30 s after a switch
+    this.reconcileTries.delete(id)
     return { ok: true }
   }
 
@@ -237,6 +239,22 @@ export class CopyTradeService {
   }
 
   private balanceCache = new Map<string, { at: number; balance?: number; mode?: string }>()
+
+  /** the follower's own sidecar can come back on another balance than the one set here (respawn, restart, an older saved session):
+   *  when it reports a different mode than the setting, switch it back (at most 3 tries, one per minute) instead of showing a lie */
+  private reconcileTries = new Map<string, { at: number; n: number }>()
+  private reconcile(f: Follower, actual?: string): void {
+    const a = String(actual ?? '').toUpperCase()
+    if (a !== 'REAL' && a !== 'PRACTICE') return
+    if (a === f.balanceMode) { this.reconcileTries.delete(f.id); return }
+    const t = this.reconcileTries.get(f.id) ?? { at: 0, n: 0 }
+    if (t.n >= 3 || Date.now() - t.at < 60_000) return
+    this.reconcileTries.set(f.id, { at: Date.now(), n: t.n + 1 })
+    this.ctx.log('copytrade', `${f.label}: account is on ${a} but it is set to ${f.balanceMode} - switching it back (try ${t.n + 1}/3)`)
+    void this.followerCall(f, '/balance_mode', { mode: f.balanceMode }, 90_000)
+      .then(() => { this.balanceCache.delete(f.id); this.statusCache.delete(f.id) })
+      .catch((e) => this.ctx.log('copytrade', `${f.label}: could not switch to ${f.balanceMode}: ${(e as Error).message}`))
+  }
   private async statusOf(f: Follower): Promise<FollowerStatus> {
     const hit = this.statusCache.get(f.id)
     if (hit && Date.now() - hit.at < 8000) return hit.v
@@ -254,6 +272,7 @@ export class CopyTradeService {
             this.balanceCache.set(f.id, bc)
           }
           v.balance = bc.balance; v.mode = bc.mode
+          this.reconcile(f, bc.mode)
         }
       }
     } catch { /* unreachable */ }
