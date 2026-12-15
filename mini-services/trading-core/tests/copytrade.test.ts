@@ -63,7 +63,7 @@ describe('copy trading service', () => {
     svc.mirror({ body, masterOrderId: '3', asset: 'EURUSD' })
     await Bun.sleep(300)
     expect(f.trades.length).toBe(1)
-    expect(f.trades[0]).toMatchObject({ asset: 'EURUSD', amount: 5, direction: 'call', expiry_minutes: 1, mode: 'binary-option' })
+    expect(f.trades[0]).toMatchObject({ asset: 'EURUSD', amount: 5, direction: 'call', expiry_minutes: 1, mode: 'binary-option', balance_mode: 'REAL' })
 
     f.setFail(true)
     svc.mirror({ body, masterOrderId: '4', asset: 'EURUSD' })

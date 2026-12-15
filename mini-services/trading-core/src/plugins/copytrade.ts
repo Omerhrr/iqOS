@@ -280,7 +280,7 @@ export class CopyTradeService {
     const row: CopyLogRow = { ts: Math.floor(t0 / 1000), masterOrderId: order.masterOrderId, asset: order.asset, direction: String(order.body.direction ?? ''), followerId: f.id, label: f.label, ok: false, amount, ms: 0 }
     try {
       if (!(amount >= MIN_STAKE)) { row.error = `stake ${amount} is below the broker minimum ${MIN_STAKE}`; return }
-      const r = (await this.followerCall(f, '/trade', { ...order.body, amount }, 45_000)) as { ok?: boolean; order_id?: number | string; error?: string }
+      const r = (await this.followerCall(f, '/trade', { ...order.body, amount, balance_mode: f.balanceMode }, 45_000)) as { ok?: boolean; order_id?: number | string; error?: string }
       if (r.ok === false || r.order_id === undefined || r.order_id === null) row.error = String(r.error ?? 'the broker did not confirm the order (check the follower account\'s trades before assuming it did not land)')
       else { row.ok = true; row.orderId = r.order_id }
     } catch (e) {

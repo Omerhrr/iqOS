@@ -897,6 +897,20 @@ def _save_session(email, balance_mode="PRACTICE"):
         print(f"[sidecar] session save failed: {exc}")
 
 
+def _persist_balance_mode(mode):
+    """Remember a balance switch made after login (POST /balance_mode): the saved session is what a respawn / restart resumes
+    with, and it used to keep the mode from /connect - a follower switched to REAL went back to PRACTICE on the next respawn."""
+    try:
+        with open(SESSION_FILE) as f:
+            saved = json.load(f)
+        saved["balance_mode"] = str(mode or "PRACTICE").upper()
+        with open(SESSION_FILE, "w") as f:
+            json.dump(saved, f)
+        os.chmod(SESSION_FILE, 0o600)
+    except Exception as exc:  # noqa: BLE001
+        print(f"[sidecar] could not persist balance mode: {exc}")
+
+
 # THE BOOT-RESUME HANG GUARD: the lib's connect() contains
 # `while global_value.balance_id == None: pass` - an UNBOUNDED busy-wait
 # with NO timeout. If IQ never pushes the balance after the saved ssid is
@@ -2272,6 +2286,7 @@ class Handler(BaseHTTPRequestHandler):
                         amount = _client.get_balance()
                     except Exception:  # noqa: BLE001
                         amount = None
+                _persist_balance_mode(mode)
                 if mode == "REAL":
                     print("[sidecar] WARNING: session switched to REAL balance")
                 else:
@@ -2435,6 +2450,28 @@ class Handler(BaseHTTPRequestHandler):
                     _last_buy_timing.clear()  # only a turbo/binary buyv3 fills it - never report a previous order's timing
                     if amount <= 0 or not asset:
                         return self._send(_err("asset and positive amount required"), 400)
+
+                    # an order may name the balance it must trade on (copy trading sends the follower's own setting): make sure the
+                    # session really is on it BEFORE buying - a cheap read when it already is, a switch (slow) only when it is not.
+                    # A follower that silently sat on PRACTICE kept copying with practice money after being set to REAL.
+                    want_bal = str(body.get("balance_mode") or "").upper()
+                    if want_bal in ("PRACTICE", "REAL"):
+                        try:
+                            cur_bal = str(_client.get_balance_mode() or "").upper()
+                        except Exception:  # noqa: BLE001
+                            cur_bal = ""
+                        if cur_bal != want_bal:
+                            print(f"[sidecar] trade wants balance {want_bal} but the session is on {cur_bal or 'unknown'} - switching first")
+                            try:
+                                _client.change_balance(want_bal)
+                                _persist_balance_mode(want_bal)
+                            except Exception as exc:  # noqa: BLE001
+                                return self._send(_err(f"could not switch to the {want_bal} balance before trading: {exc}"), 502)
+                            try:
+                                if str(_client.get_balance_mode() or "").upper() != want_bal:
+                                    return self._send(_err(f"the session is still not on the {want_bal} balance - order NOT placed"), 502)
+                            except Exception:  # noqa: BLE001
+                                pass
 
                     # ---- options family ----
                     if mode in ("turbo", "binary", "blitz", "digital", "digital-option", "binary-option", "turbo-option", "blitz-option"):
