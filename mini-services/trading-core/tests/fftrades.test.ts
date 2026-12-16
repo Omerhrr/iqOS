@@ -115,3 +115,16 @@ describe('Forex Factory poller', () => {
     expect(st.fresh).toBe(false)
   })
 })
+
+describe('one-trader signal + claim', () => {
+  it('lastOpen returns the newest open after the claim line, not older, not closes', () => {
+    const st = new FfStore(); st.add(parseFfTrades(html), NOW)
+    const a = st.lastOpen('XAUUSD', 900, NOW)
+    expect(a).toMatchObject({ ts: 1797443218, pos: 'long', trader: 'sina.keshawa', price: 3627.481 })
+    // a close (kleybenny at ...3108) is never a signal; anything up to a claim is invisible
+    expect(st.lastOpen('XAUUSD', 900, NOW, 1797443100)?.ts).toBe(1797443218) // claim older than the newest open: still visible
+    expect(st.lastOpen('XAUUSD', 900, NOW, 1797443218)).toBeNull() // claim at/after it: spent
+    expect(st.lastOpen('XAUUSD', 900, NOW, 1797443300)).toBeNull()
+    expect(st.lastOpen('XAUUSD', 60, NOW)).toBeNull()
+  })
+})

@@ -6865,16 +6865,19 @@ function otcMethod(name: string, args: MslValue[], ctx: EvalEnv): MslValue {
 // ---------------- ff.* : what Forex Factory's public "Trades" feed traders just OPENED (LIVE ONLY) ----------------
 // ff.dir(mins [, minTraders [, minShare [, "SYM"]]]) = +1 / -1 / 0: which way the distinct traders who OPENED in the last `mins` minutes lean (needs minTraders openers, default 2, and the winning side
 // to hold minShare of them, default 0.7). ff.longs(mins [, "SYM"]) / shorts / opens / net (longs - shorts) / traders / closedLong / closedShort count DISTINCT TRADERS, never lots: the feed has no size.
+// ONE-TRADER SIGNAL: ff.signal(mins [, "SYM"]) = +1 / -1 / 0, the direction of the NEWEST open on the pair in the last `mins` minutes (one trader is enough); ff.signalPrice(mins) = the price that trader got in
+// (0 = none); ff.signalAge(mins) = seconds since it; ff.claim(holdMins) = spend it: every Forex Factory event on the pair up to now + holdMins is ignored, so nothing re-triggers while the trade runs (only a saved strategy running for real claims).
 // ff.ok() = the feed was fetched in the last 3 minutes. ff.age() = seconds since that fetch. ff.since(["SYM"]) = seconds since the newest event on the pair (999999 = none seen).
 // The pair defaults to the evaluated asset (any broker spelling of gold, "XAUUSD", "Gold/USD", "Xauusdc", is ONE symbol). A stale or blocked feed makes every count 0 and dir 0, so a script never trades on old data.
 // Live only: a backtest / replay has no recorded feed, so it errors instead of inventing a number. OTC pairs are synthetic and have no Forex Factory feed.
-export interface FfReader { ok: () => boolean; ageSec: () => number; summary: (sym: string, windowSec: number) => FfSummary; sinceSec: (sym: string) => number }
+export interface FfReader { ok: () => boolean; ageSec: () => number; summary: (sym: string, windowSec: number) => FfSummary; sinceSec: (sym: string) => number; /** newest unclaimed open on the pair (one trader is enough) */ signal: (sym: string, windowSec: number) => { dir: 1 | -1; price: number | null; ts: number; nowSec: number } | null; /** ignore every Forex Factory event on the pair up to now + holdSec (the signal is spent and nothing new counts while the trade runs) */ claim: (sym: string, holdSec: number) => void }
 let ffReader: FfReader | null = null
 export function setFfReader(r: FfReader | null): void { ffReader = r }
 const FF_COUNTS = new Set(['longs', 'shorts', 'opens', 'net', 'traders', 'closedLong', 'closedShort'])
+const FF_SIGNAL = new Set(['signal', 'signalPrice', 'signalAge', 'claim'])
 function ffMethod(name: string, args: MslValue[], ctx: EvalEnv): MslValue {
-  const USE = 'use ok/age/since/dir/longs/shorts/opens/net/traders/closedLong/closedShort'
-  if (!(FF_COUNTS.has(name) || name === 'dir' || name === 'ok' || name === 'age' || name === 'since')) throw new MslRuntimeError(`unknown ff method "ff.${name}(...)" - ${USE}`)
+  const USE = 'use ok/age/since/dir/longs/shorts/opens/net/traders/closedLong/closedShort/signal/signalPrice/signalAge/claim'
+  if (!(FF_COUNTS.has(name) || FF_SIGNAL.has(name) || name === 'dir' || name === 'ok' || name === 'age' || name === 'since')) throw new MslRuntimeError(`unknown ff method "ff.${name}(...)" - ${USE}`)
   if (inMslBacktest()) throw new MslRuntimeError(`ff.${name}() is live-only: the Forex Factory feed is not recorded for replay, so it never runs in a backtest (the signal log at /ff_eval measures it forward instead)`)
   const r = ffReader
   if (!r) throw new MslRuntimeError('ff.*() has no Forex Factory feed here: the feed service is off or has not started')
@@ -6892,6 +6895,18 @@ function ffMethod(name: string, args: MslValue[], ctx: EvalEnv): MslValue {
   const mins = nums.length ? nums[0] : 3
   if (!Number.isFinite(mins) || mins <= 0 || mins > 180) throw new MslRuntimeError(`ff.${name}(mins): mins must be between 0 and 180`)
   const sym = ffCanonical(asset)
+  if (FF_SIGNAL.has(name)) {
+    if (name === 'claim') {
+      // spends the current signal and mutes the pair's Forex Factory events until now + mins. Only a SAVED strategy running for real may do it - a Test-button preview must not eat a live signal.
+      if (!String(ctx.stateKeyPrefix ?? '').startsWith('meta:')) return false
+      r.claim(sym, Math.round(mins * 60))
+      return true
+    }
+    const sg = r.ok() ? r.signal(sym, Math.round(mins * 60)) : null
+    if (name === 'signal') return sg ? sg.dir : 0
+    if (name === 'signalPrice') return sg && sg.price ? sg.price : 0
+    return sg ? Math.max(0, sg.nowSec - sg.ts) : 999999
+  }
   const sm = r.ok() ? r.summary(sym, Math.round(mins * 60)) : { sym, windowSec: Math.round(mins * 60), opens: 0, longs: 0, shorts: 0, net: 0, traders: 0, closedLong: 0, closedShort: 0, lastTs: 0 }
   if (name === 'dir') return r.ok() ? ffDirection(sm, nums.length > 1 ? nums[1] : 2, nums.length > 2 ? nums[2] : 0.7) : 0
   return sm[name as 'longs' | 'shorts' | 'opens' | 'net' | 'traders' | 'closedLong' | 'closedShort']

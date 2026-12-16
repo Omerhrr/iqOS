@@ -104,6 +104,17 @@ export class FfStore {
     }
     return { sym: canon, windowSec, opens: L.size + S.size, longs: L.size, shorts: S.size, net: L.size - S.size, traders: all.size, closedLong: cl.size, closedShort: cs.size, lastTs }
   }
+  /** the NEWEST open (incl. scale-in) on `sym` inside the window whose time is after `afterTs` (events up to a claim are invisible). One trader is enough. */
+  lastOpen(sym: string, windowSec: number, nowSec: number, afterTs = 0): FfTrade | null {
+    const canon = ffCanonical(sym)
+    const from = Math.max(nowSec - windowSec, afterTs)
+    let best: FfTrade | null = null
+    for (const t of this.rows.values()) {
+      if (t.sym !== canon || t.action !== 'open' || t.ts <= from || t.ts > nowSec + 60) continue
+      if (!best || t.ts > best.ts) best = t
+    }
+    return best
+  }
   symbols(windowSec: number, nowSec: number): string[] { const s = new Set<string>(); for (const t of this.rows.values()) if (t.ts >= nowSec - windowSec && t.sym) s.add(t.sym); return [...s].sort() }
 }
 

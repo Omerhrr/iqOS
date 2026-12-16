@@ -2,7 +2,7 @@
 // Trade Feed table (analytics/fftrades.ts), keeps a rolling 6 h store, serves it to MSL as `ff.*` and writes a LOG-ONLY signal record for the watched pairs (gold by default)
 // so the idea can be measured forward before anything trades on it (GET /ff_eval). Polite by design: one request a minute with jitter, a back-off on any error, and a
 // hard stop of 30 minutes if the site answers with a block / challenge page - it never tries to get around one.
-import { appendFileSync, existsSync, mkdirSync, readFileSync, renameSync, statSync } from 'node:fs'
+import { appendFileSync, existsSync, mkdirSync, readFileSync, renameSync, statSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import type { KernelContext, Plugin } from '../kernel'
 import { FfStore, ffCanonical, ffDirection, parseFfTrades, type FfSummary } from '../analytics/fftrades'
@@ -12,6 +12,7 @@ import type { MarketDataService } from './market-data'
 const URL_TRADES = 'https://www.forexfactory.com/trades'
 const DIR = join(process.cwd(), 'data')
 const LOG_PATH = join(DIR, 'ff_signal_log.jsonl')
+const CLAIMS_PATH = join(DIR, 'ff_claims.json')
 const FRESH_SEC = 180
 const LOG_MAX_BYTES = 3_000_000
 
@@ -30,21 +31,41 @@ export class FfTradesService {
   private lastError = ''
   private lastRows = 0
   private lastSig = new Map<string, string>()
+  private claims = new Map<string, number>() // canonical symbol -> epoch s: every event up to then is ignored (a spent signal / a trade still running)
   config: FfConfig = { enabled: process.env.FF_TRADES !== 'off', intervalSec: 60, watch: ['XAUUSD'], windowMin: 3, minTraders: 2, minShare: 0.7 }
 
   async start(ctx: KernelContext): Promise<void> {
     this.ctx = ctx
     try { this.market = ctx.use<MarketDataService>('market') } catch { this.market = null }
+    try {
+      if (existsSync(CLAIMS_PATH)) for (const [k, v] of Object.entries(JSON.parse(readFileSync(CLAIMS_PATH, 'utf8')) as Record<string, number>)) if (Number.isFinite(v)) this.claims.set(k, v)
+    } catch { /* start with no claims */ }
     setFfReader({
       ok: () => this.fresh(),
       ageSec: () => (this.lastOkMs ? Math.round((Date.now() - this.lastOkMs) / 1000) : 999999),
       summary: (sym, w) => this.store.summary(sym, w, Math.floor(Date.now() / 1000)),
+      signal: (sym, w) => this.signal(sym, w),
+      claim: (sym, hold) => this.claim(sym, hold),
       sinceSec: (sym) => { const s = this.store.summary(sym, 6 * 3600, Math.floor(Date.now() / 1000)); return s.lastTs ? Math.max(0, Math.floor(Date.now() / 1000) - s.lastTs) : 999999 },
     })
     if (this.config.enabled) this.schedule(5_000)
     ctx.log('fftrades', this.config.enabled ? 'Forex Factory trades feed online (1 request/min, log-only watch: ' + this.config.watch.join(',') + ')' : 'Forex Factory trades feed OFF (FF_TRADES=off)')
   }
   stop(): void { if (this.timer) clearTimeout(this.timer); this.timer = null; setFfReader(null) }
+
+  /** the newest open on `sym` that has not been spent, as the `ff.signal*` reads see it */
+  signal(sym: string, windowSec: number): { dir: 1 | -1; price: number | null; ts: number; nowSec: number } | null {
+    const nowSec = Math.floor(Date.now() / 1000)
+    const t = this.store.lastOpen(sym, windowSec, nowSec, this.claims.get(ffCanonical(sym)) ?? 0)
+    return t ? { dir: t.pos === 'long' ? 1 : -1, price: t.price, ts: t.ts, nowSec } : null
+  }
+
+  /** spend the signal: ignore every event on `sym` up to now + holdSec */
+  claim(sym: string, holdSec: number): void {
+    const canon = ffCanonical(sym)
+    this.claims.set(canon, Math.floor(Date.now() / 1000) + Math.max(0, Math.round(holdSec)))
+    try { mkdirSync(DIR, { recursive: true }); writeFileSync(CLAIMS_PATH, JSON.stringify(Object.fromEntries(this.claims))) } catch { /* in-memory only */ }
+  }
 
   private fresh(): boolean { return this.lastOkMs > 0 && Date.now() - this.lastOkMs <= FRESH_SEC * 1000 }
 
