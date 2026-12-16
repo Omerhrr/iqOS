@@ -5904,7 +5904,11 @@ export interface MetaTraderRuntime {
   halted: boolean
 }
 
+/** pairs a trader may trade right now (after feed family / regime filter / watchlist / pool mode) and how many it checks per tick */
+export interface TraderPoolInfo { size: number; batch: number; mode: string }
+
 export interface MetaTraderStatus {
+  pool?: TraderPoolInfo
   enabled: boolean
   mode: OsMode
   active: boolean
@@ -5986,6 +5990,7 @@ export interface OmniTraderRuntime {
 }
 
 export interface OmniTraderStatus {
+  pool?: TraderPoolInfo
   enabled: boolean
   mode: OsMode
   active: boolean
@@ -5998,6 +6003,7 @@ export interface OsModeStatus {
   ts: number
   reason: string
   autotrader: {
+    pool?: TraderPoolInfo
     config: AutoTraderConfig
     trades: number
     wins: number

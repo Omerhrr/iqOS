@@ -2660,6 +2660,15 @@ export class ModeService {
     }
   }
 
+  poolInfo(): { size: number; batch: number; mode: string } {
+    const mode = this.config.poolMode ?? 'all'
+    const batch = Math.min(300, Math.max(10, Math.round(this.config.scanBatch ?? ModeService.MAX_TICK_CANDIDATES)))
+    try {
+      const open = this.ctx.use<MarketDataService>('market').assets.filter((a) => a.open).map((a) => a.ticker)
+      return { size: this.candidatePool(open).length, batch, mode }
+    } catch { return { size: 0, batch, mode } }
+  }
+
   private metaMemberPrevVotes = new Set<string>()
   private metaMemberCurVotes = new Set<string>()
 
@@ -4061,6 +4070,8 @@ export class ModeService {
       lastAction?: string
       lastRejection?: string
       active: boolean
+      /** pairs this trader may trade right now (after feed family / regime filter / watchlist / pool mode) and how many it checks per tick */
+      pool: { size: number; batch: number; mode: string }
       /** Edge-memory state for the ACTIVE signal source - what the operator
        * needs to answer "why isn't it trading / what is it waiting for": the
        * held (already-true) edges it is refusing to act on, each with when the
@@ -4098,6 +4109,7 @@ export class ModeService {
         lastAction: this.rt.lastAction,
         lastRejection: this.rt.lastRejection,
         active: this.mode === 'auto' && this.config.enabled,
+        pool: this.poolInfo(),
         edges: {
           source: this.config.signalSource,
           cold: isSweepSource && sweepDesc.cold,

@@ -599,7 +599,20 @@ export class MetaTraderService {
     this.ctx.log('meta-trader', 'stats cleared - starting fresh')
   }
 
-  status(): { enabled: boolean; mode: OsMode; active: boolean; config: MetaTraderConfig; runtime: MetaTraderRuntime; sources: readonly MetaTraderSource[] } {
+  /** how many pairs this trader may trade right now (after watchlist / feed family / regime filter / pool mode) and how many it checks per tick */
+  poolInfo(): { size: number; batch: number; mode: string } {
+    const mode = this.config.poolMode ?? 'all'
+    try {
+      const tickers = this.market.listAssets().filter((a) => a.open && inMarketScope(this.config.marketScope, a) && this.regimeOk(a.ticker)).map((a) => a.ticker)
+      const configured = this.config.assets?.length ? this.config.assets.filter((a) => tickers.includes(a)) : undefined
+      let ordered = configured ?? [...LIQUID_CANDIDATES.filter((a) => tickers.includes(a)), ...tickers.filter((a) => !LIQUID_CANDIDATES.includes(a))]
+      if (this.subMinuteScan()) ordered = ordered.slice(0, SUB_MINUTE_CAP)
+      const size = mode === 'setups' ? this.setupPool(ordered).length : mode === 'best' ? this.bestPool().length : ordered.length
+      return { size, batch: this.scanBatch(), mode }
+    } catch { return { size: 0, batch: this.scanBatch(), mode } }
+  }
+
+  status(): { enabled: boolean; mode: OsMode; active: boolean; config: MetaTraderConfig; runtime: MetaTraderRuntime; sources: readonly MetaTraderSource[]; pool: { size: number; batch: number; mode: string } } {
     let mode: OsMode = 'human'
     try {
       mode = this.ctx.use<{ status(): { mode: OsMode } }>('mode').status().mode
@@ -613,6 +626,7 @@ export class MetaTraderService {
       config: this.config,
       runtime: this.rt,
       sources: META_TRADER_SOURCES,
+      pool: this.poolInfo(),
     }
   }
 

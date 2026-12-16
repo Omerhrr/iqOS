@@ -341,6 +341,7 @@ export default function AutopilotPanel({ bots, assets, strategies, modeStatus, m
         open={atOpen}
         onOpenChange={setAtOpen}
         config={modeStatus?.autotrader.config ?? DEFAULT_AUTOTRADER_UI}
+        pool={modeStatus?.autotrader.pool}
         assets={assets}
         strategies={strategies}
         onSave={async (cfg) => {
@@ -385,6 +386,7 @@ export default function AutopilotPanel({ bots, assets, strategies, modeStatus, m
         open={mtOpen}
         onOpenChange={setMtOpen}
         config={metaTraderStatus?.config ?? DEFAULT_META_TRADER_UI}
+        pool={metaTraderStatus?.pool}
         sources={metaTraderStatus?.sources ?? []}
         onSave={async (cfg) => {
           await osPost<{ ok: boolean }>('/meta_trader_config', cfg)
@@ -418,6 +420,7 @@ export default function AutopilotPanel({ bots, assets, strategies, modeStatus, m
         open={otOpen}
         onOpenChange={setOtOpen}
         config={omniTraderStatus?.config ?? DEFAULT_OMNI_TRADER_UI}
+        pool={omniTraderStatus?.pool}
         onSave={async (cfg) => {
           await osPost<{ ok: boolean }>('/omni_trader_config', cfg)
           refreshOmniTrader()
@@ -1759,7 +1762,8 @@ function ExpiryMinutes({ value, onChange }: { value: number | null | undefined; 
 
 /** Small tab strip used inside the three trader config dialogs so a long form is split by topic instead of one scroll. */
 /** HOW THIS TRADER FINDS PAIRS - the same three modes Meta Trader uses: every open pair in rotating windows, only pairs the Trading Plan scan rates favourable, or the Signal tab's Best Pairs board. */
-function PairFinding({ d, p, defaultBatch, showGuard }: {
+function PairFinding({ d, p, defaultBatch, showGuard, pool }: {
+  pool?: { size: number; batch: number; mode: string }
   d: { poolMode?: 'all' | 'setups' | 'best'; scanBatch?: number; setupScanSec?: number; setupMinQuality?: number; correlationGuard?: boolean; regimeFilter?: ('up' | 'down' | 'range' | 'reverse')[]; regimeTf?: string }
   p: (patch: { poolMode?: 'all' | 'setups' | 'best'; scanBatch?: number; setupScanSec?: number; setupMinQuality?: number; correlationGuard?: boolean; regimeFilter?: ('up' | 'down' | 'range' | 'reverse')[]; regimeTf?: string }) => void
   defaultBatch: number
@@ -1779,6 +1783,11 @@ function PairFinding({ d, p, defaultBatch, showGuard }: {
         value={mode}
         onChange={(v) => p({ poolMode: v as 'all' | 'setups' | 'best' })}
       />
+      {pool && (
+        <p className="font-mono text-[10px] text-cyan-300" title="from the saved settings: pairs this trader may trade right now, and how many it checks each tick">
+          pool: {pool.size} pair{pool.size === 1 ? '' : 's'} · batch {pool.batch} · {pool.size <= pool.batch ? 'the whole pool is checked every tick' : `${Math.ceil(pool.size / pool.batch)} ticks to cover it`}
+        </p>
+      )}
       <p className="text-[8px] leading-relaxed text-[#3d4c66]">
         {mode === 'all'
           ? 'every open pair (inside the feed family / watchlist), visited in shuffled windows so each one gets looked at over successive ticks.'
@@ -2138,7 +2147,9 @@ function AutoTraderDialog({
   assets,
   strategies,
   onSave,
+  pool,
 }: {
+  pool?: { size: number; batch: number; mode: string }
   open: boolean
   onOpenChange: (o: boolean) => void
   config: AutoTraderConfig
@@ -2640,7 +2651,7 @@ function AutoTraderDialog({
             </p>
           </div>
 
-          <PairFinding d={d} p={p} defaultBatch={40} showGuard={false} />
+          <PairFinding d={d} p={p} defaultBatch={40} showGuard={false} pool={pool} />
             </>
           )}
           {tab === 'trade' && (
@@ -3091,7 +3102,9 @@ function MetaTraderDialog({
   config,
   sources,
   onSave,
+  pool,
 }: {
+  pool?: { size: number; batch: number; mode: string }
   open: boolean
   onOpenChange: (o: boolean) => void
   config: MetaTraderConfig
@@ -3286,7 +3299,7 @@ function MetaTraderDialog({
               these tickers instead - same override Omni Trader's own watchlist field already gives you.
             </p>
           </div>
-          <PairFinding d={d} p={p} defaultBatch={50} showGuard />
+          <PairFinding d={d} p={p} defaultBatch={50} showGuard pool={pool} />
             </>
           )}
           {tab === 'trade' && (
@@ -3508,7 +3521,9 @@ function OmniTraderDialog({
   onOpenChange,
   config,
   onSave,
+  pool,
 }: {
+  pool?: { size: number; batch: number; mode: string }
   open: boolean
   onOpenChange: (o: boolean) => void
   config: OmniTraderConfig
@@ -3674,7 +3689,7 @@ function OmniTraderDialog({
               below (default 24) since this engine's whole point is a tight poll loop.
             </p>
           </div>
-          <PairFinding d={d} p={p} defaultBatch={24} showGuard />
+          <PairFinding d={d} p={p} defaultBatch={24} showGuard pool={pool} />
             </>
           )}
           {tab === 'trade' && (
