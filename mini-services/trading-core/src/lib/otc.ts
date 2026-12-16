@@ -5,10 +5,37 @@
 // traded it and an "OTC only" trader skipped it. The sidecar already treats all of those as one family (live/iqair_sidecar.py _is_otc_ticker); this is the
 // same rule for the kernel.
 
-/** true for any OTC spelling of a ticker */
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
+import { join } from 'node:path'
+
+// Some broker OTC pairs carry NO "OTC" in their name at all (USDBDT, HBARUSD ...). Those cannot be told apart by spelling, so the operator keeps an explicit list
+// (data/otc_extra.json, edited through GET|POST /otc_extra). Every OTC test in the kernel goes through isOtcTicker below, so a listed ticker is OTC everywhere.
+const EXTRA_PATH = join(process.cwd(), 'data', 'otc_extra.json')
+const EXTRA_DEFAULTS = ['USDBDT', 'HBARUSD']
+const extraOtc = new Set<string>()
+try {
+  if (existsSync(EXTRA_PATH)) {
+    const raw = JSON.parse(readFileSync(EXTRA_PATH, 'utf8')) as { tickers?: unknown }
+    for (const t of Array.isArray(raw.tickers) ? raw.tickers : []) if (typeof t === 'string' && t.trim()) extraOtc.add(t.trim().toUpperCase())
+  } else for (const t of EXTRA_DEFAULTS) extraOtc.add(t)
+} catch { for (const t of EXTRA_DEFAULTS) extraOtc.add(t) }
+
+function saveExtra(): void {
+  try { mkdirSync(join(process.cwd(), 'data'), { recursive: true }); writeFileSync(EXTRA_PATH, JSON.stringify({ tickers: [...extraOtc].sort() }, null, 2)) } catch { /* in-memory only */ }
+}
+export function listExtraOtc(): string[] { return [...extraOtc].sort() }
+export function setExtraOtc(add: string[] = [], remove: string[] = []): string[] {
+  for (const t of add) { const u = String(t).trim().toUpperCase(); if (u) extraOtc.add(u) }
+  for (const t of remove) extraOtc.delete(String(t).trim().toUpperCase())
+  saveExtra()
+  return listExtraOtc()
+}
+
+/** true for any OTC spelling of a ticker, or a ticker on the operator's OTC list */
 export function isOtcTicker(ticker: string | null | undefined): boolean {
   const u = String(ticker ?? '').toUpperCase().trim()
   if (!u) return false
+  if (extraOtc.has(u)) return true
   return /OTC\)?$/.test(u) || /[-_ (]OTC[-_ )]/.test(u)
 }
 

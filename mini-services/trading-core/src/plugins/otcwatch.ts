@@ -80,6 +80,19 @@ export class OtcWatchService {
     return this.market.listAssets().filter((a) => a.open && (opts.includeReal || this.isOtc(a.ticker))).map((a) => this.read(a.ticker))
   }
 
+  /** Pairs whose NAME says real (no OTC in it, not on the operator list) but whose candles behave like the broker's generator (fingerprint verdict 'generator-like').
+   *  Evidence for the operator's OTC list (lib/otc.ts, GET /otc_extra), not proof: a quiet real pair can look odd. Read-only - nothing is added here. */
+  detectUnlabelled(): { asset: string; score: number; verdict: string; kurt: number | null; flatPct: number | null }[] {
+    const out: { asset: string; score: number; verdict: string; kurt: number | null; flatPct: number | null }[] = []
+    for (const a of this.market.listAssets()) {
+      if (!a.open || isOtcTicker(a.ticker)) continue
+      const fp = this.read(a.ticker).fingerprint as (OtcFingerprint & Record<string, number>) | null
+      if (!fp || fp.verdict !== 'generator-like') continue
+      out.push({ asset: a.ticker, score: fp.generatorScore, verdict: fp.verdict, kurt: Number.isFinite(fp.kurtosis) ? fp.kurtosis : null, flatPct: Number.isFinite(fp.flatPct) ? fp.flatPct : null })
+    }
+    return out.sort((x, y) => y.score - x.score)
+  }
+
   /** the jump gate: is `asset` an OTC pair with a recurring jump inside [startSec, startSec + durSec] (+ margin)? Never throws, never blocks on missing data. */
   check(asset: string, startSec: number, durSec: number): { block: boolean; reason?: string } {
     if (!this.config.gateEnabled || !this.isOtc(asset)) return { block: false }

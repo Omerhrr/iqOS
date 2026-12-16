@@ -160,7 +160,8 @@ import { computeOutcomeMemory } from './src/analytics/outcomememory'
 import { computePulseBars } from './src/analytics/pulsebars'
 import { JOB_PATHS, createJob, finishJob, getJob, jobSnapshot, enterJob, runningJobs, cancelJob, listJobs, type JobRecord } from './src/lib/jobs'
 import { computeExpirySurface } from './src/analytics/expirysurface'
-import { EXPIRY_ORACLE_MIN_CANDLES } from './src/analytics/nextexpiry'
+import { EXPIRY_ORACLE_MIN_CANDLES } from './src/analytics/nextexpiry'
+import { listExtraOtc, setExtraOtc } from './src/lib/otc'
 
 // LAB FEEDS: scripts that read ticks (tick.* / story.pm / story.of("ticks")) get the asset's archived ticks; scripts that read the fast chart (snr./fibs./zone./trend.) get its 5s candles. Both are
 // shown to each evaluated bar only up to that bar's close (analytics/mslbacktest.ts). Always reset first so a feed can never leak from one request into the next.
@@ -3194,6 +3195,23 @@ const httpServer = createServer(async (req, res) => {
         } catch (err) {
           return json(400, { ok: false, error: String(err instanceof Error ? err.message : err) })
         }
+      }
+      // GET|POST /otc_extra[?add=USDBDT,HBARUSD&remove=X] -> the list of OTC pairs whose name has no "OTC" in it (lib/otc.ts). Persisted in data/otc_extra.json.
+      // GET /otc_detect[?apply=1] -> open pairs with NO OTC in their name whose candles look like the generator (otcwatch fingerprint 'generator-like'). apply=1 adds them all to the OTC list. Heavy: fingerprints every open pair (cached 15 min).
+      if (path === '/otc_detect') {
+        try {
+          const found = kernel.context().use<OtcWatchService>('otcwatch').detectUnlabelled()
+          const applied = q.get('apply') === '1' && found.length ? setExtraOtc(found.map((f) => f.asset)) : undefined
+          return json(200, { ok: true, candidates: found, applied: applied ? true : false, list: listExtraOtc() })
+        } catch (err) {
+          return json(400, { ok: false, error: String(err instanceof Error ? err.message : err) })
+        }
+      }
+      if (path === '/otc_extra') {
+        const split = (k: string) => (q.get(k) ?? '').split(',').map((x) => x.trim()).filter(Boolean)
+        const add = split('add'), remove = split('remove')
+        const tickers = add.length || remove.length ? setExtraOtc(add, remove) : listExtraOtc()
+        return json(200, { ok: true, tickers })
       }
       if (path === '/otc_gate') {
         try {

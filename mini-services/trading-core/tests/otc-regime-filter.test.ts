@@ -69,3 +69,15 @@ describe('reversing', () => {
     expect(regimeAllows(r, 'X', { regimeFilter: ['up'] }, '1m')).toBe(false)
   })
 })
+
+import { setExtraOtc, listExtraOtc } from '../src/lib/otc'
+describe('operator OTC list', () => {
+  it('a listed ticker with no OTC in its name is OTC everywhere', () => {
+    expect(isOtcTicker('USDBDT')).toBe(true)
+    expect(inMarketScope('real', { ticker: 'HBARUSD' })).toBe(false)
+    expect(inMarketScope('real', { ticker: 'EURUSD' })).toBe(true)
+    setExtraOtc(['FOOBAR'], ['USDBDT'])
+    expect(isOtcTicker('foobar')).toBe(true); expect(isOtcTicker('USDBDT')).toBe(false)
+    setExtraOtc(['USDBDT'], ['FOOBAR']); expect(listExtraOtc()).toContain('USDBDT')
+  })
+})
