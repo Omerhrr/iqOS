@@ -796,6 +796,76 @@ put when ready and crt.dir("5m") == -1 and msnr.rejected() == -1
 confidence = 65
 `,
   },
+  {
+    id: 'meta:builtin-ff-gold-follow',
+    name: 'Builtin: Forex Factory signal -> close past its price (live only)',
+    script: `
+# Forex Factory SIGNAL -> wait for a candle to CLOSE in its favour -> trade. One trader is enough.
+#   1. SIGNAL  : ONLY the newest trade OPENED on Forex Factory's public feed for this pair, and only if it is no older than 'maxWaitMin' minutes (default 3). Older ones are never used. Its direction (buy / sell) and the PRICE it was opened at are noted.
+#   2. CONFIRM : we do not copy it. We wait for our own candle to CLOSE past that price: a BUY signal needs a closed candle ABOVE the signal price, a SELL signal a closed candle BELOW it
+#                ('marginPct' can ask for a little more distance, as a percent of the price, so one setting fits every pair). No close in its favour inside the wait window = the signal simply expires.
+#   3. TRADE   : the trade is called on that close, and the signal is SPENT (ff.claim): every Forex Factory event on this pair is ignored until the trade's expiry is over, so nothing
+#                re-triggers or flips us while it runs. The bot's own cooldown / max-open (keep max open = 1) then decide when we can go again.
+# Works on closed candles: run it in an Autopilot bot (live mode not needed) or the Meta Trader. Live only: ff.* has no history, so a backtest errors on purpose.
+# CAUTION: the signal price is the trader's BROKER price. IQ Option's quote can differ slightly (a few cents on gold), so a close that is only just past the price is a noisy test: use 'marginPct' (0.01 = 0.01% of the price, about 36 cents on gold at 3600).
+# A signal that a gate blocks (cooldown / payout floor) is still spent. A manual Evaluate of the saved strategy spends it too; the Test button does not.
+
+input maxWaitMin = 3 min 1 max 30 "Newest signal only: ignored once it is older than this many minutes"
+input marginPct = 0 min 0 max 2 "Close must be past the signal price by this many percent of the price"
+input expiryMin = 3 min 1 max 15 "Expiry (minutes); also how long new signals are ignored after a trade"
+
+let sig = ff.signal(maxWaitMin)
+let sp = ff.signalPrice(maxWaitMin)
+let c = px.close[-1]
+let buyNow = ff.ok() and sig == 1 and sp > 0 and c > sp * (1 + marginPct / 100)
+let sellNow = ff.ok() and sig == -1 and sp > 0 and c < sp * (1 - marginPct / 100)
+
+call when buyNow
+put when sellNow
+if buyNow or sellNow
+  ff.claim(expiryMin)
+end
+confidence = 70
+expiry = expiryMin
+`,
+  },
+  {
+    id: 'meta:builtin-ff-gold-live',
+    name: 'Builtin: Forex Factory flow + live candle (Omni / live bot)',
+    script: `
+# Forex Factory flow + LIVE candle confirmation (built for gold, works on any REAL pair Forex Factory shows).
+#   1. FLOW    : ff.dir() reads what the distinct traders who OPENED trades on Forex Factory's public Trades feed lean toward over the last 'ffMin' minutes
+#                (+1 buy / -1 sell / 0 unclear). The feed is fetched about once a minute and keeps a rolling history, so every look is at most a minute old.
+#   2. WATCH   : while the flow says buy (or sell) the script keeps watching the candle that is FORMING right now (live()).
+#   3. CONFIRM : it only calls the trade once that live candle has actually moved with the flow - body >= 'bodyAtr' x ATR in that direction, and (optional) the last
+#                'tickSec' seconds of real ticks net buying (selling). No follow-through, no trade.
+# LIVE ONLY: ff.*, live() and tick.* exist only live, so run it from the Omni Trader (it polls every ~2 s); a backtest / replay errors on purpose.
+# Forex Factory is retail flow with no size, so treat this as a filter to MEASURE, not as proof of an edge. The feed service logs what it would have said (GET /ff_eval).
+
+input ffMin = 5 min 1 max 30 "Forex Factory look-back (minutes)"
+input minTraders = 2 min 1 max 10 "Traders that must have opened a trade"
+input sharePct = 70 min 50 max 100 "% of those openers on one side"
+input bodyAtr = 0.35 min 0.05 max 3 "Live candle body must reach this many ATRs"
+input useTicks = 1 min 0 max 1 "1 = also require the last seconds of ticks to agree"
+input tickSec = 8 min 3 max 30 "Tick window (seconds)"
+input expiryMin = 3 min 1 max 15 "Expiry (minutes)"
+
+let flow = ff.dir(ffMin, minTraders, sharePct / 100)
+let atr = ind.atr(14)[-1]
+let bar = live()
+let body = bar.c - bar.o
+let tickUp = useTicks == 0 or tick.delta(tickSec) > 0
+let tickDn = useTicks == 0 or tick.delta(tickSec) < 0
+
+let buyNow = ff.ok() and flow == 1 and body >= bodyAtr * atr and tickUp
+let sellNow = ff.ok() and flow == -1 and (0 - body) >= bodyAtr * atr and tickDn
+
+call when buyNow
+put when sellNow
+confidence = clamp(60 + 5 * ff.opens(ffMin) + 10 * min(abs(body) / atr, 1), 0, 90)
+expiry = expiryMin
+`,
+  },
 ]
 
 /** Per direct follow-up ("SMC: FVG, SMC: CRT and so on are not on the

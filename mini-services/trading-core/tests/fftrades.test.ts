@@ -19,7 +19,7 @@ describe('Forex Factory trades parser', () => {
     expect(new Set(rows.map((r) => r.id)).size).toBe(40)
   })
   it('maps every spelling of gold / oil / indices to one symbol', () => {
-    for (const g of ['Gold/USD', 'Gold', 'Xauusdc', 'Xauusdb', 'Xauusd.vxc', 'Xauusd.sc', 'XAUUSD', 'xauusdx']) expect(ffCanonical(g)).toBe('XAUUSD')
+    for (const g of ['Gold/USD', 'Gold', 'Gold#', 'Xauusdc', 'Xauusdb', 'Xauusd.vxc', 'Xauusd.sc', 'XAUUSD', 'xauusdx']) expect(ffCanonical(g)).toBe('XAUUSD')
     for (const o of ['Oilcash', 'US /OIL', 'USOIL']) expect(ffCanonical(o)).toBe('USOIL')
     expect(ffCanonical('Us500')).toBe('US500')
     expect(ffCanonical('EUR/USD')).toBe('EURUSD')

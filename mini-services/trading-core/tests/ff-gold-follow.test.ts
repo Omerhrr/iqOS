@@ -25,6 +25,7 @@ describe('ff-gold-follow.msl', () => {
   it('buys when a candle closes ABOVE the signal price, and spends the signal', () => {
     reader(buy)
     const r = run(3601)
+    expect(r.expiryMin).toBe(3)
     expect(r.error).toBeUndefined()
     expect(r.direction).toBe('call')
     expect(r.expiryMin).toBe(3)
@@ -35,11 +36,14 @@ describe('ff-gold-follow.msl', () => {
     expect(run(3599).direction).toBe('none'); expect(run(3600).direction).toBe('none')
     expect(claims).toEqual([])
   })
-  it('sells on a close BELOW a sell signal; the margin asks for more distance', () => {
+  it('sells on a close BELOW a sell signal; the percent margin asks for more distance', () => {
     reader(sell)
     expect(run(3599).direction).toBe('put')
-    reader(sell); expect(run(3599.6, { margin: 1 }).direction).toBe('none')
-    reader(sell); expect(run(3598.5, { margin: 1 }).direction).toBe('put')
+    // 0.03% of 3600 = 1.08
+    reader(sell); expect(run(3599.2, { marginPct: 0.03 }).direction).toBe('none')
+    reader(sell); expect(run(3598.5, { marginPct: 0.03 }).direction).toBe('put')
+    reader(buy); expect(run(3600.9, { marginPct: 0.03 }).direction).toBe('none')
+    reader(buy); expect(run(3601.5, { marginPct: 0.03 }).direction).toBe('call')
   })
   it('does nothing with no signal, a stale feed, or a missing price', () => {
     reader(null); expect(run(3700).direction).toBe('none')
