@@ -1196,6 +1196,32 @@ _GROUP_FALLBACKS = {
 }
 
 
+_last_opt_rescan = 0.0
+
+
+def _rescan_option_ids(force=False):
+    """Re-read the turbo/binary/blitz init tables into the per-group maps. The maps are built once at connect, so an instrument that was closed/absent then (gold outside its hours) stays missing until this runs; _resolve_active_id skips its own rescan whenever the SAME ticker exists in the shared map (as a CFD/static entry), which is exactly gold's case."""
+    global _last_opt_rescan
+    if _client is None or (not force and time.time() - _last_opt_rescan < 20):
+        return
+    _last_opt_rescan = time.time()
+    try:
+        data = _client.get_all_init_v2()
+        for option in ("turbo", "binary", "blitz"):
+            for aid, active in ((data or {}).get(option, {}).get("actives", {}) or {}).items():
+                t = active.get("ticker") or str(active.get("name", "")).split(".")[-1]
+                try:
+                    aidi = int(aid)
+                except (TypeError, ValueError):
+                    continue
+                _asset_ids_by_group[option][t] = aidi
+                if option != "blitz":
+                    _asset_ids[t] = aidi
+        _reindex_norm()
+    except Exception:  # noqa: BLE001
+        pass
+
+
 def _resolve_active_id_for_group(ticker, group):
     """Group-aware variant of _resolve_active_id, for the /trade buy path
     ONLY - see the big comment on _asset_ids_by_group above for why this
@@ -1214,6 +1240,9 @@ def _resolve_active_id_for_group(ticker, group):
     # none of the groups has this ticker
     if not any(ticker in _asset_ids_by_group.get(g, {}) for g in groups_to_try):
         _resolve_active_id(ticker)
+    _have = lambda: any((ticker in _asset_ids_by_group.get(g, {})) or any(a in _asset_ids_by_group.get(g, {}) for a in _TICKER_ALTS.get(str(ticker or "").strip().upper(), ())) or (_alias_ticker(ticker, _asset_ids_by_group.get(g, {}), _asset_norm) in _asset_ids_by_group.get(g, {})) for g in groups_to_try)
+    if not _have():
+        _rescan_option_ids()
     for g in groups_to_try:
         table = _asset_ids_by_group.get(g, {})
         if ticker in table:
@@ -2557,7 +2586,10 @@ class Handler(BaseHTTPRequestHandler):
                                 check, order_id, expired = _buy_fast(amount, int(tb_id), direction, expiry, symbol=asset)
                                 mode = tb_group
                             else:
-                                return self._send(_err(f"{asset} is not a digital/turbo/binary instrument on this IQ account"), 400)
+                                _stem = "".join(c for c in str(asset).upper() if c.isalnum())[:3]
+                                _seen = sorted({t for g in _asset_ids_by_group.values() for t in g if _stem and _stem in t.upper()})[:12]
+                                _cnt = {g: len(v) for g, v in _asset_ids_by_group.items()}
+                                return self._send(_err(f"{asset} is not a digital/turbo/binary instrument on this IQ account (option tables hold {_cnt}; similar tickers there: {_seen or 'none'}; digital map has {len(_digital_ids)})"), 400)
                         else:
                             if tb_id is not None and tb_group == "blitz":
                                 # blitz: NOT a buyv3 call at all - see _buy_blitz's
