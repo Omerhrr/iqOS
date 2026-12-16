@@ -846,6 +846,32 @@ export default function AutopilotPanel({ bots, assets, strategies, modeStatus, m
               bench on its own, and any win lifts it immediately.
             </p>
 
+            {draft.strategyId.startsWith('meta:') && !draft.universeSweep && (
+              <>
+                <Segmented
+                  label="Live mode (watch the forming candle)"
+                  options={[
+                    { v: 'on', label: 'On' },
+                    { v: 'off', label: 'Off' },
+                  ]}
+                  value={draft.live ? 'on' : 'off'}
+                  onChange={(v) => patch({ live: v === 'on' })}
+                />
+                {draft.live && (
+                  <NumField
+                    label="Live check every (ms, 1000-10000)"
+                    value={draft.livePollMs ?? 2000}
+                    onChange={(v) => patch({ livePollMs: Math.min(10000, Math.max(1000, Math.round(v))) })}
+                  />
+                )}
+                <p className="-mt-1 text-[9px] leading-relaxed text-[#4b5a72]">
+                  Works like the Omni Trader, per bot: the saved SCRIPT is evaluated every few seconds on the candle that is
+                  forming right now (live(), tick.*, ff.*) instead of once when a candle closes. Every normal gate still applies
+                  (cooldown, max open, fresh-edge, sizing) and a pair trades at most once per candle. First 6 pairs of the watchlist only.
+                </p>
+              </>
+            )}
+
             <Segmented
               label="Universe sweep (Next Global)"
               options={[
@@ -1148,6 +1174,14 @@ function BotCard({
           {stats.openCount > 0 && (
             <span className="shrink-0 rounded bg-amber-500/15 px-1 py-px text-[8px] font-bold uppercase text-amber-300">
               {stats.openCount} open
+            </span>
+          )}
+          {bot.live && (
+            <span
+              className="shrink-0 rounded bg-fuchsia-500/15 px-1 py-px text-[8px] font-bold uppercase text-fuchsia-300"
+              title={`LIVE mode: the script is checked every ${Math.round((bot.livePollMs ?? 2000) / 1000)} s on the forming candle and ticks, not once per closed candle.`}
+            >
+              live
             </span>
           )}
           {bot.forcedUnvalidated && (

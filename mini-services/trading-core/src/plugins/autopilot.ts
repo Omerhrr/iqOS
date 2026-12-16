@@ -8,6 +8,7 @@
 import type { Position, Timeframe, TradeKind } from '../types'
 import { TIMEFRAME_SECONDS } from '../types'
 
+const LIVE_BOT_CAP = 6 // pairs a live bot polls (it deploys on one pair or a few)
 const SUB_MINUTE_CAP = 6 // pairs a sub-minute strategy (story.sp/ssp, tick.*, timing.*) scans: it needs each pair's live 5s/tick path, and only live-polled pairs have one
 import type { KernelContext, Plugin } from '../kernel'
 import type { MarketDataService } from './market-data'
@@ -104,6 +105,9 @@ export interface BotConfig {
    * backfill the watchlist bots do) so it never enters the stale middle of a
    * move. watchlist may be empty for sweep bots. */
   universeSweep?: boolean
+  /** LIVE mode (like the Omni Trader): a saved SCRIPT strategy (meta:*) is evaluated every `livePollMs` (default 2000 ms) with the FORMING candle (`live()`), the raw ticks (`tick.*`) and `ff.*` instead of once per closed candle. Every normal gate still applies (cooldown, max open, edge-trigger, sizing); at most one trade per pair per candle. */
+  live?: boolean
+  livePollMs?: number
   /** TRADING PLAN gate: only take a signal when the plan finds that pair in a favourable setup on the signal's side (trend not gone too far, away from avoid zones, ready). The plan is the setup; the bot's strategy still decides the trade. For universe-sweep bots it filters the board the same way. */
   setupGate?: boolean
   /** minimum plan setup quality (0-100) when setupGate is on */
@@ -313,6 +317,8 @@ export class AutopilotService {
   private revalidateTimer: ReturnType<typeof setInterval> | null = null
   private holdTimer: ReturnType<typeof setInterval> | null = null
   private subMinuteTimer: ReturnType<typeof setInterval> | null = null
+  private liveTimer: ReturnType<typeof setInterval> | null = null
+  private liveLastRun = new Map<string, number>() // bot id -> last live pass (ms)
   private subMinuteDone = new Map<string, number>() // bot|asset|barOpen already traded this bar
   // Global research-gate off-switch, user-requested. Persisted (survives
   // restarts) in the SAME sentinel-state JSON blob execution.ts's setRisk()
@@ -395,6 +401,8 @@ export class AutopilotService {
     this.holdTimer = setInterval(() => void this.holdSweep(), 2_000)
     // a sub-minute strategy (story.sp/ssp ...) reads the MIDDLE of the forming candle, but bots only run on a candle close (progress ~0): re-run those bots every 2 s inside the candle
     this.subMinuteTimer = setInterval(() => void this.subMinuteSweep(), 2_000)
+    // LIVE bots (bot.live): evaluate the saved script on the forming candle + ticks on their own clock, like the Omni Trader (checked every second, each bot at its own livePollMs)
+    this.liveTimer = setInterval(() => void this.liveSweep(), 1_000)
     ctx.log('autopilot', `bot engine online (${this.runtime.size} bots registered)`)
   }
 
@@ -407,6 +415,8 @@ export class AutopilotService {
     this.holdTimer = null
     if (this.subMinuteTimer) clearInterval(this.subMinuteTimer)
     this.subMinuteTimer = null
+    if (this.liveTimer) clearInterval(this.liveTimer)
+    this.liveTimer = null
   }
 
   /** enabled bots running a saved script that reads the forming candle's sub-minute path (see MetaStrategyService.needsSubMinute) */
@@ -414,16 +424,80 @@ export class AutopilotService {
     const meta = this.metaStrategyService()
     if (!meta) return []
     try {
-      return this.store.listBots().map((b) => b.bot).filter((b) => b.enabled && !b.universeSweep && b.strategyId.startsWith('meta:') && meta.needsSubMinute(b.strategyId))
+      return this.store.listBots().map((b) => b.bot).filter((b) => b.enabled && !b.universeSweep && b.strategyId.startsWith('meta:') && !b.live && meta.needsSubMinute(b.strategyId))
     } catch {
       return []
     }
+  }
+
+  /** enabled bots in LIVE mode: a saved script strategy evaluated on the forming candle + ticks every few seconds (see BotConfig.live) */
+  private liveBots(): BotConfig[] {
+    try {
+      return this.store.listBots().map((b) => b.bot).filter((b) => b.enabled && b.live && !b.universeSweep && b.strategyId.startsWith('meta:'))
+    } catch {
+      return []
+    }
+  }
+
+  /** the currently FORMING bar as `live()` reads it - undefined when the last candle is already closed */
+  private liveBarOf(asset: string, tf: Timeframe): import('../analytics/strategylang').MslBarValue | undefined {
+    try {
+      const all = this.market.getCandlesDeep(asset, tf, 2, false)
+      if (!all.length) return undefined
+      const last = all[all.length - 1]
+      const closed = this.market.getCandlesDeep(asset, tf, 2, true)
+      if (closed.length && closed[closed.length - 1].time === last.time) return undefined
+      const { open: o, high: h, low: l, close: c } = last
+      if (![o, h, l, c].every(Number.isFinite)) return undefined
+      return { __mslBar: true, o, h, l, c, v: Number.isFinite(last.volume) ? last.volume : 0, body: Math.abs(c - o), range: h - l, upperWick: h - Math.max(o, c), lowerWick: Math.min(o, c) - l }
+    } catch {
+      return undefined
+    }
+  }
+
+  private liveTicksOf(asset: string): readonly { ts: number; price: number }[] {
+    try { return this.ctx.use<{ ticksFor(a: string): { ts: number; price: number }[] }>('otcFootprint').ticksFor(asset) } catch { return [] }
+  }
+
+  /** every second: each live bot whose poll interval has elapsed runs its normal pipeline on its pairs. One trade per bot+pair+candle (the same done-key the sub-minute sweep uses). */
+  private async liveSweep(): Promise<void> {
+    try {
+      const nowMs = Date.now()
+      for (const bot of this.liveBots()) {
+        const every = Math.max(1000, Math.min(10_000, Math.round(bot.livePollMs ?? 2000)))
+        if (nowMs - (this.liveLastRun.get(bot.id) ?? 0) < every) continue
+        this.liveLastRun.set(bot.id, nowMs)
+        const tfSec = TIMEFRAME_SECONDS[bot.tf]
+        if (!tfSec) continue
+        const barOpen = Math.floor(nowMs / 1000 / tfSec) * tfSec
+        for (const asset of bot.watchlist.slice(0, LIVE_BOT_CAP)) {
+          const doneKey = `${bot.id}|${asset}|${barOpen}`
+          if (this.subMinuteDone.has(doneKey)) continue
+          const key = `${asset}|${bot.tf}`
+          if (this.evaluating.has(key)) continue
+          this.evaluating.add(key)
+          try {
+            const before = this.runtime.get(bot.id)?.trades ?? 0
+            await this.tradeForBot(bot, asset, bot.tf)
+            if ((this.runtime.get(bot.id)?.trades ?? 0) > before) {
+              this.subMinuteDone.set(doneKey, Date.now())
+              while (this.subMinuteDone.size > 400) { const o = this.subMinuteDone.keys().next().value; if (o === undefined) break; this.subMinuteDone.delete(o) }
+            }
+          } catch (err) {
+            this.reject(bot, `live evaluation failed: ${String((err as Error).message).slice(0, 160)}`)
+          } finally {
+            this.evaluating.delete(key)
+          }
+        }
+      }
+    } catch { /* never let the live sweep throw */ }
   }
 
   /** the pairs those bots watch (first SUB_MINUTE_CAP of each watchlist): market-data keeps them live right after the charted pair */
   pinnedAssets(): string[] {
     const out: string[] = []
     for (const b of this.subMinuteBots()) for (const a of b.watchlist.slice(0, SUB_MINUTE_CAP)) if (!out.includes(a)) out.push(a)
+    for (const b of this.liveBots()) for (const a of b.watchlist.slice(0, LIVE_BOT_CAP)) if (!out.includes(a)) out.push(a)
     return out
   }
 
@@ -466,7 +540,7 @@ export class AutopilotService {
       const meta = this.metaStrategyService()
       if (!meta) return
       for (const { bot } of this.store.listBots()) {
-        if (!bot.enabled || !bot.strategyId.startsWith('meta:')) continue
+        if (!bot.enabled || bot.live || !bot.strategyId.startsWith('meta:')) continue
         for (const asset of bot.watchlist) {
           if (!meta.hasWaitingHold(bot.strategyId, asset, bot.tf)) continue
           const key = `${asset}|${bot.tf}`
@@ -781,6 +855,8 @@ export class AutopilotService {
           : undefined,
       streakBreaker: input.streakBreaker !== undefined ? Boolean(input.streakBreaker) : existing?.streakBreaker,
       universeSweep: input.universeSweep !== undefined ? Boolean(input.universeSweep) : existing?.universeSweep,
+      live: input.live !== undefined ? Boolean(input.live) : existing?.live,
+      livePollMs: input.livePollMs !== undefined || existing?.livePollMs !== undefined ? Math.round(clampNum(Number(input.livePollMs ?? existing?.livePollMs ?? 2000) || 2000, 1000, 10_000)) : undefined,
       setupGate: input.setupGate !== undefined ? Boolean(input.setupGate) : existing?.setupGate,
       setupMinQuality: input.setupMinQuality !== undefined ? clampNum(Number(input.setupMinQuality) || 0, 0, 100) : existing?.setupMinQuality,
       sweepMaxTrades:
@@ -796,6 +872,11 @@ export class AutopilotService {
     // still need at least one valid instrument below)
     if (!bot.watchlist.length && !bot.universeSweep) return { ok: false, error: 'watchlist needs at least one valid instrument' }
     if (!this.isValidStrategy(bot.strategyId)) return { ok: false, error: `unknown strategy ${bot.strategyId}` }
+    if (bot.live) {
+      // live mode evaluates the saved SCRIPT on the forming candle: a built-in / conditions-built strategy has nothing to feed live data into
+      if (!bot.strategyId.startsWith('meta:') || !this.metaStrategyService()?.get(bot.strategyId)?.script) return { ok: false, error: 'live mode needs a saved SCRIPT strategy (meta:...) - a built-in or conditions-built strategy has no live reads' }
+      if (bot.universeSweep) return { ok: false, error: 'live mode watches the pairs on the watchlist - turn universe sweep off' }
+    }
     // research gate: only check when this save is what's arming the bot (new
     // enable, not every edit to an already-running one) so a stake tweak on a
     // live bot doesn't get blocked by a validation that's since gone stale.
@@ -890,7 +971,7 @@ export class AutopilotService {
 
   private async onCandleClose(asset: string, tf: Timeframe, barTime?: number): Promise<void> {
     const bots = this.store.listBots().filter(
-      (b) => b.bot.enabled && b.bot.tf === tf && b.bot.watchlist.includes(asset)
+      (b) => b.bot.enabled && b.bot.tf === tf && b.bot.watchlist.includes(asset) && !(b.bot.live && b.bot.strategyId.startsWith('meta:'))
     )
     if (bots.length) {
       const key = `${asset}|${tf}`
@@ -1095,7 +1176,9 @@ export class AutopilotService {
       const meta = this.metaStrategyService()
       if (!meta) return this.reject(bot, 'meta strategy lab unavailable for meta strategy')
       try {
-        const { result, price } = meta.evaluate(bot.strategyId, asset, tf, { slot: `bot:${bot.id}` })
+        const { result, price } = bot.live
+          ? meta.evaluateLive(bot.strategyId, asset, tf, { bar: this.liveBarOf(asset, tf), ticks: this.liveTicksOf(asset), nowMs: Date.now() }, { slot: `bot:${bot.id}` })
+          : meta.evaluate(bot.strategyId, asset, tf, { slot: `bot:${bot.id}` })
         evalOut = {
           direction: result.direction,
           score: result.score,

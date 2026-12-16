@@ -4652,6 +4652,9 @@ export interface BotConfig {
    * same strategy/tf/risk gates applied market-wide instead of pinned to a
    * fixed pair list. undefined/false = normal watchlist-only behavior. */
   universeSweep?: boolean
+  /** LIVE mode (like the Omni Trader): a saved SCRIPT strategy (meta:*) is evaluated every livePollMs (1000-10000, default 2000) on the forming candle, ticks and ff.* instead of once per closed candle. */
+  live?: boolean
+  livePollMs?: number
   /** universeSweep bots only: how many trades to take off the Next Global
    * board per bar, at most (1-10, default 1) - the board is ranked by
    * tradability so this takes the top N qualifying rows, not a random N. */
