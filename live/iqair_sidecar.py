@@ -1221,6 +1221,10 @@ def _resolve_active_id_for_group(ticker, group):
         canon = _alias_ticker(ticker, table, _asset_norm)
         if canon is not None and canon in table:
             return table[canon], g
+        # "GOLD"/"XAUUSD" exist in the shared map as other instruments, so the alias above can name one this group does not carry: try the options spelling (XAUUSD-op) directly
+        for alt in _TICKER_ALTS.get(str(ticker or "").strip().upper(), ()):
+            if alt in table:
+                return table[alt], g
     return None, None
 
 
