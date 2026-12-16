@@ -33,6 +33,7 @@ import ScreenerPanel2 from './ScreenerPanel2'
 import SmcPanel from './SmcPanel'
 import ExplainerTab from './ExplainerTab'
 import RegimePanel from './RegimePanel'
+import OtcMapPanel from './OtcMapPanel'
 import FuzzLabPanel from './FuzzLabPanel'
 import ReplayLab from './ReplayLab'
 import TabManager, { arrangeTabs, loadTabLayout, saveTabLayout, type TabLayout } from './TabManager'
@@ -256,7 +257,7 @@ export default function BottomTabs(props: BottomTabsProps) {
   // MSL panel action `tab`: open a dock tab by value ("regime"), label ("Confluence Signal") or saved-panel name
   const openTabByName = (name: string) => {
     const n = name.trim().toLowerCase().replace(/[\s_]+/g, '-')
-    const known = ['positions', 'history', 'screener', 'screener2', 'smc', 'explainer', 'regime', 'fuzz', 'replay', 'copytrade', 'script-panels', 'binance', 'iqoption', 'signal', 'finder', 'data', 'meta-strategy', 'indicator-studio', 'chart-studio', 'drawing-studio', 'autopilot', 'ai-trader']
+    const known = ['positions', 'history', 'screener', 'screener2', 'smc', 'explainer', 'regime', 'otc-map', 'fuzz', 'replay', 'copytrade', 'script-panels', 'binance', 'iqoption', 'signal', 'finder', 'data', 'meta-strategy', 'indicator-studio', 'chart-studio', 'drawing-studio', 'autopilot', 'ai-trader']
     const alias: Record<string, string> = { 'panel-builder': 'script-panels', 'confluence-signal': 'screener2', 'confluence': 'screener2', 'iq-option': 'iqoption', 'meta': 'meta-strategy', 'indicators': 'indicator-studio', 'indicator': 'indicator-studio', 'charts': 'chart-studio', 'chart-types': 'chart-studio', 'drawings': 'drawing-studio', 'drawing': 'drawing-studio', 'drawing-tools': 'drawing-studio' }
     const sp = spanels.find((p) => p.tab && (p.id === name || p.name.trim().toLowerCase().replace(/[\s_]+/g, '-') === n))
     const hit = sp ? `sp:${sp.id}` : alias[n] ?? known.find((k) => k === n)
@@ -280,6 +281,7 @@ export default function BottomTabs(props: BottomTabsProps) {
             ['smc', 'SMC'],
             ['explainer', 'Explainer'],
             ['regime', 'Regime'],
+            ['otc-map', 'OTC Map'],
             ['fuzz', 'Fuzz Lab'],
             ['replay', 'Replay Lab'],
             ['copytrade', 'Copy Trading'],
@@ -530,6 +532,10 @@ export default function BottomTabs(props: BottomTabsProps) {
 
       <TabsContent value="data" className="mt-0 min-h-0 flex-1 overflow-hidden">
         <DataExportTab initialAsset={asset} assets={props.assets} onError={onError} />
+      </TabsContent>
+
+      <TabsContent value="otc-map" className="mt-0 min-h-0 flex-1 overflow-hidden">
+        <OtcMapPanel onError={onError} />
       </TabsContent>
 
       <TabsContent value="regime" className="mt-0 min-h-0 flex-1 overflow-hidden">

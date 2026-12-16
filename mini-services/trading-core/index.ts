@@ -161,7 +161,7 @@ import { computePulseBars } from './src/analytics/pulsebars'
 import { JOB_PATHS, createJob, finishJob, getJob, jobSnapshot, enterJob, runningJobs, cancelJob, listJobs, type JobRecord } from './src/lib/jobs'
 import { computeExpirySurface } from './src/analytics/expirysurface'
 import { EXPIRY_ORACLE_MIN_CANDLES } from './src/analytics/nextexpiry'
-import { listExtraOtc, setExtraOtc } from './src/lib/otc'
+import { listExtraOtc, setExtraOtc, setOtcMarks, getOtcMark, nameLooksOtc, assetIsOtc } from './src/lib/otc'
 
 // LAB FEEDS: scripts that read ticks (tick.* / story.pm / story.of("ticks")) get the asset's archived ticks; scripts that read the fast chart (snr./fibs./zone./trend.) get its 5s candles. Both are
 // shown to each evaluated bar only up to that bar's close (analytics/mslbacktest.ts). Always reset first so a feed can never leak from one request into the next.
@@ -3203,6 +3203,22 @@ const httpServer = createServer(async (req, res) => {
           const found = kernel.context().use<OtcWatchService>('otcwatch').detectUnlabelled()
           const applied = q.get('apply') === '1' && found.length ? setExtraOtc(found.map((f) => f.asset)) : undefined
           return json(200, { ok: true, candidates: found, applied: applied ? true : false, list: listExtraOtc() })
+        } catch (err) {
+          return json(400, { ok: false, error: String(err instanceof Error ? err.message : err) })
+        }
+      }
+      // GET /otc_map[?set=T1,T2&value=otc|real|auto] -> every pair with its name-rule guess, the operator's mark and the effective answer. value=auto clears the mark. Marks win everywhere (lib/otc.ts).
+      if (path === '/otc_map') {
+        try {
+          const set = (q.get('set') ?? '').split(',').map((x) => x.trim()).filter(Boolean)
+          const val = q.get('value')
+          let changed = 0
+          if (set.length && (val === 'otc' || val === 'real' || val === 'auto')) changed = setOtcMarks(set, val === 'auto' ? null : val)
+          const rows = kernel.context().use<MarketDataService>('market').listAssets().map((a) => ({
+            ticker: a.ticker, name: a.name, category: a.category, open: Boolean(a.open),
+            auto: nameLooksOtc(a.ticker) || Boolean(a.otc) ? 'otc' : 'real', mark: getOtcMark(a.ticker) ?? null, otc: assetIsOtc(a),
+          }))
+          return json(200, { ok: true, changed, rows })
         } catch (err) {
           return json(400, { ok: false, error: String(err instanceof Error ? err.message : err) })
         }

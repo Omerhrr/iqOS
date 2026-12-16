@@ -81,3 +81,16 @@ describe('operator OTC list', () => {
     setExtraOtc(['USDBDT'], ['FOOBAR']); expect(listExtraOtc()).toContain('USDBDT')
   })
 })
+
+import { setOtcMarks, getOtcMark } from '../src/lib/otc'
+describe('OTC map marks', () => {
+  it('a mark beats the name rule and the instrument flag; auto clears it', () => {
+    setOtcMarks(['QQQ-OTC'], 'real')
+    expect(isOtcTicker('QQQ-OTC')).toBe(false)
+    expect(inMarketScope('real', { ticker: 'QQQ-OTC', otc: true })).toBe(true)
+    setOtcMarks(['QQQ-OTC'], null)
+    expect(isOtcTicker('QQQ-OTC')).toBe(true)
+    setOtcMarks(['ZZZZ'], 'otc'); expect(getOtcMark('zzzz')).toBe('otc'); expect(inMarketScope('real', { ticker: 'ZZZZ' })).toBe(false)
+    setOtcMarks(['ZZZZ'], null)
+  })
+})

@@ -6725,3 +6725,9 @@ export interface ReplayRulesResult { ok: boolean; error?: string; name?: string;
 export async function replayRules(input: { asset: string; tf: string; ind: string; candles?: number }): Promise<ReplayRulesResult> {
   return osPost('/replay_rules', input)
 }
+
+// ---------- OTC map: which pairs the traders treat as OTC vs real ----------
+export interface OtcMapRow { ticker: string; name: string; category: string; open: boolean; auto: 'otc' | 'real'; mark: 'otc' | 'real' | null; otc: boolean }
+export async function getOtcMap(set?: string[], value?: 'otc' | 'real' | 'auto'): Promise<{ ok: boolean; changed: number; rows: OtcMapRow[] }> {
+  return osGet<{ ok: boolean; changed: number; rows: OtcMapRow[] }>('/otc_map', set && set.length && value ? { set: set.join(','), value } : {})
+}
