@@ -44,6 +44,7 @@ test('needsSubMinute: story.sp/ssp, tick.* and timing.* scripts need live sub-mi
   seed(s); assert.equal(s.needsSubMinute('meta:t'), true)
   seed(s, 'let r = ind.rsi(14)\ncall when r < 30\nexpiry = 1\n'); assert.equal(s.needsSubMinute('meta:t'), false)
   seed(s, 'let a = tick.acceleration(5)\ncall when a > 0\nexpiry = 1\n'); assert.equal(s.needsSubMinute('meta:t'), true)
+  seed(s, 'let a = ff.signal(3)\ncall when a == 1\nexpiry = 1\n'); assert.equal(s.needsSubMinute('meta:t'), false) // ff.* alone is closed-candle paced
   assert.equal(s.needsSubMinute('meta:nope'), false)
 })
 const { MetaTraderService } = await import('../src/plugins/metatrader')
