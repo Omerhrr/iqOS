@@ -1,0 +1,31 @@
+# Forex Factory flow + LIVE candle confirmation (built for gold, works on any REAL pair Forex Factory shows).
+#   1. FLOW    : ff.dir() reads what the distinct traders who OPENED trades on Forex Factory's public Trades feed lean toward over the last `ffMin` minutes
+#                (+1 buy / -1 sell / 0 unclear). The feed is fetched about once a minute and keeps a rolling history, so every look is at most a minute old.
+#   2. WATCH   : while the flow says buy (or sell) the script keeps watching the candle that is FORMING right now (live()).
+#   3. CONFIRM : it only calls the trade once that live candle has actually moved with the flow - body >= `bodyAtr` x ATR in that direction, and (optional) the last
+#                `tickSec` seconds of real ticks net buying (selling). No follow-through, no trade.
+# LIVE ONLY: ff.*, live() and tick.* exist only live, so run it from the Omni Trader (it polls every ~2 s); a backtest / replay errors on purpose.
+# Forex Factory is retail flow with no size, so treat this as a filter to MEASURE, not as proof of an edge. The feed service logs what it would have said (GET /ff_eval).
+
+input ffMin = 5 min 1 max 30 "Forex Factory look-back (minutes)"
+input minTraders = 2 min 1 max 10 "Traders that must have opened a trade"
+input sharePct = 70 min 50 max 100 "% of those openers on one side"
+input bodyAtr = 0.35 min 0.05 max 3 "Live candle body must reach this many ATRs"
+input useTicks = 1 min 0 max 1 "1 = also require the last seconds of ticks to agree"
+input tickSec = 8 min 3 max 30 "Tick window (seconds)"
+input expiryMin = 3 min 1 max 15 "Expiry (minutes)"
+
+let flow = ff.dir(ffMin, minTraders, sharePct / 100)
+let atr = ind.atr(14)[-1]
+let bar = live()
+let body = bar.c - bar.o
+let tickUp = useTicks == 0 or tick.delta(tickSec) > 0
+let tickDn = useTicks == 0 or tick.delta(tickSec) < 0
+
+let buyNow = ff.ok() and flow == 1 and body >= bodyAtr * atr and tickUp
+let sellNow = ff.ok() and flow == -1 and (0 - body) >= bodyAtr * atr and tickDn
+
+call when buyNow
+put when sellNow
+confidence = clamp(60 + 5 * ff.opens(ffMin) + 10 * min(abs(body) / atr, 1), 0, 90)
+expiry = expiryMin
