@@ -443,11 +443,11 @@ export class ExecutionService {
     if (bad(req.strikeOffsetPct, -50, 50)) return { ok: false, error: 'invalid strike offset' }
     if (bad(req.leverage, 1, 1000)) return { ok: false, error: 'invalid leverage' }
     if (bad(req.tp, 0, 100_000) || bad(req.sl, 0, 100_000)) return { ok: false, error: 'invalid tp/sl' }
-    const isOtcTicker = isOtcTicker(req.asset)
-    if (req.marketScope === 'real' && isOtcTicker) return { ok: false, error: `market scope is REAL only - ${req.asset} is an OTC feed, skipped` }
-    if (req.marketScope === 'otc' && !isOtcTicker) return { ok: false, error: `market scope is OTC only - ${req.asset} is a real feed, skipped` }
+    const reqIsOtc = isOtcTicker(req.asset)
+    if (req.marketScope === 'real' && reqIsOtc) return { ok: false, error: `market scope is REAL only - ${req.asset} is an OTC feed, skipped` }
+    if (req.marketScope === 'otc' && !reqIsOtc) return { ok: false, error: `market scope is OTC only - ${req.asset} is a real feed, skipped` }
     // OTC JUMP GATE (plugins/otcwatch.ts): an OTC pair re-anchors with a random-sign jump at a fixed daily time; an entry whose expiry spans it is pure variance
-    if (isOtcTicker && (req.kind === 'binary' || req.kind === 'turbo' || req.kind === 'blitz' || req.kind === 'digital')) {
+    if (reqIsOtc && (req.kind === 'binary' || req.kind === 'turbo' || req.kind === 'blitz' || req.kind === 'digital')) {
       try {
         const ow = this.ctx.use<{ check: (a: string, startSec: number, durSec: number) => { block: boolean; reason?: string } }>('otcwatch')
         const durSec = req.expirySec !== undefined ? req.expirySec : (req.expiryBars ?? 1) * (TIMEFRAME_SECONDS[req.tf] ?? 60)
