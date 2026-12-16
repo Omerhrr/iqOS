@@ -52,6 +52,8 @@ import { correlatedWith, ScanRotation } from '../analytics/correlation'
 import { AMBIGUOUS_LOCK_SEC, finiteOr, isAmbiguousOrder, staleFeedReason } from '../analytics/traderguard'
 import { scanSetups, excludeHeld, SetupCache } from '../analytics/setupscan'
 import type { SignalService } from './signal'
+import { inMarketScope } from '../lib/otc'
+import { regimeAllows, cleanRegimeWants, cleanRegimeTf, type RegimeFilterConfig, type RegimeReader } from '../lib/regimeFilter'
 
 /** Same liquid-first default watchlist Meta Trader's own candidatePool()
  * uses - duplicated rather than imported, same dependency-isolation
@@ -97,6 +99,10 @@ export interface OmniTraderConfig {
   expiryMin?: number
   expirySec?: number
   marketScope: 'all' | 'real' | 'otc'
+  /** REGIME FILTER: only pairs currently in one of these regimes (up / down / range) are fed to the strategy; empty = off */
+  regimeFilter?: ('up' | 'down' | 'range')[]
+  /** timeframe the regime is read on; empty = this trader's own timeframe */
+  regimeTf?: string
   cooldownSec: number
   /** GLOBAL cooldown in seconds: no new trade on ANY pair for this long after the last trade this trader placed. 0 (default) = off. Independent of the per-asset `cooldownSec`. */
   globalCooldownSec: number
@@ -232,6 +238,8 @@ export class OmniTraderService {
         expiryMin: (([1, 2, 3, 4, 5, 15, 30, 45, 60]).includes(Number(saved.expiryMin)) ? Number(saved.expiryMin) : undefined),
         expirySec: typeof saved.expirySec === 'number' ? saved.expirySec : undefined,
         marketScope: (saved.marketScope === 'real' || saved.marketScope === 'otc' ? saved.marketScope : 'all') as 'all' | 'real' | 'otc',
+        regimeFilter: cleanRegimeWants(saved.regimeFilter),
+        regimeTf: cleanRegimeTf(saved.regimeTf),
         cooldownSec: Math.max(0, num(saved.cooldownSec, DEFAULT_OMNI_TRADER.cooldownSec)),
         globalCooldownSec: Math.max(0, num(saved.globalCooldownSec, DEFAULT_OMNI_TRADER.globalCooldownSec)),
         scanBatch: Math.min(150, Math.max(6, Math.round(num(saved.scanBatch, MAX_TICK_ASSETS)))),
@@ -303,6 +311,13 @@ export class OmniTraderService {
     return { enabled: this.config.enabled, mode, active: this.config.enabled && mode === 'auto', config: this.config, runtime: this.rt }
   }
 
+  /** regime filter gate (lib/regimeFilter.ts): true when the filter is off or the pair's current regime is one of the wanted ones */
+  private regimeOk(asset: string): boolean {
+    let reader: RegimeReader | undefined
+    try { reader = this.ctx.use<RegimeReader>('regimescan') } catch { reader = undefined }
+    return regimeAllows(reader, asset, this.config as RegimeFilterConfig, String(this.config.tf))
+  }
+
   configure(patch: Partial<OmniTraderConfig>): OmniTraderConfig {
     const sourceChanged = patch.metaStrategyId !== undefined && patch.metaStrategyId !== this.config.metaStrategyId
     const before = this.config
@@ -313,6 +328,8 @@ export class OmniTraderService {
     if (this.config.direction !== 'call' && this.config.direction !== 'put') this.config.direction = 'both'
     if (!(['binary', 'turbo', 'blitz', 'digital', 'cfd'] as string[]).includes(this.config.kind)) this.config.kind = before.kind
     if (this.config.marketScope !== 'real' && this.config.marketScope !== 'otc') this.config.marketScope = 'all'
+    this.config.regimeFilter = cleanRegimeWants(this.config.regimeFilter)
+    this.config.regimeTf = cleanRegimeTf(this.config.regimeTf)
     this.config.minConfidence = Math.min(100, Math.max(0, finiteOr(this.config.minConfidence, before.minConfidence)))
     this.config.stake = Math.min(5000, Math.max(1, finiteOr(this.config.stake, before.stake)))
     this.config.maxOpen = Math.min(50, Math.max(1, Math.round(finiteOr(this.config.maxOpen, before.maxOpen))))
@@ -359,7 +376,7 @@ export class OmniTraderService {
 
   /** Every open in-scope asset in a stable order (the explicit watchlist, else liquid majors first). */
   private orderedPool(): string[] {
-    const open = this.market.listAssets().filter((a) => a.open && (this.config.marketScope === 'all' || (this.config.marketScope === 'otc') === Boolean(a.otc)))
+    const open = this.market.listAssets().filter((a) => a.open && inMarketScope(this.config.marketScope, a) && this.regimeOk(a.ticker))
     const tickers = open.map((a) => a.ticker)
     const configured = this.config.assets?.length ? this.config.assets.filter((a) => tickers.includes(a)) : undefined
     return configured ?? [...LIQUID_CANDIDATES.filter((a) => tickers.includes(a)), ...tickers.filter((a) => !LIQUID_CANDIDATES.includes(a))]
@@ -403,7 +420,7 @@ export class OmniTraderService {
       const board = this.ctx.use<SignalService>('signal').best(this.config.tf)
       if (board.ok) names = board.leaderboard.map((r) => r.asset)
     } catch { names = [] }
-    const open = new Set(this.market.listAssets().filter((a) => a.open && (this.config.marketScope === 'all' || (this.config.marketScope === 'otc') === Boolean(a.otc))).map((a) => a.ticker))
+    const open = new Set(this.market.listAssets().filter((a) => a.open && inMarketScope(this.config.marketScope, a) && this.regimeOk(a.ticker)).map((a) => a.ticker))
     return names.filter((a) => open.has(a)).slice(0, this.scanBatch())
       .filter((a) => !this.hasOpenOn(a))
       .filter((a) => (this.assetCooldownUntil.get(a) ?? 0) <= this.now())

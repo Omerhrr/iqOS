@@ -10,6 +10,7 @@ import { TIMEFRAME_SECONDS } from '../types'
 import { otcFingerprint, jumpSchedule, jumpInWindow, anchorPrior, type OtcFingerprint, type JumpSlot } from '../analytics/otcfinger'
 import type { MarketDataService } from './market-data'
 import { setOtcReader } from '../analytics/strategylang'
+import { isOtcTicker } from '../lib/otc'
 
 const TF = '5m' as const
 const DEPTH = 2200
@@ -41,7 +42,7 @@ export class OtcWatchService {
     return this.config
   }
 
-  isOtc(asset: string): boolean { return asset.toUpperCase().includes('-OTC') }
+  isOtc(asset: string): boolean { return isOtcTicker(asset) }
 
   read(asset: string, force = false): OtcWatchRow {
     const hit = this.cache.get(asset)

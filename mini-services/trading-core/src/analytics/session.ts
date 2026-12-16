@@ -17,6 +17,8 @@
 // mislead) the adaptive gate's judgment on exactly the pairs this system
 // likely trades most on weekends.
 
+import { isOtcTicker } from '../lib/otc'
+
 export type Session = 'ASIA' | 'LONDON' | 'OVERLAP' | 'NEWYORK' | 'OFF' | 'OTC'
 
 /**
@@ -28,7 +30,7 @@ export type Session = 'ASIA' | 'LONDON' | 'OVERLAP' | 'NEWYORK' | 'OFF' | 'OTC'
  * regardless of the clock - see the file header for why.
  */
 export function classifySession(ts: number, asset?: string): Session {
-  if (asset?.endsWith('-OTC')) return 'OTC'
+  if (isOtcTicker(asset)) return 'OTC'
   const h = new Date(ts * 1000).getUTCHours()
   if (h < 8) return 'ASIA'
   if (h < 13) return 'LONDON'

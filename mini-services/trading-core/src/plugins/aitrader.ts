@@ -115,6 +115,7 @@ import { scanSmc, smcNowRead } from '../analytics/smc'
 // module header for the adapter contract (it wraps existing engines, never
 // reimplements them).
 import { buildChartIndicatorBoard, chartIndicatorBoardLines, type ChartIndicatorRow } from '../analytics/chartindicators'
+import { regimeAllows, cleanRegimeWants, cleanRegimeTf, type RegimeFilterConfig, type RegimeReader } from '../lib/regimeFilter'
 
 export type AiTraderScanMode = 'single' | 'selected' | 'global'
 
@@ -173,6 +174,8 @@ export interface AiTraderConfig {
   /** Used when scanMode === 'selected'. */
   selectedAssets: string[]
   tf: Timeframe
+  regimeFilter?: ('up' | 'down' | 'range')[] // REGIME FILTER: only pairs in one of these regimes are scanned; empty = off
+  regimeTf?: string // timeframe the regime is read on; empty = this trader's tf
   /** Minutes between opportunity scans - NOT a guaranteed trade cadence
    *  ("6 trades an hour" is the user's own ceiling if it sees an
    *  opportunity every single cycle; a quiet market can skip every cycle). */
@@ -443,6 +446,8 @@ function sanitizeAiConfig(c: AiTraderConfig): AiTraderConfig {
     return Number.isFinite(n) ? Math.min(hi, Math.max(lo, n)) : fb
   }
   if (!['single', 'selected', 'global'].includes(c.scanMode)) c.scanMode = 'single'
+  c.regimeFilter = cleanRegimeWants(c.regimeFilter)
+  c.regimeTf = cleanRegimeTf(c.regimeTf)
   if (!Array.isArray(c.selectedAssets)) c.selectedAssets = []
   c.selectedAssets = c.selectedAssets.filter((a) => typeof a === 'string' && a.trim()).map((a) => a.trim().toUpperCase())
   if (typeof c.asset !== 'string' || !c.asset.trim()) c.asset = DEFAULT_CONFIG.asset
@@ -1200,6 +1205,13 @@ export class AiTraderService {
   /** Which assets THIS cycle should scan, before any concurrency budget is
    * applied - purely scanMode's own sourcing logic. */
   private buildCandidateList(): string[] {
+    const list = this.buildCandidateListRaw()
+    if (!this.config.regimeFilter?.length) return list
+    let reader: RegimeReader | undefined
+    try { reader = this.ctx.use<RegimeReader>('regimescan') } catch { reader = undefined }
+    return list.filter((a) => regimeAllows(reader, a, this.config as RegimeFilterConfig, String(this.config.tf)))
+  }
+  private buildCandidateListRaw(): string[] {
     const { scanMode, asset, selectedAssets, tf, maxScanPerCycle } = this.config
     if (scanMode === 'selected') {
       const list = (selectedAssets ?? []).filter(Boolean)

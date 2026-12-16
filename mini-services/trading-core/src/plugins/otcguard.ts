@@ -39,6 +39,7 @@ import { normalizeSpec } from '../strategies/custom'
 import { fastBacktest } from '../strategies/optimize'
 import { calibrateFromCandles, calibrateFromPoints, generateCandles, generatePoints, pointsToCandles, tfSeconds } from '../analytics/synthfeed'
 import { loadOtcHarvest } from '../analytics/otcHarvest'
+import { isOtcTicker } from '../lib/otc'
 
 export type OtcPolicy = 'enforce' | 'warn' | 'off'
 export type OtcVerdict = 'edge' | 'weak' | 'no_edge' | 'inconclusive'
@@ -135,7 +136,7 @@ export class OtcGuardService {
     } catch {
       // market not loaded - fall back to naming convention
     }
-    return asset.toUpperCase().endsWith('-OTC')
+    return isOtcTicker(asset)
   }
 
   /**

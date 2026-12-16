@@ -11,6 +11,7 @@ import type { Timeframe } from '../types'
 import { ALL_TIMEFRAMES } from '../types'
 import { classifyRegimeRow, MIN_BARS, REGIME_WINDOW, type RegimeKind, type RegimeRow } from '../analytics/regimescan'
 import type { MarketDataService } from './market-data'
+import { isOtcTicker } from '../lib/otc'
 
 const CANDLE_LOOKBACK = 140
 const TTL_MS = 15_000
@@ -53,6 +54,28 @@ export class RegimeScanService {
     this.cache.clear()
   }
 
+  /** ONE pair's regime on one timeframe, from the same cache the board uses (15 s TTL). null = unknown timeframe, too little history, or an unreadable pair.
+   *  This is what the traders' regime filter reads. Sync and cheap on a cache hit. */
+  regimeOf(asset: string, tf: string): RegimeKind | null {
+    if (!(ALL_TIMEFRAMES as string[]).includes(tf)) return null
+    const t = tf as Timeframe
+    const key = `${asset}:${t}`
+    const now = Date.now()
+    let hit = this.cache.get(key)
+    if (!hit || now - hit.ts >= TTL_MS) {
+      let row: RegimeRow | null = null
+      try {
+        const candles = this.market.getCandlesDeep(asset, t, CANDLE_LOOKBACK, true)
+        row = candles && candles.length >= MIN_BARS ? classifyRegimeRow(candles) : null
+      } catch {
+        row = null
+      }
+      hit = { ts: now, row }
+      this.cache.set(key, hit)
+    }
+    return hit.row ? hit.row.regime : null
+  }
+
   global(opts: { tf?: string; category?: string; refresh?: boolean } = {}): RegimeBoard | { ok: false; error: string } {
     const tf = opts.tf ?? '1m'
     if (!(ALL_TIMEFRAMES as string[]).includes(tf)) return { ok: false, error: `unknown timeframe '${tf}'` }
@@ -80,7 +103,7 @@ export class RegimeScanService {
         noData++
         continue
       }
-      rows.push({ ...hit.row, asset: a.ticker, name: a.name, category: a.category, otc: /-OTC$/i.test(a.ticker) })
+      rows.push({ ...hit.row, asset: a.ticker, name: a.name, category: a.category, otc: Boolean(a.otc) || isOtcTicker(a.ticker) })
     }
     if (this.cache.size > 3000) {
       for (const [k, v] of [...this.cache.entries()].sort((x, y) => x[1].ts - y[1].ts).slice(0, 800)) this.cache.delete(k)

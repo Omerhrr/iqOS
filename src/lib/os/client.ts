@@ -5707,6 +5707,9 @@ export interface AutoTraderConfig {
    * feeds only. Keeps a config built for one feed family from ever firing on
    * the other. */
   marketScope?: 'all' | 'real' | 'otc'
+  /** regime filter: only pairs currently in these regimes are fed to the strategy (empty = off) */
+  regimeFilter?: ('up' | 'down' | 'range')[]
+  regimeTf?: string
   /** Scales the stake with signal confidence (0.5x-1.5x) instead of a flat
    * `stake` every trade. Default false. */
   smartStaking?: boolean
@@ -5857,6 +5860,9 @@ export interface MetaTraderConfig {
   /** wall-clock expiry in seconds - only read for kind 'blitz'/'digital'. */
   expirySec?: number
   marketScope: 'all' | 'real' | 'otc'
+  /** regime filter: only pairs currently in these regimes are fed to the strategy (empty = off) */
+  regimeFilter?: ('up' | 'down' | 'range')[]
+  regimeTf?: string
   /** per-asset cooldown in seconds after a placed trade - no hard floor. */
   cooldownSec: number
   /** global cooldown: no new trade on any pair for this many seconds after the last one (0 = off) */
@@ -5939,6 +5945,9 @@ export interface OmniTraderConfig {
   expiryTf?: Timeframe
   expirySec?: number
   marketScope: 'all' | 'real' | 'otc'
+  /** regime filter: only pairs currently in these regimes are fed to the strategy (empty = off) */
+  regimeFilter?: ('up' | 'down' | 'range')[]
+  regimeTf?: string
   cooldownSec: number
   /** global cooldown: no new trade on any pair for this many seconds after the last one (0 = off) */
   globalCooldownSec: number
@@ -6056,6 +6065,8 @@ export interface AiTraderConfig {
    *  `selectedAssets`. 'global' - scans whatever the Screener currently
    *  ranks as the best opportunities across the whole instrument universe. */
   scanMode: AiTraderScanMode
+  regimeFilter?: ('up' | 'down' | 'range')[]
+  regimeTf?: string
   asset: string
   selectedAssets: string[]
   tf: Timeframe

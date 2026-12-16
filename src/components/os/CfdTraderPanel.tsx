@@ -10,7 +10,7 @@ import { Switch } from '@/components/ui/switch'
 import { getMetaStrategies, osGet, osPost, type MetaStrategySpec } from '@/lib/os/client'
 
 interface Cfg {
-  enabled: boolean; mode: 'paper' | 'live'; source: 'plan' | 'meta-strategy'; metaStrategyId?: string; tf: string; htfTf: string; assets: string[]
+  enabled: boolean; mode: 'paper' | 'live'; source: 'plan' | 'meta-strategy'; metaStrategyId?: string; tf: string; htfTf: string; regimeFilter?: ('up' | 'down' | 'range')[]; regimeTf?: string; assets: string[]
   sizing: 'risk' | 'margin'; riskPct: number; fixedMargin: number; leverage: number; maxMarginPct: number; maxOpen: number; perAssetMax: number; cooldownSec: number
   minStrength: number; minRR: number; minEv: number; dailyLossStopPct: number; maxDailyTrades: number; breakevenR: number; trailAtr: number
 }
@@ -151,6 +151,7 @@ export default function CfdTraderPanel({ asset }: { asset: string }) {
           )}
           <label className="flex items-center gap-1 font-mono text-[9px] text-[#7c8aa5]">tf <select value={c.tf} onChange={(e) => void patch({ tf: e.target.value })} className="h-6 rounded border border-[#1c2739] bg-[#0a101a] px-1 text-[10px]">{TFS.map((t) => <option key={t}>{t}</option>)}</select></label>
           <label className="flex items-center gap-1 font-mono text-[9px] text-[#7c8aa5]">htf <select value={c.htfTf} onChange={(e) => void patch({ htfTf: e.target.value })} className="h-6 rounded border border-[#1c2739] bg-[#0a101a] px-1 text-[10px]">{['none', ...TFS].map((t) => <option key={t}>{t}</option>)}</select></label>
+          <label className="flex items-center gap-1 font-mono text-[9px] text-[#7c8aa5]" title="only pairs in the ticked regimes are traded">regime {([['up', 'up'], ['down', 'down'], ['range', 'range']] as const).map(([k, l]) => { const on = (c.regimeFilter ?? []).includes(k); return <button key={k} type="button" onClick={() => void patch({ regimeFilter: on ? (c.regimeFilter ?? []).filter((x) => x !== k) : [...(c.regimeFilter ?? []), k] })} className={`rounded px-1.5 py-0.5 text-[9px] font-bold ${on ? 'bg-cyan-500/15 text-cyan-300' : 'bg-[#101828] text-[#7c8aa5]'}`}>{l}</button> })}<select value={c.regimeTf ?? ''} onChange={(e) => void patch({ regimeTf: e.target.value })} className="h-6 rounded border border-[#1c2739] bg-[#0a101a] px-1 text-[10px]"><option value="">own tf</option>{TFS.map((t) => <option key={t}>{t}</option>)}</select></label>
           <label className="flex items-center gap-1 font-mono text-[9px] text-[#7c8aa5]">sizing
             <select value={c.sizing} onChange={(e) => void patch({ sizing: e.target.value as Cfg['sizing'] })} className="h-6 rounded border border-[#1c2739] bg-[#0a101a] px-1 text-[10px]"><option value="risk">risk % of equity</option><option value="margin">fixed margin</option></select>
           </label>

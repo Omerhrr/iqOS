@@ -17,6 +17,7 @@ import { UNIVERSE, getInstrument, isInstrumentOpen, registerDynamicInstrument } 
 import type { Store } from '../store'
 import { dbWriterFor, type DbWriter } from '../lib/dbwriter'
 import { decimalsOf, realDecimals, simTimes } from '../analytics/simfilter'
+import { isOtcTicker, otcBase } from '../lib/otc'
 
 const HISTORY_CANDLES = 760
 const MAX_TICKS = 40000
@@ -247,7 +248,7 @@ export class MarketDataService {
         }
         this.sidecarAssetsTs = Date.now()
         const withPay = out.filter((r) => r.payout !== null).length
-        this.ctx.log('market-data', `IQ asset universe refreshed: ${out.length} instruments (${out.filter((r) => r.open).length} open, ${out.filter((r) => r.ticker.endsWith('-OTC')).length} OTC, ${withPay} with real payouts)`)
+        this.ctx.log('market-data', `IQ asset universe refreshed: ${out.length} instruments (${out.filter((r) => r.open).length} open, ${out.filter((r) => isOtcTicker(r.ticker)).length} OTC, ${withPay} with real payouts)`)
         this.syncDynamicInstruments(out)
       }
     } catch {
@@ -274,9 +275,9 @@ export class MarketDataService {
       if (getInstrument(r.ticker)) continue // already curated or already auto-added
       // Closed AND no payout = a dead listing (about 1100 of the 1395 IQ extras): registering it adds it to every whole-universe scanner, each of which then seeds deep candle history for it from the 1 GB archive. It is picked up on a later refresh once it opens or quotes a payout.
       if (!r.open && r.payout == null) continue
-      const otc = r.ticker.endsWith('-OTC')
+      const otc = isOtcTicker(r.ticker)
       const category = this.mapIQCategory(r.category, r.ticker)
-      const base = r.ticker.replace(/-OTC$/, '').replace(/_/g, ' ')
+      const base = otcBase(r.ticker).replace(/_/g, ' ')
       const info: AssetInfo = {
         ticker: r.ticker,
         name: base + (otc ? ' OTC' : ''),
@@ -321,7 +322,7 @@ export class MarketDataService {
    * the ticker shape decides: 6-letter bases are currency pairs, the rest
    * are single-name instruments (stocks, some funds). */
   private mapIQCategory(cat: string, ticker: string): 'forex' | 'crypto' | 'commodity' | 'stock' | 'index' {
-    const base = ticker.replace(/-OTC$/, '').toUpperCase()
+    const base = otcBase(ticker).toUpperCase()
     const c = cat.toLowerCase()
     if (c === 'crypto') return 'crypto'
     if (c === 'forex') return 'forex'
@@ -345,11 +346,11 @@ export class MarketDataService {
    */
   iqAssetRows(): { ticker: string; name: string; category: 'forex' | 'crypto' | 'commodity' | 'stock' | 'index'; otc: boolean; price: number; payout: number | null; turboPayout?: number | null; schedule: '24/7' | undefined; open: boolean; iq: boolean }[] {
     return this.sidecarRows.map((r) => {
-      const otc = r.ticker.endsWith('-OTC')
+      const otc = isOtcTicker(r.ticker)
       const pay = this.sidecarPayouts.get(r.ticker)
       return {
         ticker: r.ticker,
-        name: r.ticker.replace(/-OTC$/, '').replace(/_/g, ' ') + (otc ? ' OTC' : ''),
+        name: otcBase(r.ticker).replace(/_/g, ' ') + (otc ? ' OTC' : ''),
         category: this.mapIQCategory(r.category, r.ticker),
         otc,
         price: this.prices.get(r.ticker) ?? 0,

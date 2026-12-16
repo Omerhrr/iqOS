@@ -9,6 +9,7 @@ import type { Timeframe } from '../types'
 import { ALL_TIMEFRAMES } from '../types'
 import { readPv, pvInput, PV_MIN_BARS } from '../analytics/mslpv'
 import type { MarketDataService } from './market-data'
+import { isOtcTicker } from '../lib/otc'
 
 const LOOKBACK = 160
 const TTL_MS = 30_000
@@ -112,7 +113,7 @@ export class PvScanService {
         noData++
         continue
       }
-      const otc = /-OTC$/i.test(a.ticker)
+      const otc = isOtcTicker(a.ticker)
       if (!hit.row.volumeOk) noVolume.push({ asset: a.ticker, name: a.name, otc })
       rows.push({ ...hit.row, asset: a.ticker, name: a.name, category: a.category, otc })
     }

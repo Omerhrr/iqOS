@@ -16,6 +16,7 @@ import type { MarketDataService } from './market-data'
 import type { MetaStrategyService } from './metastrategy'
 import type { SignalService } from './signal'
 import { listScriptInputs, sanitizeInputOverrides, type MslPanelCell, type MslPanelFmt, type MslPanelItem, type MslInputValue, type MslInputDecl } from '../analytics/strategylang'
+import { isOtcTicker } from '../lib/otc'
 
 export type PanelSource = 'current' | 'open' | 'best' | 'list'
 
@@ -256,7 +257,7 @@ export class ScriptPanelService {
     const market = this.ctx.use<MarketDataService>('market')
     const assets = market.listAssets().filter((a) => a.open)
     const names = new Map(assets.map((a) => [a.ticker, a.name]))
-    const otcOk = (t: string) => spec.includeOtc || !/-OTC$/i.test(t)
+    const otcOk = (t: string) => spec.includeOtc || !isOtcTicker(t)
     let pairs: string[] = []
     if (spec.source === 'current') pairs = [focus]
     else if (spec.source === 'open') pairs = assets.filter((a) => (spec.category === 'all' || a.category === spec.category) && otcOk(a.ticker)).map((a) => a.ticker)

@@ -21,6 +21,7 @@ import type { MarketDataService } from './market-data'
 import type { ExecutionService } from './execution'
 import type { MetaStrategyService } from './metastrategy'
 import { readCfdPlan, cfdSize, type CfdPlan } from '../analytics/cfdplan'
+import { regimeAllows, cleanRegimeWants, cleanRegimeTf, type RegimeFilterConfig, type RegimeReader } from '../lib/regimeFilter'
 
 export const CFD_NOTE = 'cfd-trader'
 export type CfdSource = 'plan' | 'meta-strategy'
@@ -32,6 +33,8 @@ export interface CfdTraderConfig {
   metaStrategyId?: string
   tf: Timeframe
   htfTf: string
+  regimeFilter?: ('up' | 'down' | 'range')[] // REGIME FILTER: only pairs in one of these regimes are scanned; empty = off
+  regimeTf?: string // timeframe the regime is read on; empty = this trader's tf
   assets: string[]            // empty = default forex majors that are open
   sizing: 'risk' | 'margin'
   riskPct: number             // % of equity risked per trade (sizing 'risk')
@@ -73,6 +76,8 @@ export function sanitizeCfdConfig(raw: Record<string, unknown>, base: CfdTraderC
   if (typeof raw.tf === 'string' && (ALL_TIMEFRAMES as readonly string[]).includes(raw.tf)) c.tf = raw.tf as Timeframe
   if (typeof raw.htfTf === 'string' && (raw.htfTf === 'none' || (ALL_TIMEFRAMES as readonly string[]).includes(raw.htfTf))) c.htfTf = raw.htfTf
   if (Array.isArray(raw.assets)) c.assets = raw.assets.filter((a): a is string => typeof a === 'string').map((a) => a.trim()).filter(Boolean).slice(0, 40)
+  if (raw.regimeFilter !== undefined) c.regimeFilter = cleanRegimeWants(raw.regimeFilter)
+  if (raw.regimeTf !== undefined) c.regimeTf = cleanRegimeTf(raw.regimeTf)
   if (raw.sizing === 'risk' || raw.sizing === 'margin') c.sizing = raw.sizing
   if (raw.riskPct !== undefined) c.riskPct = clamp(num(raw.riskPct, c.riskPct), 0.05, 10)
   if (raw.fixedMargin !== undefined) c.fixedMargin = clamp(num(raw.fixedMargin, c.fixedMargin), 1, 1e6)
@@ -188,7 +193,9 @@ export class CfdTraderService {
 
   private pool(): string[] {
     const open = new Set(this.market.listAssets().filter((a) => a.open).map((a) => a.ticker))
-    return (this.config.assets.length ? this.config.assets : DEFAULT_ASSETS).filter((a) => open.has(a))
+    let reader: RegimeReader | undefined
+    try { reader = this.ctx.use<RegimeReader>('regimescan') } catch { reader = undefined }
+    return (this.config.assets.length ? this.config.assets : DEFAULT_ASSETS).filter((a) => open.has(a) && regimeAllows(reader, a, this.config as RegimeFilterConfig, String(this.config.tf)))
   }
 
   private note(d: Decision): void { this.log.unshift(d); if (this.log.length > 200) this.log.length = 200; this.stats.lastReason = `${d.asset}: ${d.reason}` }

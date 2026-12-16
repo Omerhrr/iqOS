@@ -74,6 +74,8 @@ import type { TempoService } from './tempo'
 import type { AccuteService } from './accute'
 import type { MetaStrategyService } from './metastrategy'
 import type { AdxHonestyService } from './adxhonesty'
+import { isOtcTicker, otcBase, inMarketScope } from '../lib/otc'
+import { regimeAllows, cleanRegimeWants, cleanRegimeTf, type RegimeFilterConfig, type RegimeReader } from '../lib/regimeFilter'
 
 const clamp = (v: number, lo: number, hi: number) => Math.min(hi, Math.max(lo, v))
 /** NaN-safe comparison for trade gates. Thin-history screener rows can carry
@@ -273,6 +275,10 @@ export interface AutoTraderConfig {
    * series), and vice versa. Enforced in assetBlocked(), so every signal
    * source, pin and watchlist mode funnels through the same gate. */
   marketScope?: 'all' | 'real' | 'otc'
+  /** REGIME FILTER: only pairs currently in one of these regimes (up / down / range) are fed to the strategy; empty = off */
+  regimeFilter?: ('up' | 'down' | 'range')[]
+  /** timeframe the regime is read on; empty = this trader's own timeframe */
+  regimeTf?: string
   /** Scales the stake with how strong THIS signal is, instead of every
    * trade risking the same flat `stake`. Uses the same 0-100 confidence
    * every source already reports on its ScreenRow (raw |score|-derived for
@@ -573,7 +579,7 @@ export class ModeService {
   ]
 
   private static stripOtc(asset: string): string {
-    return asset.endsWith('-OTC') ? asset.slice(0, -4) : asset
+    return otcBase(asset)
   }
 
   /** Which correlation group (index into CORRELATION_GROUPS) an asset
@@ -694,6 +700,8 @@ export class ModeService {
             : [],
           watchlistMode: c.watchlistMode === 'exclude' ? 'exclude' : 'only',
           marketScope: c.marketScope === 'real' || c.marketScope === 'otc' ? c.marketScope : 'all',
+          regimeFilter: cleanRegimeWants(c.regimeFilter),
+          regimeTf: cleanRegimeTf(c.regimeTf),
           smartStaking: typeof c.smartStaking === 'boolean' ? c.smartStaking : false,
           correlationGuard: typeof c.correlationGuard === 'boolean' ? c.correlationGuard : true,
           poolMode: c.poolMode === 'setups' ? 'setups' : c.poolMode === 'best' ? 'best' : 'all',
@@ -1263,7 +1271,7 @@ export class ModeService {
                     asset,
                     name: inst?.name ?? asset,
                     category: (inst?.category ?? 'forex') as AssetCategory,
-                    otc: inst?.otc ?? asset.endsWith('-OTC'),
+                    otc: inst?.otc ?? isOtcTicker(asset),
                     tf: this.config.tf,
                     price: followerCandles[followerCandles.length - 1]?.close ?? 0,
                     score,
@@ -1385,7 +1393,7 @@ export class ModeService {
                   asset,
                   name: inst?.name ?? asset,
                   category: 'forex' as AssetCategory,
-                  otc: inst?.otc ?? asset.endsWith('-OTC'),
+                  otc: inst?.otc ?? isOtcTicker(asset),
                   tf: this.config.tf,
                   price: acCandles[acCandles.length - 1]?.close ?? 0,
                   score,
@@ -1514,7 +1522,7 @@ export class ModeService {
                   asset,
                   name: inst?.name ?? asset,
                   category: (inst?.category ?? 'forex') as AssetCategory,
-                  otc: inst?.otc ?? asset.endsWith('-OTC'),
+                  otc: inst?.otc ?? isOtcTicker(asset),
                   tf: this.config.tf,
                   price: candles[candles.length - 1]?.close ?? 0,
                   score,
@@ -1602,7 +1610,7 @@ export class ModeService {
                   asset,
                   name: inst?.name ?? asset,
                   category: (inst?.category ?? 'forex') as AssetCategory,
-                  otc: inst?.otc ?? asset.endsWith('-OTC'),
+                  otc: inst?.otc ?? isOtcTicker(asset),
                   tf: this.config.tf,
                   price: candles[candles.length - 1]?.close ?? 0,
                   score,
@@ -1745,7 +1753,7 @@ export class ModeService {
                   asset,
                   name: inst?.name ?? asset,
                   category: (inst?.category ?? 'forex') as AssetCategory,
-                  otc: inst?.otc ?? asset.endsWith('-OTC'),
+                  otc: inst?.otc ?? isOtcTicker(asset),
                   tf: this.config.tf,
                   price: candles[candles.length - 1]?.close ?? 0,
                   score,
@@ -1852,7 +1860,7 @@ export class ModeService {
                   asset,
                   name: inst?.name ?? asset,
                   category: (inst?.category ?? 'forex') as AssetCategory,
-                  otc: inst?.otc ?? asset.endsWith('-OTC'),
+                  otc: inst?.otc ?? isOtcTicker(asset),
                   tf: this.config.tf,
                   price,
                   score,
@@ -1938,7 +1946,7 @@ export class ModeService {
                   asset,
                   name: inst?.name ?? asset,
                   category: (inst?.category ?? 'forex') as AssetCategory,
-                  otc: inst?.otc ?? asset.endsWith('-OTC'),
+                  otc: inst?.otc ?? isOtcTicker(asset),
                   tf: this.config.tf,
                   price: pred.price,
                   score,
@@ -2017,7 +2025,7 @@ export class ModeService {
           asset: row.asset,
           name: inst?.name ?? row.asset,
           category: (inst?.category ?? 'forex') as AssetCategory,
-          otc: inst?.otc ?? row.asset.endsWith('-OTC'),
+          otc: inst?.otc ?? isOtcTicker(row.asset),
           tf: this.config.tf,
           price: sig.price,
           score,
@@ -2110,7 +2118,7 @@ export class ModeService {
           asset: row.asset,
           name: inst?.name ?? row.asset,
           category: (inst?.category ?? 'forex') as AssetCategory,
-          otc: inst?.otc ?? row.asset.endsWith('-OTC'),
+          otc: inst?.otc ?? isOtcTicker(row.asset),
           tf: this.config.tf,
           price: sig.price,
           score,
@@ -2191,7 +2199,7 @@ export class ModeService {
                   asset,
                   name: inst?.name ?? asset,
                   category: (inst?.category ?? 'forex') as AssetCategory,
-                  otc: inst?.otc ?? asset.endsWith('-OTC'),
+                  otc: inst?.otc ?? isOtcTicker(asset),
                   tf: this.config.tf,
                   price,
                   score: result.score,
@@ -2408,7 +2416,7 @@ export class ModeService {
                     asset,
                     name: inst?.name ?? asset,
                     category: (inst?.category ?? 'forex') as AssetCategory,
-                    otc: inst?.otc ?? asset.endsWith('-OTC'),
+                    otc: inst?.otc ?? isOtcTicker(asset),
                     tf: this.config.tf,
                     price: followerCandles[followerCandles.length - 1]?.close ?? 0,
                     score,
@@ -2816,7 +2824,7 @@ export class ModeService {
             ? resolveMemberSpecs(partialDirPins ? Array.from(new Set([...dirIds, ...ids])) : dirIds)
             : liveSpecs
         if (!assetSpecs.length) continue
-        const assetOtc = asset.endsWith('-OTC')
+        const assetOtc = isOtcTicker(asset)
         const votes: Array<{ id: string; direction: 'call' | 'put'; score: number }> = []
         let price = 0
         for (const s of assetSpecs) {
@@ -3343,13 +3351,18 @@ export class ModeService {
    * candidate loop isn't wasting cycles on assets it can never trade. */
   /** false when the Feed-family setting excludes this ticker ('real' drops every -OTC ticker, 'otc' keeps nothing else) */
   private scopeAllows(asset: string): boolean {
-    const otc = asset.toUpperCase().includes('-OTC')
+    const otc = isOtcTicker(asset)
     if (this.config.marketScope === 'real') return !otc
     if (this.config.marketScope === 'otc') return otc
     return true
   }
+  private regimeOk(asset: string): boolean {
+    let reader: RegimeReader | undefined
+    try { reader = this.ctx.use<RegimeReader>('regimescan') } catch { reader = undefined }
+    return regimeAllows(reader, asset, this.config as RegimeFilterConfig, String(this.config.tf))
+  }
   private candidatePool(openAll: string[]): string[] {
-    const open = openAll.filter((a) => this.scopeAllows(a)) // scope first: an out-of-scope pair never enters any pool, scan, auto-discover pass or warm-feed pin list
+    const open = openAll.filter((a) => this.scopeAllows(a) && this.regimeOk(a)) // scope first: an out-of-scope pair never enters any pool, scan, auto-discover pass or warm-feed pin list
     // 'best' = the Signal tab's Best pairs board supplies the pairs; the watchlist is ignored
     if (this.config.poolMode === 'best') return this.bestPool(open)
     let base = open
@@ -3506,7 +3519,7 @@ export class ModeService {
     } catch {
       // market plugin not loaded - capability gating disabled
     }
-    if (this.config.avoidDeadHours === true && !asset.endsWith('-OTC') && this.isDeadHour()) return true
+    if (this.config.avoidDeadHours === true && !isOtcTicker(asset) && this.isDeadHour()) return true
     const rejectedUntil = this.assetRejectedUntil.get(asset) ?? 0
     if (this.now() < rejectedUntil) return true
     const last = this.rt.lastAssetTs.get(asset) ?? 0
@@ -3932,6 +3945,8 @@ export class ModeService {
     if (patch.avoidDeadHours !== undefined) this.config.avoidDeadHours = Boolean(patch.avoidDeadHours)
     if (patch.watchlistMode !== undefined) this.config.watchlistMode = patch.watchlistMode === 'exclude' ? 'exclude' : 'only'
     if (patch.marketScope !== undefined) this.config.marketScope = patch.marketScope === 'real' || patch.marketScope === 'otc' ? patch.marketScope : 'all'
+    if (patch.regimeFilter !== undefined) this.config.regimeFilter = cleanRegimeWants(patch.regimeFilter)
+    if (patch.regimeTf !== undefined) this.config.regimeTf = cleanRegimeTf(patch.regimeTf)
     if (patch.minPayoutPct !== undefined) this.config.minPayoutPct = clamp(numCur(patch.minPayoutPct, this.config.minPayoutPct ?? 70), 0, 98)
     if (patch.volGate !== undefined) this.config.volGate = patch.volGate === 'avoid-volatile' ? 'avoid-volatile' : 'off'
     if (patch.stakePlan !== undefined) {

@@ -29,6 +29,8 @@ import type { OsMode } from './os-mode'
 import type { MetaStrategyService } from './metastrategy'
 import { fibEvidence, MIN_BARS } from '../analytics/brain'
 import { chatComplete, type ChatMessage } from '../lib/llm'
+import { inMarketScope } from '../lib/otc'
+import { regimeAllows, cleanRegimeWants, cleanRegimeTf, type RegimeFilterConfig, type RegimeReader } from '../lib/regimeFilter'
 
 const LIQUID_CANDIDATES = ['EURUSD', 'GBPUSD', 'USDJPY', 'AUDUSD', 'XAUUSD', 'BTCUSD']
 /** hard ceiling on the watchlist (all-pairs mode watches every open pair up to this many) */
@@ -86,6 +88,10 @@ export interface BrainTraderConfig {
   /** 'all' = every open pair in the scope below; 'selected' = only the pairs in `assets` */
   watchMode: 'all' | 'selected'
   marketScope: 'all' | 'real' | 'otc'
+  /** REGIME FILTER: only pairs currently in one of these regimes (up / down / range) are fed to the strategy; empty = off */
+  regimeFilter?: ('up' | 'down' | 'range')[]
+  /** timeframe the regime is read on; empty = this trader's own timeframe */
+  regimeTf?: string
   cooldownSec: number
   /** the pairs to watch when watchMode is 'selected' */
   assets?: string[]
@@ -588,6 +594,11 @@ export class BrainTraderService {
     return this.log.slice(-Math.max(1, Math.min(LOG_CAP, limit))).reverse()
   }
 
+  private regimeOk(asset: string): boolean {
+    let reader: RegimeReader | undefined
+    try { reader = this.ctx.use<RegimeReader>('regimescan') } catch { reader = undefined }
+    return regimeAllows(reader, asset, this.config as RegimeFilterConfig, String(this.config.tf))
+  }
   configure(patch: Partial<BrainTraderConfig>): BrainTraderConfig {
     const before = JSON.stringify(this.config.stakePlan ?? null)
     this.config = sanitize({ ...this.config, ...patch })
@@ -605,7 +616,7 @@ export class BrainTraderService {
   /** The pairs to scan, in a stable order. 'all' = every OPEN pair inside the real/OTC scope (liquid majors first); 'selected' = the
    * chosen pairs that are open right now (a selected pair whose market is closed is simply skipped until it opens). */
   private candidatePool(): string[] {
-    const inScope = this.market.listAssets().filter((a) => a.open && (this.config.marketScope === 'all' || (this.config.marketScope === 'otc') === Boolean(a.otc)))
+    const inScope = this.market.listAssets().filter((a) => a.open && inMarketScope(this.config.marketScope, a) && this.regimeOk(a.ticker))
     const tickers = inScope.map((a) => a.ticker)
     if (this.config.watchMode === 'selected') {
       const open = new Set(tickers)
@@ -987,6 +998,8 @@ function sanitize(c: BrainTraderConfig): BrainTraderConfig {
     kind: (typeof c.kind === 'string' && c.kind ? c.kind : DEFAULT_CONFIG.kind) as TradeKind,
     watchMode: c.watchMode === 'selected' ? 'selected' : 'all',
     marketScope: c.marketScope === 'real' || c.marketScope === 'otc' ? c.marketScope : 'all',
+    regimeFilter: cleanRegimeWants(c.regimeFilter),
+    regimeTf: cleanRegimeTf(c.regimeTf),
     cooldownSec: Math.max(0, num(c.cooldownSec, DEFAULT_CONFIG.cooldownSec)),
     assets: Array.isArray(c.assets) ? [...new Set(c.assets.filter((a): a is string => typeof a === 'string' && a.length > 0))].slice(0, MAX_ASSETS) : undefined,
     stakePlan: sanitizeStakePlan(c.stakePlan),

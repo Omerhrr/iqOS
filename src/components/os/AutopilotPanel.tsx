@@ -1760,8 +1760,8 @@ function ExpiryMinutes({ value, onChange }: { value: number | null | undefined; 
 /** Small tab strip used inside the three trader config dialogs so a long form is split by topic instead of one scroll. */
 /** HOW THIS TRADER FINDS PAIRS - the same three modes Meta Trader uses: every open pair in rotating windows, only pairs the Trading Plan scan rates favourable, or the Signal tab's Best Pairs board. */
 function PairFinding({ d, p, defaultBatch, showGuard }: {
-  d: { poolMode?: 'all' | 'setups' | 'best'; scanBatch?: number; setupScanSec?: number; setupMinQuality?: number; correlationGuard?: boolean }
-  p: (patch: { poolMode?: 'all' | 'setups' | 'best'; scanBatch?: number; setupScanSec?: number; setupMinQuality?: number; correlationGuard?: boolean }) => void
+  d: { poolMode?: 'all' | 'setups' | 'best'; scanBatch?: number; setupScanSec?: number; setupMinQuality?: number; correlationGuard?: boolean; regimeFilter?: ('up' | 'down' | 'range')[]; regimeTf?: string }
+  p: (patch: { poolMode?: 'all' | 'setups' | 'best'; scanBatch?: number; setupScanSec?: number; setupMinQuality?: number; correlationGuard?: boolean; regimeFilter?: ('up' | 'down' | 'range')[]; regimeTf?: string }) => void
   defaultBatch: number
   showGuard: boolean
 }) {
@@ -1799,6 +1799,24 @@ function PairFinding({ d, p, defaultBatch, showGuard }: {
           <Label className="text-[9px] uppercase tracking-wider text-[#4b5a72]" title="minimum plan-setup quality, 0-100">Min quality</Label>
           <Input type="number" min={0} max={100} disabled={mode !== 'setups'} value={d.setupMinQuality ?? 0} onChange={(e) => p({ setupMinQuality: num(e.target.value, 0, 100, 0) })} className="mt-1 h-8 border-[#1c2739] bg-[#101828] font-mono text-[11px] text-[#e2e8f0] disabled:opacity-40" />
         </div>
+      </div>
+      <div className="space-y-1">
+        <p className="text-[10px] text-[#c7d2e3]">Regime filter</p>
+        <div className="flex flex-wrap items-center gap-1">
+          {([['up', 'Uptrend'], ['down', 'Downtrend'], ['range', 'Ranging']] as const).map(([k, label]) => {
+            const on = (d.regimeFilter ?? []).includes(k)
+            return (
+              <button key={k} type="button" onClick={() => p({ regimeFilter: on ? (d.regimeFilter ?? []).filter((x) => x !== k) : [...(d.regimeFilter ?? []), k] })}
+                className={`rounded px-2 py-1 text-[10px] font-bold uppercase tracking-wider ${on ? 'bg-cyan-500/15 text-cyan-300' : 'bg-[#101828] text-[#7c8aa5] hover:text-[#dbe4f0]'}`}>{label}</button>
+            )
+          })}
+          <select value={d.regimeTf ?? ''} onChange={(e) => p({ regimeTf: e.target.value })} disabled={!(d.regimeFilter ?? []).length}
+            className="h-7 rounded border border-[#1c2739] bg-[#101828] px-1 font-mono text-[10px] text-[#e2e8f0] disabled:opacity-40">
+            <option value="">own timeframe</option>
+            {TIMEFRAMES.map((t) => <option key={t} value={t}>{t}</option>)}
+          </select>
+        </div>
+        <p className="text-[8px] leading-relaxed text-[#3d4c66]">{(d.regimeFilter ?? []).length ? 'only pairs whose current regime (Regime tab classifier, last 40 candles) is one of the ticked ones are fed to the strategy; choppy / unreadable pairs are skipped.' : 'off: every pair in the pool is fed to the strategy.'}</p>
       </div>
       {showGuard && (
         <div className="flex items-center justify-between gap-2">

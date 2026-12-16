@@ -4,6 +4,7 @@
 // payouts per trade kind, leverage, schedule and the live iqair instrument id.
 
 import type { AssetCategory, AssetInfo } from './types'
+import { isOtcTicker, otcBase } from './lib/otc'
 
 type Row = [
   ticker: string,
@@ -187,7 +188,7 @@ function build(rows: Row[]): AssetInfo[] {
       ticker,
       name,
       category,
-      otc: ticker.endsWith('-OTC'),
+      otc: isOtcTicker(ticker),
       basePrice,
       pip,
       volatility,
@@ -259,7 +260,7 @@ export function isInstrumentOpen(a: AssetInfo, now = new Date()): boolean {
     // trades only nights/weekends, while SNAP itself is in session. Falls
     // back to open=true if the sibling can't be found, so incomplete catalog
     // metadata never wrongly blocks trading.
-    const siblingTicker = a.ticker.replace(/-OTC$/, '')
+    const siblingTicker = otcBase(a.ticker)
     const sibling = UNIVERSE_MAP.get(siblingTicker)
     if (!sibling || sibling.ticker === a.ticker) return true
     return !isInstrumentOpen(sibling, now)

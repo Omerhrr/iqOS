@@ -81,6 +81,8 @@ import { correlatedWith, ScanRotation } from '../analytics/correlation'
 import { AMBIGUOUS_LOCK_SEC, finiteOr, isAmbiguousOrder, staleFeedReason } from '../analytics/traderguard'
 import { scanSetups, excludeHeld, SetupCache } from '../analytics/setupscan'
 import type { SignalService } from './signal'
+import { inMarketScope } from '../lib/otc'
+import { regimeAllows, cleanRegimeWants, cleanRegimeTf, type RegimeFilterConfig, type RegimeReader } from '../lib/regimeFilter'
 
 const clamp = (v: number, lo: number, hi: number) => Math.min(hi, Math.max(lo, v))
 const finGte = (v: number, floor: number): boolean => Number.isFinite(v) && v >= floor
@@ -267,6 +269,10 @@ export interface MetaTraderConfig {
    * blitz, 300s digital), same convention as the auto-trader's own. */
   expirySec?: number
   marketScope: 'all' | 'real' | 'otc'
+  /** REGIME FILTER: only pairs currently in one of these regimes (up / down / range) are fed to the strategy; empty = off */
+  regimeFilter?: ('up' | 'down' | 'range')[]
+  /** timeframe the regime is read on; empty = this trader's own timeframe */
+  regimeTf?: string
   /** per-asset re-entry cooldown in seconds - 0 (default) = off. Added per
    * direct instruction; UNLIKE the auto-trader's cooldownSec, there is no
    * hard floor here - 0 really does mean no cooldown at all. */
@@ -463,6 +469,8 @@ export class MetaTraderService {
               )
             : undefined,
         marketScope: saved.marketScope === 'real' || saved.marketScope === 'otc' ? saved.marketScope : 'all',
+        regimeFilter: cleanRegimeWants(saved.regimeFilter),
+        regimeTf: cleanRegimeTf(saved.regimeTf),
         cooldownSec: Math.max(0, Math.round(num(saved.cooldownSec, DEFAULT_META_TRADER.cooldownSec))),
         globalCooldownSec: Math.max(0, Math.round(num(saved.globalCooldownSec, DEFAULT_META_TRADER.globalCooldownSec))),
         scanBatch: Math.min(150, Math.max(10, Math.round(num(saved.scanBatch, MAX_TICK_CANDIDATES)))),
@@ -780,7 +788,7 @@ export class MetaTraderService {
   pinnedAssets(): string[] {
     if (!this.config.enabled || !this.subMinuteScan()) return []
     try {
-      const open = this.market.listAssets().filter((a) => a.open && (this.config.marketScope === 'all' || (this.config.marketScope === 'otc') === Boolean(a.otc))).map((a) => a.ticker)
+      const open = this.market.listAssets().filter((a) => a.open && inMarketScope(this.config.marketScope, a) && this.regimeOk(a.ticker)).map((a) => a.ticker)
       const configured = this.config.assets?.length ? this.config.assets.filter((a) => open.includes(a)) : undefined
       return (configured ?? [...LIQUID_CANDIDATES.filter((a) => open.includes(a)), ...open.filter((a) => !LIQUID_CANDIDATES.includes(a))]).slice(0, SUB_MINUTE_CAP)
     } catch {
@@ -844,6 +852,8 @@ export class MetaTraderService {
     }
     if (patch.marketScope !== undefined && (patch.marketScope === 'all' || patch.marketScope === 'real' || patch.marketScope === 'otc'))
       this.config.marketScope = patch.marketScope
+    if (patch.regimeFilter !== undefined) this.config.regimeFilter = cleanRegimeWants(patch.regimeFilter)
+    if (patch.regimeTf !== undefined) this.config.regimeTf = cleanRegimeTf(patch.regimeTf)
     if (patch.cooldownSec !== undefined) this.config.cooldownSec = Math.max(0, Math.round(num(patch.cooldownSec, this.config.cooldownSec)))
     if (patch.globalCooldownSec !== undefined) this.config.globalCooldownSec = Math.max(0, Math.round(num(patch.globalCooldownSec, this.config.globalCooldownSec)))
     if (patch.useScriptExpiry !== undefined) this.config.useScriptExpiry = patch.useScriptExpiry === true
@@ -920,7 +930,7 @@ export class MetaTraderService {
       const board = this.ctx.use<SignalService>('signal').best(this.config.tf)
       if (board.ok) names = board.leaderboard.map((r) => r.asset)
     } catch { names = [] }
-    const open = new Set(this.market.listAssets().filter((a) => a.open && (this.config.marketScope === 'all' || (this.config.marketScope === 'otc') === Boolean(a.otc))).map((a) => a.ticker))
+    const open = new Set(this.market.listAssets().filter((a) => a.open && inMarketScope(this.config.marketScope, a) && this.regimeOk(a.ticker)).map((a) => a.ticker))
     return names.filter((a) => open.has(a)).slice(0, this.scanBatch())
       .filter((a) => !this.hasOpenOn(a))
       .filter((a) => (this.assetCooldownUntil.get(a) ?? 0) <= this.now())
@@ -928,7 +938,7 @@ export class MetaTraderService {
   }
 
   private candidatePool(): string[] {
-    const open = this.market.listAssets().filter((a) => a.open && (this.config.marketScope === 'all' || (this.config.marketScope === 'otc') === Boolean(a.otc)))
+    const open = this.market.listAssets().filter((a) => a.open && inMarketScope(this.config.marketScope, a) && this.regimeOk(a.ticker))
     const tickers = open.map((a) => a.ticker)
     // Watchlist override (same contract as Omni Trader's `assets` field) -
     // when set, scan ONLY these tickers (still market-scope/open filtered
@@ -946,6 +956,13 @@ export class MetaTraderService {
       .filter((a) => !this.hasOpenOn(a))
       .filter((a) => (this.assetCooldownUntil.get(a) ?? 0) <= this.now())
       .filter((a) => (this.rejectedUntil.get(a) ?? 0) <= this.now())
+  }
+
+  /** regime filter gate (lib/regimeFilter.ts): true when the filter is off or the pair's current regime is one of the wanted ones */
+  private regimeOk(asset: string): boolean {
+    let reader: RegimeReader | undefined
+    try { reader = this.ctx.use<RegimeReader>('regimescan') } catch { reader = undefined }
+    return regimeAllows(reader, asset, this.config as RegimeFilterConfig, String(this.config.tf))
   }
 
   private assetInfo(ticker: string) {
@@ -973,7 +990,7 @@ export class MetaTraderService {
       /* no mode plugin - treat as human (safe default), nothing trades */
     }
     if (mode !== 'auto') return
-    try { const all = this.market.listAssets().filter((a) => a.open && (this.config.marketScope === 'all' || (this.config.marketScope === 'otc') === Boolean(a.otc))).map((a) => a.ticker); this.rotation.advance(this.config.assets?.length ? this.config.assets.filter((a) => all.includes(a)) : [...LIQUID_CANDIDATES.filter((a) => all.includes(a)), ...all.filter((a) => !LIQUID_CANDIDATES.includes(a))], this.scanBatch()) } catch { /* market unavailable - keep the current window */ }
+    try { const all = this.market.listAssets().filter((a) => a.open && inMarketScope(this.config.marketScope, a) && this.regimeOk(a.ticker)).map((a) => a.ticker); this.rotation.advance(this.config.assets?.length ? this.config.assets.filter((a) => all.includes(a)) : [...LIQUID_CANDIDATES.filter((a) => all.includes(a)), ...all.filter((a) => !LIQUID_CANDIDATES.includes(a))], this.scanBatch()) } catch { /* market unavailable - keep the current window */ }
     if (this.config.stakePlan && this.rt.halted) {
       this.rt.lastRejection = 'compound cycle halted on a loss - restart to trade again'
       return

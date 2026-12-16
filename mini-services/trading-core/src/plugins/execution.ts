@@ -25,6 +25,7 @@ import { classifySession } from '../analytics/session'
 import { brokerSettleDecision, type BrokerLookupResult } from '../analytics/brokersettle'
 import { brokerNowMs, noteOrderRtt, orderLeadMs, sleepUntilBroker, startBrokerClockSync, brokerClockInfo } from '../lib/brokerclock'
 import { DEFAULT_ENTRY_TIMING, normalizeEntryTiming, planEntry, predictNominal, describePlan, type EntryTimingConfig, type EntryPlan } from '../analytics/entrytiming'
+import { isOtcTicker } from '../lib/otc'
 
 export interface RiskConfig {
   maxStake: number
@@ -442,7 +443,7 @@ export class ExecutionService {
     if (bad(req.strikeOffsetPct, -50, 50)) return { ok: false, error: 'invalid strike offset' }
     if (bad(req.leverage, 1, 1000)) return { ok: false, error: 'invalid leverage' }
     if (bad(req.tp, 0, 100_000) || bad(req.sl, 0, 100_000)) return { ok: false, error: 'invalid tp/sl' }
-    const isOtcTicker = req.asset.toUpperCase().includes('-OTC')
+    const isOtcTicker = isOtcTicker(req.asset)
     if (req.marketScope === 'real' && isOtcTicker) return { ok: false, error: `market scope is REAL only - ${req.asset} is an OTC feed, skipped` }
     if (req.marketScope === 'otc' && !isOtcTicker) return { ok: false, error: `market scope is OTC only - ${req.asset} is a real feed, skipped` }
     // OTC JUMP GATE (plugins/otcwatch.ts): an OTC pair re-anchors with a random-sign jump at a fixed daily time; an entry whose expiry spans it is pure variance
