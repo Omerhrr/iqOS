@@ -152,12 +152,29 @@ def _reindex_norm():
         _digital_norm.setdefault(_norm_key(t), t)
 
 
+_TICKER_ALTS = {
+    "XAUUSD": ("XAUUSD-op", "XAUUSD-OP"),
+    "GOLD": ("XAUUSD-op", "XAUUSD-OP"),
+    "XAGUSD": ("XAGUSD-op", "XAGUSD-OP"),
+}
+
+
 def _alias_ticker(ticker, table, norm):
     """Exact match first, then the normalized alias dialect
     (EURUSD_otc -> EURUSD-OTC). Returns the ACCOUNT-format ticker or None."""
     if ticker in table:
         return ticker
-    return norm.get(_norm_key(ticker))
+    hit = norm.get(_norm_key(ticker))
+    if hit:
+        return hit
+    # the options table spells metals with an "-op" suffix (XAUUSD-op), a different instrument from the CFD/margin XAUUSD
+    for alt in _TICKER_ALTS.get(str(ticker or "").strip().upper(), ()):
+        if alt in table:
+            return alt
+        hit = norm.get(_norm_key(alt))
+        if hit:
+            return hit
+    return None
 
 
 def _is_otc_ticker(ticker):
