@@ -1,0 +1,345 @@
+# MS Fib Quarters - market-structure break -> opposing candle -> Fibonacci quarter zone (0 / 25 / 50 / 75 / 100 %)
+# Port of the TradingView "MS Fib Quarters" indicator. It is a DRAWING script (draw.*): load it from the Drawing Studio / the SCR button on the chart.
+# It replays the last `history` closed bars from scratch every time, exactly as the Pine script walks them bar by bar:
+#   swing high / low (pivot, `swingLen` bars each side) -> a close beyond the swing is a BOS (same direction as the last break) or a CHoCH (opposite direction)
+#   -> the opposing candle before the break (last one, or the extreme one) gives the 0-100% range -> zones are tracked until mitigated.
+# Differences from TradingView: zones are drawn from their origin bar to the newest bar (lines carry on to the right); there are no alerts; the walk starts at the
+# oldest bar of the window, so swings from before the window are unknown.
+input swingLen = 3 min 1 max 50 "Swing length (bars each side)"
+input trigger = 0 min 0 max 2 "Zone trigger: 0 = BOS only, 1 = CHoCH only, 2 = both"
+input showStruct = 1 min 0 max 1 "Draw BOS / CHoCH lines (1 = yes, 0 = no)"
+input maxLook = 50 min 5 max 300 "Max opposing-candle lookback (bars)"
+input candleMode = 1 min 0 max 1 "Opposing candle: 0 = last one, 1 = extreme one"
+input rangeSrc = 0 min 0 max 1 "Range measured from: 0 = wicks, 1 = bodies"
+input legExt = 1 min 0 max 1 "Anchor far edge to the leg extreme (1 = yes)"
+input mitMode = 3 min 0 max 3 "Mitigation: 0 = never, 1 = touch, 2 = 50% level, 3 = close beyond the zone"
+input keepMit = 0 min 0 max 1 "Keep mitigated zones, frozen grey (1 = yes)"
+input filterOv = 0 min 0 max 1 "Filter overlapping zones (1 = yes)"
+input ovMode = 0 min 0 max 1 "Overlap: 0 = keep newest, 1 = keep oldest"
+input ovSame = 0 min 0 max 1 "Overlap filter only within the same direction (1 = yes)"
+input maxZones = 2 min 1 max 20 "Max zones kept at once"
+input history = 500 min 100 max 1500 "Closed bars scanned"
+
+let n = if(len(px.close) < history, len(px.close), history)
+let O = []
+let H = []
+let L = []
+let C = []
+for j = 0 to n - 1
+  let k = n - j
+  O.push(px.open[-k])
+  H.push(px.high[-k])
+  L.push(px.low[-k])
+  C.push(px.close[-k])
+end
+
+let hasSH = 0
+let lastSH = 0
+let lastSHbar = 0
+let shBroken = 0
+let hasSL = 0
+let lastSL = 0
+let lastSLbar = 0
+let slBroken = 0
+let bias = 0
+
+# zones, kept in parallel arrays (alive = still in the list)
+let zBull = []
+let zOrig = []
+let zConf = []
+let zTop = []
+let zBot = []
+let zAlive = []
+let zMit = []
+let zMitBar = []
+# structure breaks to draw
+let sPrice = []
+let sFrom = []
+let sTo = []
+let sBull = []
+let sTag = []
+
+for j = 0 to n - 1
+  let qBull = []
+  let qOb = []
+  let qTop = []
+  let qBot = []
+  # --- swings: a pivot is confirmed swingLen bars after it formed
+  if j >= 2 * swingLen
+    let p = j - swingLen
+    let isPh = 1
+    let isPl = 1
+    for q = p - swingLen to p + swingLen
+      if q != p
+        if q < p
+          if H.get(q) >= H.get(p)
+            isPh = 0
+          end
+          if L.get(q) <= L.get(p)
+            isPl = 0
+          end
+        else
+          if H.get(q) > H.get(p)
+            isPh = 0
+          end
+          if L.get(q) < L.get(p)
+            isPl = 0
+          end
+        end
+      end
+    end
+    if isPh == 1
+      hasSH = 1
+      lastSH = H.get(p)
+      lastSHbar = p
+      shBroken = 0
+    end
+    if isPl == 1
+      hasSL = 1
+      lastSL = L.get(p)
+      lastSLbar = p
+      slBroken = 0
+    end
+  end
+
+  # --- bullish break: close above the last unbroken swing high
+  if hasSH == 1 and shBroken == 0 and C.get(j) > lastSH
+    shBroken = 1
+    let isChoch = if(bias == -1, 1, 0)
+    bias = 1
+    sPrice.push(lastSH)
+    sFrom.push(lastSHbar)
+    sTo.push(j)
+    sBull.push(1)
+    sTag.push(if(isChoch == 1, "CHoCH", "BOS"))
+    let allow = if(trigger == 2 or (trigger == 0 and isChoch == 0) or (trigger == 1 and isChoch == 1), 1, 0)
+    let lb = if(j - lastSHbar < maxLook, j - lastSHbar, maxLook)
+    if allow == 1 and lb >= 1
+      let off = -1
+      let best = 1000000000000
+      for i = 1 to lb
+        let b = j - i
+        if C.get(b) < O.get(b)
+          if candleMode == 0
+            if off == -1
+              off = i
+            end
+          elseif L.get(b) < best
+            best = L.get(b)
+            off = i
+          end
+        end
+      end
+      if off == -1
+        for i = 1 to lb
+          if L.get(j - i) < best
+            best = L.get(j - i)
+            off = i
+          end
+        end
+      end
+      if off > 0
+        let ob = j - off
+        let top = if(rangeSrc == 0, H.get(ob), max(O.get(ob), C.get(ob)))
+        let bot = if(rangeSrc == 0, L.get(ob), if(O.get(ob) < C.get(ob), O.get(ob), C.get(ob)))
+        if legExt == 1
+          for i = 0 to lb
+            let b = j - i
+            let legLow = if(rangeSrc == 0, L.get(b), if(O.get(b) < C.get(b), O.get(b), C.get(b)))
+            if legLow < bot
+              bot = legLow
+            end
+          end
+        end
+        if top > bot
+          qBull.push(1)
+          qOb.push(ob)
+          qTop.push(top)
+          qBot.push(bot)
+        end
+      end
+    end
+  end
+
+  # --- bearish break: close below the last unbroken swing low
+  if hasSL == 1 and slBroken == 0 and C.get(j) < lastSL
+    slBroken = 1
+    let isChoch = if(bias == 1, 1, 0)
+    bias = -1
+    sPrice.push(lastSL)
+    sFrom.push(lastSLbar)
+    sTo.push(j)
+    sBull.push(0)
+    sTag.push(if(isChoch == 1, "CHoCH", "BOS"))
+    let allow = if(trigger == 2 or (trigger == 0 and isChoch == 0) or (trigger == 1 and isChoch == 1), 1, 0)
+    let lb = if(j - lastSLbar < maxLook, j - lastSLbar, maxLook)
+    if allow == 1 and lb >= 1
+      let off = -1
+      let best = -1000000000000
+      for i = 1 to lb
+        let b = j - i
+        if C.get(b) > O.get(b)
+          if candleMode == 0
+            if off == -1
+              off = i
+            end
+          elseif H.get(b) > best
+            best = H.get(b)
+            off = i
+          end
+        end
+      end
+      if off == -1
+        for i = 1 to lb
+          if H.get(j - i) > best
+            best = H.get(j - i)
+            off = i
+          end
+        end
+      end
+      if off > 0
+        let ob = j - off
+        let top = if(rangeSrc == 0, H.get(ob), max(O.get(ob), C.get(ob)))
+        let bot = if(rangeSrc == 0, L.get(ob), if(O.get(ob) < C.get(ob), O.get(ob), C.get(ob)))
+        if legExt == 1
+          for i = 0 to lb
+            let b = j - i
+            let legHigh = if(rangeSrc == 0, H.get(b), max(O.get(b), C.get(b)))
+            if legHigh > top
+              top = legHigh
+            end
+          end
+        end
+        if top > bot
+          qBull.push(0)
+          qOb.push(ob)
+          qTop.push(top)
+          qBot.push(bot)
+        end
+      end
+    end
+  end
+
+  # --- add the zones queued by this bar's breaks (overlap filter first)
+  for qi = 0 to len(qBull) - 1
+    let add = 1
+    let qb = qBull.get(qi)
+    let qt = qTop.get(qi)
+    let qo = qBot.get(qi)
+    if filterOv == 1
+      for zi = len(zBull) - 1 to 0 step -1
+        if add == 1 and zAlive.get(zi) == 1 and zMit.get(zi) == 0
+          let dirMatch = if(ovSame == 0 or zBull.get(zi) == qb, 1, 0)
+          if dirMatch == 1 and qo <= zTop.get(zi) and qt >= zBot.get(zi)
+            if ovMode == 0
+              zAlive.set(zi, 0)
+            else
+              add = 0
+            end
+          end
+        end
+      end
+    end
+    if add == 1
+      zBull.push(qb)
+      zOrig.push(qOb.get(qi))
+      zConf.push(j)
+      zTop.push(qt)
+      zBot.push(qo)
+      zAlive.push(1)
+      zMit.push(0)
+      zMitBar.push(0)
+    end
+  end
+
+  # --- keep at most maxZones zones: the oldest go first
+  let live = 0
+  for zi = 0 to len(zBull) - 1
+    live = live + zAlive.get(zi)
+  end
+  for zi = 0 to len(zBull) - 1
+    if live > maxZones and zAlive.get(zi) == 1
+      zAlive.set(zi, 0)
+      live = live - 1
+    end
+  end
+
+  # --- mitigation, judged on this bar's close
+  if mitMode > 0
+    for zi = 0 to len(zBull) - 1
+      if zAlive.get(zi) == 1 and zMit.get(zi) == 0 and j > zConf.get(zi)
+        let isB = zBull.get(zi)
+        let mid = zBot.get(zi) + (zTop.get(zi) - zBot.get(zi)) * 0.5
+        let hit = 0
+        if mitMode == 1
+          if isB == 1 and L.get(j) <= zTop.get(zi)
+            hit = 1
+          end
+          if isB == 0 and H.get(j) >= zBot.get(zi)
+            hit = 1
+          end
+        elseif mitMode == 2
+          if isB == 1 and L.get(j) <= mid
+            hit = 1
+          end
+          if isB == 0 and H.get(j) >= mid
+            hit = 1
+          end
+        else
+          if isB == 1 and C.get(j) < zBot.get(zi)
+            hit = 1
+          end
+          if isB == 0 and C.get(j) > zTop.get(zi)
+            hit = 1
+          end
+        end
+        if hit == 1
+          zMit.set(zi, 1)
+          zMitBar.set(zi, j)
+          if keepMit == 0
+            zAlive.set(zi, 0)
+          end
+        end
+      end
+    end
+  end
+end
+
+# --- draw: structure breaks (the most recent 40)
+if showStruct == 1
+  let first = if(len(sPrice) > 40, len(sPrice) - 40, 0)
+  for si = first to len(sPrice) - 1
+    let col = if(sBull.get(si) == 1, "#089981", "#f23645")
+    draw.line(sPrice.get(si), n - 1 - sFrom.get(si), sPrice.get(si), n - 1 - sTo.get(si), col, sTag.get(si))
+  end
+end
+
+# --- draw: the zones still in the list
+for zi = 0 to len(zBull) - 1
+  if zAlive.get(zi) == 1
+    let isB = zBull.get(zi)
+    let top = zTop.get(zi)
+    let bot = zBot.get(zi)
+    let span = top - bot
+    let mit = zMit.get(zi)
+    let edge = if(mit == 1, "#6b7280", if(isB == 1, "#089981", "#f23645"))
+    let inner = if(mit == 1, "#6b7280", "#787b86")
+    let midc = if(mit == 1, "#6b7280", "#5b9cf6")
+    let a = n - 1 - zOrig.get(zi)
+    let z = if(mit == 1, n - 1 - zMitBar.get(zi), 0)
+    draw.zone(top, bot, a, z, edge)
+    if mit == 1
+      draw.line(top, a, top, z, edge, if(isB == 1, "100%", "0%"))
+      draw.line(bot + span * 0.75, a, bot + span * 0.75, z, inner, if(isB == 1, "75%", "25%"))
+      draw.line(bot + span * 0.5, a, bot + span * 0.5, z, midc, "50%")
+      draw.line(bot + span * 0.25, a, bot + span * 0.25, z, inner, if(isB == 1, "25%", "75%"))
+      draw.line(bot, a, bot, z, edge, if(isB == 1, "0%", "100%"))
+    else
+      draw.line(top, a, top, z, edge, if(isB == 1, "100%", "0%"), "right")
+      draw.line(bot + span * 0.75, a, bot + span * 0.75, z, inner, if(isB == 1, "75%", "25%"), "right")
+      draw.line(bot + span * 0.5, a, bot + span * 0.5, z, midc, "50%", "right")
+      draw.line(bot + span * 0.25, a, bot + span * 0.25, z, inner, if(isB == 1, "25%", "75%"), "right")
+      draw.line(bot, a, bot, z, edge, if(isB == 1, "0%", "100%"), "right")
+    end
+  end
+end
