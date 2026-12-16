@@ -16,6 +16,7 @@ export default function OtcMapPanel({ onError }: { onError?: (m: string) => void
   const [q, setQ] = useState('')
   const [view, setView] = useState<View>('all')
   const [openOnly, setOpenOnly] = useState(true)
+  const [cat, setCat] = useState('all')
   const [busy, setBusy] = useState(false)
 
   const load = useCallback(async (set?: string[], value?: 'otc' | 'real' | 'auto') => {
@@ -32,16 +33,23 @@ export default function OtcMapPanel({ onError }: { onError?: (m: string) => void
 
   useEffect(() => { void load() }, [load])
 
+  const cats = useMemo(() => {
+    const m = new Map<string, number>()
+    for (const r of rows) m.set(r.category, (m.get(r.category) ?? 0) + 1)
+    return [...m].sort((a, b) => b[1] - a[1])
+  }, [rows])
+
   const shown = useMemo(() => {
     const needle = q.trim().toLowerCase()
     return rows
       .filter((r) => (openOnly ? r.open : true))
+      .filter((r) => cat === 'all' || r.category === cat)
       .filter((r) => !needle || r.ticker.toLowerCase().includes(needle) || r.name.toLowerCase().includes(needle))
       .filter((r) => view === 'all' || (view === 'otc' && r.otc) || (view === 'real' && !r.otc) || (view === 'marked' && r.mark !== null)
         // suspects: the name says real but the pair is not a plain forex / stock / index / commodity name, i.e. the ones most likely to be OTC without saying so
         || (view === 'suspect' && r.mark === null && !r.otc && /BDT|NGN|DOP|PKR|EGP|LKR|ARS|HBAR|[A-Z]{3,}USD$/.test(r.ticker) && r.category !== 'stock'))
       .sort((a, b) => Number(b.otc) - Number(a.otc) || a.ticker.localeCompare(b.ticker))
-  }, [rows, q, view, openOnly])
+  }, [rows, q, view, openOnly, cat])
 
   const counts = useMemo(() => ({ otc: rows.filter((r) => r.otc).length, real: rows.filter((r) => !r.otc).length, marked: rows.filter((r) => r.mark !== null).length }), [rows])
 
@@ -62,6 +70,12 @@ export default function OtcMapPanel({ onError }: { onError?: (m: string) => void
         ))}
         <label className="flex items-center gap-1 text-[10px] text-[#7c8aa5]"><input type="checkbox" checked={openOnly} onChange={(e) => setOpenOnly(e.target.checked)} /> open only</label>
         <span className="ml-auto font-mono text-[10px] text-[#4b5a72]">{counts.otc} OTC · {counts.real} real · {counts.marked} marked by you{busy ? ' · …' : ''}</span>
+      </div>
+      <div className="flex flex-wrap items-center gap-1">
+        <button type="button" onClick={() => setCat('all')} className={seg(cat === 'all')}>all types</button>
+        {cats.map(([c, n]) => (
+          <button key={c} type="button" onClick={() => setCat(c)} className={seg(cat === c)}>{c} <span className="font-mono font-normal opacity-60">{n}</span></button>
+        ))}
       </div>
       <div className="flex flex-wrap items-center gap-2 text-[10px] text-[#7c8aa5]">
         <span>{shown.length} shown →</span>
