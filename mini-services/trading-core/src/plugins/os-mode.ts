@@ -303,7 +303,7 @@ export interface AutoTraderConfig {
   poolMode?: 'all' | 'setups' | 'best'
   setupScanSec?: number
   setupMinQuality?: number
-  /** pairs evaluated per tick by the strategy sources (10-150; default 40 = the old fixed cap). The liquid majors always get a slot; the rest of the batch round-robins through the pool, so a bigger batch covers the universe faster at the cost of a longer tick. */
+  /** pairs evaluated per tick by the strategy sources (10-300; default 40 = the old fixed cap). The liquid majors always get a slot; the rest of the batch round-robins through the pool, so a bigger batch covers the universe faster at the cost of a longer tick. */
   scanBatch?: number
   /** Benches a (strategy, pair) combo after a run of consecutive losses -
    * independent of the daily $ loss limit, which only trips on aggregate
@@ -707,7 +707,7 @@ export class ModeService {
           poolMode: c.poolMode === 'setups' ? 'setups' : c.poolMode === 'best' ? 'best' : 'all',
           setupScanSec: clamp(num(c.setupScanSec, 30), 5, 600),
           setupMinQuality: clamp(num(c.setupMinQuality, 0), 0, 100),
-          scanBatch: clamp(Math.round(num(c.scanBatch, 40)), 10, 150),
+          scanBatch: clamp(Math.round(num(c.scanBatch, 40)), 10, 300),
           streakBreaker: typeof c.streakBreaker === 'boolean' ? c.streakBreaker : true,
           avoidDeadHours: typeof c.avoidDeadHours === 'boolean' ? c.avoidDeadHours : false,
           minPayoutPct: clamp(num(c.minPayoutPct, DEFAULT_AUTOTRADER.minPayoutPct ?? 70), 0, 98),
@@ -2667,7 +2667,7 @@ export class ModeService {
   private strategyScanSet(allCandidates: string[]): string[] {
     const liquidSlice = allCandidates.filter((a) => LIQUID_CANDIDATES.includes(a))
     const rest = allCandidates.filter((a) => !LIQUID_CANDIDATES.includes(a))
-    const restBudget = Math.max(0, Math.min(150, Math.max(10, Math.round(this.config.scanBatch ?? ModeService.MAX_TICK_CANDIDATES))) - liquidSlice.length)
+    const restBudget = Math.max(0, Math.min(300, Math.max(10, Math.round(this.config.scanBatch ?? ModeService.MAX_TICK_CANDIDATES))) - liquidSlice.length)
     let rotated: string[] = []
     if (rest.length) {
       const start = this.strategyTickCursor % rest.length
@@ -3939,7 +3939,7 @@ export class ModeService {
     if (patch.correlationGuard !== undefined) this.config.correlationGuard = Boolean(patch.correlationGuard)
     if (patch.poolMode !== undefined) { this.config.poolMode = patch.poolMode === 'setups' ? 'setups' : patch.poolMode === 'best' ? 'best' : 'all'; this.setups.invalidate() }
     if (patch.setupScanSec !== undefined) this.config.setupScanSec = Math.min(600, Math.max(5, Math.round(Number(patch.setupScanSec) || 30)))
-    if (patch.scanBatch !== undefined) this.config.scanBatch = Math.min(150, Math.max(10, Math.round(Number(patch.scanBatch) || 40)))
+    if (patch.scanBatch !== undefined) this.config.scanBatch = Math.min(300, Math.max(10, Math.round(Number(patch.scanBatch) || 40)))
     if (patch.setupMinQuality !== undefined) { this.config.setupMinQuality = Math.min(100, Math.max(0, Math.round(Number(patch.setupMinQuality) || 0))); this.setups.invalidate() }
     if (patch.streakBreaker !== undefined) this.config.streakBreaker = Boolean(patch.streakBreaker)
     if (patch.avoidDeadHours !== undefined) this.config.avoidDeadHours = Boolean(patch.avoidDeadHours)

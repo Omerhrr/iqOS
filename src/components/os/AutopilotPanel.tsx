@@ -1788,8 +1788,8 @@ function PairFinding({ d, p, defaultBatch, showGuard }: {
       </p>
       <div className="grid grid-cols-3 gap-2">
         <div>
-          <Label className="text-[9px] uppercase tracking-wider text-[#4b5a72]" title="pairs evaluated per tick (10-150)">Scan batch</Label>
-          <Input type="number" min={10} max={150} value={d.scanBatch ?? defaultBatch} onChange={(e) => p({ scanBatch: num(e.target.value, 10, 150, defaultBatch) })} className="mt-1 h-8 border-[#1c2739] bg-[#101828] font-mono text-[11px] text-[#e2e8f0]" />
+          <Label className="text-[9px] uppercase tracking-wider text-[#4b5a72]" title="pairs evaluated per tick (10-300)">Scan batch</Label>
+          <Input type="number" min={10} max={300} value={d.scanBatch ?? defaultBatch} onChange={(e) => p({ scanBatch: num(e.target.value, 10, 300, defaultBatch) })} className="mt-1 h-8 border-[#1c2739] bg-[#101828] font-mono text-[11px] text-[#e2e8f0]" />
         </div>
         <div>
           <Label className="text-[9px] uppercase tracking-wider text-[#4b5a72]" title="how often the Trading Plan scan is redone (5-600 s)">Plan rescan (s)</Label>

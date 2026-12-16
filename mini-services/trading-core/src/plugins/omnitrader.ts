@@ -64,7 +64,7 @@ const LIQUID_CANDIDATES = ['EURUSD', 'GBPUSD', 'USDJPY', 'AUDUSD', 'XAUUSD', 'BT
  * turn one fast cycle into a multi-second stall (this engine's whole point
  * is a TIGHT loop, so this cap is smaller than Meta Trader's 50). */
 const SUB_MINUTE_CAP = 6 // pairs a sub-minute script (story.sp/ssp, tick.*, timing.*) scans: it needs each pair's live 5s/tick path, and only live-polled pairs have one
-const MAX_TICK_ASSETS = 24 // default scan window; configurable (`scanBatch`, 6-150) - each tick evaluates this many, in a shuffled rotation over every open pair
+const MAX_TICK_ASSETS = 24 // default scan window; configurable (`scanBatch`, 6-300) - each tick evaluates this many, in a shuffled rotation over every open pair
 /** Up to this many ranked candidates get a REAL placeOrder attempt per
  * tick, same reasoning as Meta Trader's MAX_PLACE_ATTEMPTS_PER_TICK. */
 const MAX_PLACE_ATTEMPTS_PER_TICK = 3
@@ -242,7 +242,7 @@ export class OmniTraderService {
         regimeTf: cleanRegimeTf(saved.regimeTf),
         cooldownSec: Math.max(0, num(saved.cooldownSec, DEFAULT_OMNI_TRADER.cooldownSec)),
         globalCooldownSec: Math.max(0, num(saved.globalCooldownSec, DEFAULT_OMNI_TRADER.globalCooldownSec)),
-        scanBatch: Math.min(150, Math.max(6, Math.round(num(saved.scanBatch, MAX_TICK_ASSETS)))),
+        scanBatch: Math.min(300, Math.max(6, Math.round(num(saved.scanBatch, MAX_TICK_ASSETS)))),
         correlationGuard: saved.correlationGuard !== false,
         poolMode: saved.poolMode === 'setups' ? 'setups' : saved.poolMode === 'best' ? 'best' : 'all',
         setupScanSec: Math.min(600, Math.max(5, Math.round(num(saved.setupScanSec, 30)))),
@@ -343,7 +343,7 @@ export class OmniTraderService {
     this.config.useScriptExpiry = this.config.useScriptExpiry === true
     this.config.levelTrigger = this.config.levelTrigger === true
     this.config.expiryMin = (([1, 2, 3, 4, 5, 15, 30, 45, 60]).includes(Number(this.config.expiryMin)) ? Number(this.config.expiryMin) : undefined)
-    this.config.scanBatch = Math.min(150, Math.max(6, Math.round(Number(this.config.scanBatch) || MAX_TICK_ASSETS)))
+    this.config.scanBatch = Math.min(300, Math.max(6, Math.round(Number(this.config.scanBatch) || MAX_TICK_ASSETS)))
     this.config.correlationGuard = this.config.correlationGuard !== false
     this.config.poolMode = this.config.poolMode === 'setups' ? 'setups' : this.config.poolMode === 'best' ? 'best' : 'all'
     this.config.setupScanSec = Math.min(600, Math.max(5, Math.round(Number(this.config.setupScanSec) || 30)))
@@ -427,7 +427,7 @@ export class OmniTraderService {
       .filter((a) => (this.rejectedUntil.get(a) ?? 0) <= this.now())
   }
   private rotation = new ScanRotation()
-  private scanBatch(): number { return Math.min(150, Math.max(6, Math.round(this.config.scanBatch ?? MAX_TICK_ASSETS))) }
+  private scanBatch(): number { return Math.min(300, Math.max(6, Math.round(this.config.scanBatch ?? MAX_TICK_ASSETS))) }
   /** assets looked at since the last (re)arm: a rotated-in asset's FIRST look only baselines a signal that is already standing (it predates us), exactly like the cold sweep does for the first ones */
   private seen = new Set<string>()
   private lastTradedAt = new Map<string, number>()

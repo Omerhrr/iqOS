@@ -95,7 +95,7 @@ const LIQUID_CANDIDATES = ['EURUSD', 'GBPUSD', 'USDJPY', 'AUDUSD', 'XAUUSD', 'BT
 /** Bound on how many candidates one tick evaluates - a universe spike
  * shouldn't turn one 10s tick into a multi-second stall. */
 const SUB_MINUTE_CAP = 6 // pairs a sub-minute script (story.sp/ssp, tick.*, timing.*) scans: it needs each pair's live 5s/tick path, and only live-polled pairs have one
-const MAX_TICK_CANDIDATES = 50 // default scan window (`scanBatch`, 10-150): the pool is shuffled and visited in windows of this size so every open pair is looked at over successive ticks
+const MAX_TICK_CANDIDATES = 50 // default scan window (`scanBatch`, 10-300): the pool is shuffled and visited in windows of this size so every open pair is looked at over successive ticks
 /** Up to this many ranked candidates get a REAL placeOrder attempt per
  * tick before giving up - a transient broker rejection on the top pick
  * shouldn't waste the whole cycle when the next-best candidate would have
@@ -279,7 +279,7 @@ export interface MetaTraderConfig {
   cooldownSec: number
   /** GLOBAL cooldown in seconds: no new trade on ANY pair for this long after the last trade this trader placed. 0 (default) = off. Independent of the per-asset `cooldownSec`. */
   globalCooldownSec: number
-  /** pairs scanned per tick (10-150); the pool rotates in shuffled windows of this size */
+  /** pairs scanned per tick (10-300); the pool rotates in shuffled windows of this size */
   scanBatch?: number
   /** don't open a trade that duplicates the exposure of one Meta Trader already has open (analytics/correlation.ts). Default on. */
   correlationGuard?: boolean
@@ -473,7 +473,7 @@ export class MetaTraderService {
         regimeTf: cleanRegimeTf(saved.regimeTf),
         cooldownSec: Math.max(0, Math.round(num(saved.cooldownSec, DEFAULT_META_TRADER.cooldownSec))),
         globalCooldownSec: Math.max(0, Math.round(num(saved.globalCooldownSec, DEFAULT_META_TRADER.globalCooldownSec))),
-        scanBatch: Math.min(150, Math.max(10, Math.round(num(saved.scanBatch, MAX_TICK_CANDIDATES)))),
+        scanBatch: Math.min(300, Math.max(10, Math.round(num(saved.scanBatch, MAX_TICK_CANDIDATES)))),
         correlationGuard: (saved as { correlationGuard?: unknown }).correlationGuard !== false,
         poolMode: (saved as { poolMode?: unknown }).poolMode === 'setups' ? 'setups' : (saved as { poolMode?: unknown }).poolMode === 'best' ? 'best' : 'all',
         setupScanSec: Math.min(600, Math.max(5, Math.round(num((saved as { setupScanSec?: unknown }).setupScanSec, 30)))),
@@ -858,7 +858,7 @@ export class MetaTraderService {
     if (patch.globalCooldownSec !== undefined) this.config.globalCooldownSec = Math.max(0, Math.round(num(patch.globalCooldownSec, this.config.globalCooldownSec)))
     if (patch.useScriptExpiry !== undefined) this.config.useScriptExpiry = patch.useScriptExpiry === true
     if (patch.levelTrigger !== undefined) this.config.levelTrigger = patch.levelTrigger === true
-    if (patch.scanBatch !== undefined) this.config.scanBatch = Math.min(150, Math.max(10, Math.round(num(patch.scanBatch, this.config.scanBatch ?? MAX_TICK_CANDIDATES))))
+    if (patch.scanBatch !== undefined) this.config.scanBatch = Math.min(300, Math.max(10, Math.round(num(patch.scanBatch, this.config.scanBatch ?? MAX_TICK_CANDIDATES))))
     if (patch.correlationGuard !== undefined) this.config.correlationGuard = patch.correlationGuard !== false
     if (patch.poolMode !== undefined) { this.config.poolMode = patch.poolMode === 'setups' ? 'setups' : patch.poolMode === 'best' ? 'best' : 'all'; this.setups.invalidate() }
     if (patch.setupScanSec !== undefined) this.config.setupScanSec = Math.min(600, Math.max(5, Math.round(num(patch.setupScanSec, this.config.setupScanSec ?? 30))))
@@ -900,7 +900,7 @@ export class MetaTraderService {
 
   /** shuffled, advancing scan window (once per tick) so every open pair is evaluated over successive ticks instead of only the first MAX */
   private rotation = new ScanRotation()
-  private scanBatch(): number { return Math.min(150, Math.max(10, Math.round(this.config.scanBatch ?? MAX_TICK_CANDIDATES))) }
+  private scanBatch(): number { return Math.min(300, Math.max(10, Math.round(this.config.scanBatch ?? MAX_TICK_CANDIDATES))) }
   private correlatedOpen(asset: string, side: string): ReturnType<typeof correlatedWith> {
     if (this.config.correlationGuard === false) return null
     try { return correlatedWith(asset, side, this.store.listPositions('open', 500).filter((p) => p.note?.startsWith(META_TRADER_NOTE)).map((p) => ({ asset: p.asset, side: p.side }))) } catch { return null }
