@@ -43,6 +43,7 @@ import { adaptivePlugin, AdaptiveService, type AdaptiveConfig } from './src/plug
 import { otcGuardPlugin, OtcGuardService, type OtcDefenseReport } from './src/plugins/otcguard'
 import { otcFootprintPlugin, OtcFootprintService } from './src/plugins/otcfootprint'
 import { otcWatchPlugin, OtcWatchService } from './src/plugins/otcwatch'
+import { ffTradesPlugin, FfTradesService } from './src/plugins/fftrades'
 import { chartSignalsPlugin, ChartSignalsService } from './src/plugins/chartsignals'
 import { leadLagScanPlugin, LeadLagScanService } from './src/plugins/leadlagscan'
 import { leadLagBoardPlugin, LeadLagBoardService } from './src/plugins/leadlagboard'
@@ -353,6 +354,8 @@ kernel.register(otcFootprintPlugin)
 // OTC anchor clock: the plugin existed but was never registered (the otc.* MSL readers and the execution jump gate were silently dead). Registering it lights up:
 // the per-pair generator fingerprint, the learned daily re-anchor schedule (+ the measured research prior), `otc.*` in MSL, and execution.ts's jump gate.
 kernel.register(otcWatchPlugin)
+// Forex Factory public Trades feed (1 request/min, log-only watch): ff.* in MSL, GET /ff_trades, GET /ff_eval. Off with FF_TRADES=off.
+kernel.register(ffTradesPlugin)
 kernel.register(chartSignalsPlugin)
 kernel.register(leadLagScanPlugin)
 kernel.register(leadLagBoardPlugin)
@@ -3194,6 +3197,29 @@ const httpServer = createServer(async (req, res) => {
           }
           const minutes = Math.min(5, Math.max(1, Math.round(num('minutes') ?? 1)))
           return json(200, { ok: true, config: exec.entryTiming, ...(q.get('preview') ? { preview: exec.previewEntry(minutes, { wantSec: num('want'), tolSec: num('tol') }) } : {}) })
+        } catch (err) {
+          return json(400, { ok: false, error: String(err instanceof Error ? err.message : err) })
+        }
+      }
+      // GET /ff_trades[?window=3][&enabled=0|1][&interval=60][&watch=XAUUSD,EURUSD][&minTraders=2][&minShare=0.7] -> the Forex Factory Trades feed: status, per-symbol opens in the window (distinct traders), the log-only signal rows.
+      if (path === '/ff_trades') {
+        try {
+          const svc = kernel.context().use<FfTradesService>('fftrades')
+          const num = (k: string): number | undefined => { const v = q.get(k); return v === null || v === '' ? undefined : Number(v) }
+          const en = q.get('enabled')
+          const watch = q.get('watch')
+          svc.setConfig({ enabled: en === null ? undefined : en === '1' || en === 'true', intervalSec: num('interval'), windowMin: num('window'), minTraders: num('minTraders'), minShare: num('minShare'), watch: watch ? watch.split(',').map((x) => x.trim()).filter(Boolean) : undefined })
+          return json(200, { ok: true, ...svc.status(num('window') ?? svc.config.windowMin), log: svc.readLog(Math.min(500, num('log') ?? 50)) })
+        } catch (err) {
+          return json(400, { ok: false, error: String(err instanceof Error ? err.message : err) })
+        }
+      }
+      // GET /ff_eval?sym=XAUUSD[&h=1,3,5] -> forward check of the logged (never traded) calls: hit rate and average move of the pair after 1/3/5 minutes, in the call's direction.
+      if (path === '/ff_eval') {
+        try {
+          const svc = kernel.context().use<FfTradesService>('fftrades')
+          const hs = (q.get('h') ?? '1,3,5').split(',').map(Number).filter((n) => Number.isFinite(n) && n > 0 && n <= 60)
+          return json(200, { ok: true, ...svc.evaluate(q.get('sym') ?? 'XAUUSD', hs.length ? hs : [1, 3, 5]) })
         } catch (err) {
           return json(400, { ok: false, error: String(err instanceof Error ? err.message : err) })
         }

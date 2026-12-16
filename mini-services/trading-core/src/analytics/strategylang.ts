@@ -270,6 +270,8 @@ import { readSp, readSsp, type SpPoint, type ShockMode, type PressureMode } from
 import { stepLimit, limitKey, limitRec, limitText, buildLevelBook, type LimitMode } from './sagelimit'
 import { stepHold, holdKey, holdRec, clearHolds, inReplay, replayBypassOn, stepBypass, clearBypass } from './timing'
 import { brokerNowMs, iqZoneHours, orderLeadMs } from '../lib/brokerclock'
+import { ffCanonical, ffDirection, type FfSummary } from './fftrades'
+import { isOtcTicker } from '../lib/otc'
 import { planEntry, predictNominal, normalizeEntryTiming, DEFAULT_ENTRY_TIMING } from './entrytiming'
 import { liveRiskOutcomes, riskStats, sessionAt, minsIn, minsLeft, inWindow, inDates, weekendAt, type RiskOutcome } from './mslrisk'
 import { readPullback, PB_MIN_BARS, type PullbackRead } from './pullback'
@@ -6860,6 +6862,41 @@ function otcMethod(name: string, args: MslValue[], ctx: EvalEnv): MslValue {
   }
 }
 
+// ---------------- ff.* : what Forex Factory's public "Trades" feed traders just OPENED (LIVE ONLY) ----------------
+// ff.dir(mins [, minTraders [, minShare [, "SYM"]]]) = +1 / -1 / 0: which way the distinct traders who OPENED in the last `mins` minutes lean (needs minTraders openers, default 2, and the winning side
+// to hold minShare of them, default 0.7). ff.longs(mins [, "SYM"]) / shorts / opens / net (longs - shorts) / traders / closedLong / closedShort count DISTINCT TRADERS, never lots: the feed has no size.
+// ff.ok() = the feed was fetched in the last 3 minutes. ff.age() = seconds since that fetch. ff.since(["SYM"]) = seconds since the newest event on the pair (999999 = none seen).
+// The pair defaults to the evaluated asset (any broker spelling of gold, "XAUUSD", "Gold/USD", "Xauusdc", is ONE symbol). A stale or blocked feed makes every count 0 and dir 0, so a script never trades on old data.
+// Live only: a backtest / replay has no recorded feed, so it errors instead of inventing a number. OTC pairs are synthetic and have no Forex Factory feed.
+export interface FfReader { ok: () => boolean; ageSec: () => number; summary: (sym: string, windowSec: number) => FfSummary; sinceSec: (sym: string) => number }
+let ffReader: FfReader | null = null
+export function setFfReader(r: FfReader | null): void { ffReader = r }
+const FF_COUNTS = new Set(['longs', 'shorts', 'opens', 'net', 'traders', 'closedLong', 'closedShort'])
+function ffMethod(name: string, args: MslValue[], ctx: EvalEnv): MslValue {
+  const USE = 'use ok/age/since/dir/longs/shorts/opens/net/traders/closedLong/closedShort'
+  if (!(FF_COUNTS.has(name) || name === 'dir' || name === 'ok' || name === 'age' || name === 'since')) throw new MslRuntimeError(`unknown ff method "ff.${name}(...)" - ${USE}`)
+  if (inMslBacktest()) throw new MslRuntimeError(`ff.${name}() is live-only: the Forex Factory feed is not recorded for replay, so it never runs in a backtest (the signal log at /ff_eval measures it forward instead)`)
+  const r = ffReader
+  if (!r) throw new MslRuntimeError('ff.*() has no Forex Factory feed here: the feed service is off or has not started')
+  if (name === 'ok') return r.ok()
+  if (name === 'age') return r.ageSec()
+  const strs = args.filter((a) => typeof a === 'string') as string[]
+  const nums = args.filter((a) => typeof a === 'number') as number[]
+  const asset = strs.length ? strs[strs.length - 1] : ctx.series?.asset
+  if (name === 'since') {
+    if (!asset) return 999999
+    return r.ok() ? r.sinceSec(ffCanonical(asset)) : 999999
+  }
+  if (!asset) throw new MslRuntimeError(`ff.${name}() needs the evaluated pair, or pass it: ff.${name}(3, "XAUUSD")`)
+  if (isOtcTicker(asset)) throw new MslRuntimeError(`ff.${name}() has no feed for ${asset}: OTC pairs are synthetic, Forex Factory only shows real markets`)
+  const mins = nums.length ? nums[0] : 3
+  if (!Number.isFinite(mins) || mins <= 0 || mins > 180) throw new MslRuntimeError(`ff.${name}(mins): mins must be between 0 and 180`)
+  const sym = ffCanonical(asset)
+  const sm = r.ok() ? r.summary(sym, Math.round(mins * 60)) : { sym, windowSec: Math.round(mins * 60), opens: 0, longs: 0, shorts: 0, net: 0, traders: 0, closedLong: 0, closedShort: 0, lastTs: 0 }
+  if (name === 'dir') return r.ok() ? ffDirection(sm, nums.length > 1 ? nums[1] : 2, nums.length > 2 ? nums[2] : 0.7) : 0
+  return sm[name as 'longs' | 'shorts' | 'opens' | 'net' | 'traders' | 'closedLong' | 'closedShort']
+}
+
 let binanceReader: BinanceReader | null = null
 export function setBinanceReader(r: BinanceReader | null): void { binanceReader = r }
 const BINANCE_LEAD_METHODS = new Set(['gap', 'leadMs', 'leadCorr', 'leadStable', 'leadOk'])
@@ -7649,6 +7686,9 @@ function evalExpr(e: Expr, env: Record<string, MslValue>, ctx: EvalEnv): MslValu
         const args = e.args.map((a) => evalExpr(a, env, ctx))
         const tf = args.length && typeof args[args.length - 1] === 'string' ? (args.pop() as string) : undefined
         return tickbarMethod(e.name, args, ctx, tf)
+      }
+      if (e.obj.t === 'ident' && e.obj.name === 'ff' && !(e.obj.name in env)) {
+        return ffMethod(e.name, e.args.map((a) => evalExpr(a, env, ctx)), ctx)
       }
       if (e.obj.t === 'ident' && e.obj.name === 'binance' && !(e.obj.name in env)) {
         const args = e.args.map((a) => evalExpr(a, env, ctx))
