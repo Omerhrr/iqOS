@@ -9,8 +9,8 @@ import type { Timeframe } from '../types'
 import { ALL_TIMEFRAMES } from '../types'
 import type { RegimeKind } from '../analytics/regimescan'
 
-export type RegimeWant = 'up' | 'down' | 'range'
-export const REGIME_WANTS: RegimeWant[] = ['up', 'down', 'range']
+export type RegimeWant = 'up' | 'down' | 'range' | 'reverse'
+export const REGIME_WANTS: RegimeWant[] = ['up', 'down', 'range', 'reverse']
 
 export interface RegimeFilterConfig {
   /** which regimes are allowed; empty / undefined = filter off */
@@ -34,7 +34,11 @@ export function cleanRegimeTf(v: unknown): string | undefined {
 }
 
 /** the minimum the filter needs from the Regime scan plugin */
-export interface RegimeReader { regimeOf(asset: string, tf: string): RegimeKind | null }
+export interface RegimeReader {
+  regimeOf(asset: string, tf: string): RegimeKind | null
+  /** true when the pair's prior leg has just turned against itself (see analytics/regimescan.ts isReversing); optional so older readers still work */
+  reversingOf?(asset: string, tf: string): boolean
+}
 
 export function regimeFilterOn(cfg: RegimeFilterConfig): boolean { return Boolean(cfg.regimeFilter && cfg.regimeFilter.length) }
 
@@ -44,15 +48,21 @@ export function regimeAllows(reader: RegimeReader | undefined, asset: string, cf
   if (!regimeFilterOn(cfg)) return true
   if (!reader) return false
   const tf = cfg.regimeTf || fallbackTf
+  const wanted = cfg.regimeFilter as RegimeWant[]
+  if (wanted.includes('reverse')) {
+    let rev = false
+    try { rev = reader.reversingOf ? reader.reversingOf(asset, tf) : false } catch { rev = false }
+    if (rev) return true
+  }
   let kind: RegimeKind | null = null
   try { kind = reader.regimeOf(asset, tf) } catch { kind = null }
   const want = kind ? KIND_TO_WANT[kind] : null
-  return want !== null && (cfg.regimeFilter as RegimeWant[]).includes(want)
+  return want !== null && wanted.includes(want)
 }
 
 /** a short plain-language description for status lines */
 export function describeRegimeFilter(cfg: RegimeFilterConfig, fallbackTf: string): string {
   if (!regimeFilterOn(cfg)) return 'off'
-  const names: Record<RegimeWant, string> = { up: 'uptrend', down: 'downtrend', range: 'ranging' }
+  const names: Record<RegimeWant, string> = { up: 'uptrend', down: 'downtrend', range: 'ranging', reverse: 'reversing' }
   return `${(cfg.regimeFilter as RegimeWant[]).map((w) => names[w]).join(' / ')} on ${cfg.regimeTf || fallbackTf}`
 }

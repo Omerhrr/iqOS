@@ -89,7 +89,7 @@ export interface BrainTraderConfig {
   watchMode: 'all' | 'selected'
   marketScope: 'all' | 'real' | 'otc'
   /** REGIME FILTER: only pairs currently in one of these regimes (up / down / range) are fed to the strategy; empty = off */
-  regimeFilter?: ('up' | 'down' | 'range')[]
+  regimeFilter?: ('up' | 'down' | 'range' | 'reverse')[]
   /** timeframe the regime is read on; empty = this trader's own timeframe */
   regimeTf?: string
   cooldownSec: number

@@ -270,7 +270,7 @@ export interface MetaTraderConfig {
   expirySec?: number
   marketScope: 'all' | 'real' | 'otc'
   /** REGIME FILTER: only pairs currently in one of these regimes (up / down / range) are fed to the strategy; empty = off */
-  regimeFilter?: ('up' | 'down' | 'range')[]
+  regimeFilter?: ('up' | 'down' | 'range' | 'reverse')[]
   /** timeframe the regime is read on; empty = this trader's own timeframe */
   regimeTf?: string
   /** per-asset re-entry cooldown in seconds - 0 (default) = off. Added per

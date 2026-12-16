@@ -53,3 +53,19 @@ describe('regime filter', () => {
     expect(cleanRegimeTf('5m')).toBe('5m'); expect(cleanRegimeTf('9x')).toBeUndefined(); expect(cleanRegimeTf('')).toBeUndefined()
   })
 })
+
+import { isReversing } from '../src/analytics/regimescan'
+describe('reversing', () => {
+  const mk = (cl: number[]) => cl.map((c, i) => ({ time: i * 60, open: c, high: c + 0.1, low: c - 0.1, close: c, vol: 1 }) as any)
+  it('detects a turn after a clean leg, not a continuing trend', () => {
+    const up = Array.from({ length: 29 }, (_, i) => 100 + i), down = Array.from({ length: 12 }, (_, i) => 128 - (i + 1) * 1.5)
+    const pad = Array.from({ length: 20 }, () => 100)
+    expect(isReversing(mk([...pad, ...up, ...down]))).toBe(true)
+    expect(isReversing(mk([...pad, ...up, ...Array.from({ length: 12 }, (_, i) => 129 + i)]))).toBe(false)
+  })
+  it('filter passes a reversing pair via reversingOf', () => {
+    const r = { regimeOf: () => 'noise' as const, reversingOf: () => true }
+    expect(regimeAllows(r, 'X', { regimeFilter: ['reverse'] }, '1m')).toBe(true)
+    expect(regimeAllows(r, 'X', { regimeFilter: ['up'] }, '1m')).toBe(false)
+  })
+})

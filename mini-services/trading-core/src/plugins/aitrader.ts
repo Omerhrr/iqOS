@@ -174,7 +174,7 @@ export interface AiTraderConfig {
   /** Used when scanMode === 'selected'. */
   selectedAssets: string[]
   tf: Timeframe
-  regimeFilter?: ('up' | 'down' | 'range')[] // REGIME FILTER: only pairs in one of these regimes are scanned; empty = off
+  regimeFilter?: ('up' | 'down' | 'range' | 'reverse')[] // REGIME FILTER: only pairs in one of these regimes are scanned; empty = off
   regimeTf?: string // timeframe the regime is read on; empty = this trader's tf
   /** Minutes between opportunity scans - NOT a guaranteed trade cadence
    *  ("6 trades an hour" is the user's own ceiling if it sees an

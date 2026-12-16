@@ -1760,8 +1760,8 @@ function ExpiryMinutes({ value, onChange }: { value: number | null | undefined; 
 /** Small tab strip used inside the three trader config dialogs so a long form is split by topic instead of one scroll. */
 /** HOW THIS TRADER FINDS PAIRS - the same three modes Meta Trader uses: every open pair in rotating windows, only pairs the Trading Plan scan rates favourable, or the Signal tab's Best Pairs board. */
 function PairFinding({ d, p, defaultBatch, showGuard }: {
-  d: { poolMode?: 'all' | 'setups' | 'best'; scanBatch?: number; setupScanSec?: number; setupMinQuality?: number; correlationGuard?: boolean; regimeFilter?: ('up' | 'down' | 'range')[]; regimeTf?: string }
-  p: (patch: { poolMode?: 'all' | 'setups' | 'best'; scanBatch?: number; setupScanSec?: number; setupMinQuality?: number; correlationGuard?: boolean; regimeFilter?: ('up' | 'down' | 'range')[]; regimeTf?: string }) => void
+  d: { poolMode?: 'all' | 'setups' | 'best'; scanBatch?: number; setupScanSec?: number; setupMinQuality?: number; correlationGuard?: boolean; regimeFilter?: ('up' | 'down' | 'range' | 'reverse')[]; regimeTf?: string }
+  p: (patch: { poolMode?: 'all' | 'setups' | 'best'; scanBatch?: number; setupScanSec?: number; setupMinQuality?: number; correlationGuard?: boolean; regimeFilter?: ('up' | 'down' | 'range' | 'reverse')[]; regimeTf?: string }) => void
   defaultBatch: number
   showGuard: boolean
 }) {
@@ -1803,7 +1803,7 @@ function PairFinding({ d, p, defaultBatch, showGuard }: {
       <div className="space-y-1">
         <p className="text-[10px] text-[#c7d2e3]">Regime filter</p>
         <div className="flex flex-wrap items-center gap-1">
-          {([['up', 'Uptrend'], ['down', 'Downtrend'], ['range', 'Ranging']] as const).map(([k, label]) => {
+          {([['up', 'Uptrend'], ['down', 'Downtrend'], ['range', 'Ranging'], ['reverse', 'Reversing']] as const).map(([k, label]) => {
             const on = (d.regimeFilter ?? []).includes(k)
             return (
               <button key={k} type="button" onClick={() => p({ regimeFilter: on ? (d.regimeFilter ?? []).filter((x) => x !== k) : [...(d.regimeFilter ?? []), k] })}

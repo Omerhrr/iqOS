@@ -33,7 +33,7 @@ export interface CfdTraderConfig {
   metaStrategyId?: string
   tf: Timeframe
   htfTf: string
-  regimeFilter?: ('up' | 'down' | 'range')[] // REGIME FILTER: only pairs in one of these regimes are scanned; empty = off
+  regimeFilter?: ('up' | 'down' | 'range' | 'reverse')[] // REGIME FILTER: only pairs in one of these regimes are scanned; empty = off
   regimeTf?: string // timeframe the regime is read on; empty = this trader's tf
   assets: string[]            // empty = default forex majors that are open
   sizing: 'risk' | 'margin'

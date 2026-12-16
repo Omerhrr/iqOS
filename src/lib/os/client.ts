@@ -2143,7 +2143,7 @@ export interface TickSmcResult {
   bucketSec: number
   candles: number
   medTicksPerCandle: number
-  trend: 'up' | 'down' | 'range'
+  trend: 'up' | 'down' | 'range' | 'reverse'
   bos: TickSmcBreak | null
   choch: TickSmcBreak | null
   bullOrderBlock: (TickSmcZone & { mitigated: boolean }) | null
@@ -5708,7 +5708,7 @@ export interface AutoTraderConfig {
    * the other. */
   marketScope?: 'all' | 'real' | 'otc'
   /** regime filter: only pairs currently in these regimes are fed to the strategy (empty = off) */
-  regimeFilter?: ('up' | 'down' | 'range')[]
+  regimeFilter?: ('up' | 'down' | 'range' | 'reverse')[]
   regimeTf?: string
   /** Scales the stake with signal confidence (0.5x-1.5x) instead of a flat
    * `stake` every trade. Default false. */
@@ -5861,7 +5861,7 @@ export interface MetaTraderConfig {
   expirySec?: number
   marketScope: 'all' | 'real' | 'otc'
   /** regime filter: only pairs currently in these regimes are fed to the strategy (empty = off) */
-  regimeFilter?: ('up' | 'down' | 'range')[]
+  regimeFilter?: ('up' | 'down' | 'range' | 'reverse')[]
   regimeTf?: string
   /** per-asset cooldown in seconds after a placed trade - no hard floor. */
   cooldownSec: number
@@ -5946,7 +5946,7 @@ export interface OmniTraderConfig {
   expirySec?: number
   marketScope: 'all' | 'real' | 'otc'
   /** regime filter: only pairs currently in these regimes are fed to the strategy (empty = off) */
-  regimeFilter?: ('up' | 'down' | 'range')[]
+  regimeFilter?: ('up' | 'down' | 'range' | 'reverse')[]
   regimeTf?: string
   cooldownSec: number
   /** global cooldown: no new trade on any pair for this many seconds after the last one (0 = off) */
@@ -6065,7 +6065,7 @@ export interface AiTraderConfig {
    *  `selectedAssets`. 'global' - scans whatever the Screener currently
    *  ranks as the best opportunities across the whole instrument universe. */
   scanMode: AiTraderScanMode
-  regimeFilter?: ('up' | 'down' | 'range')[]
+  regimeFilter?: ('up' | 'down' | 'range' | 'reverse')[]
   regimeTf?: string
   asset: string
   selectedAssets: string[]
@@ -6530,7 +6530,7 @@ export interface FuzzMslResult {
   entryMods?: FuzzEntryMod[]; entryNote?: string
   regime?: FuzzRegimeSection
 }
-export type FuzzRegimeId = 'up' | 'down' | 'range' | 'noise'
+export type FuzzRegimeId = 'up' | 'down' | 'range' | 'reverse' | 'noise'
 export interface FuzzRegimePick {
   rank: number; key: string; title: string; expiryBars: number
   verdict: FuzzVerdict; verdictWhy: string

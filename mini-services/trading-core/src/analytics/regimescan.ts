@@ -194,3 +194,22 @@ export function classifyRegimeRow(candles: Candle[]): RegimeRow | null {
     price, windowHigh: wHigh, windowLow: wLow, reason,
   }
 }
+
+/** REVERSING: the pair had a clean directional leg (bars -40..-12) and the last 12 closed bars have moved against it in a straight-ish line, undoing at least 40% of it.
+ *  Descriptive like the regime read: the turn has started, it does not say it will continue. Independent of classifyRegimeRow (a reversing pair is usually ranging / noise there). */
+export function isReversing(candles: Candle[]): boolean {
+  const n = candles.length
+  if (n < MIN_BARS) return false
+  const leg = candles.slice(n - REGIME_WINDOW, n - 11).map((x) => x.close)
+  const rec = candles.slice(n - 12).map((x) => x.close)
+  const stats = (a: number[]) => {
+    let path = 0
+    for (let i = 1; i < a.length; i++) path += Math.abs(a[i] - a[i - 1])
+    const net = a[a.length - 1] - a[0]
+    return { net, er: path > 0 ? Math.abs(net) / path : 0 }
+  }
+  if (leg.some((v) => !Number.isFinite(v)) || rec.some((v) => !Number.isFinite(v))) return false
+  const L = stats(leg)
+  const R = stats(rec)
+  return L.er >= 0.35 && R.er >= 0.4 && L.net * R.net < 0 && Math.abs(R.net) >= 0.4 * Math.abs(L.net)
+}

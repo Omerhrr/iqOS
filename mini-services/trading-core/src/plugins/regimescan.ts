@@ -9,7 +9,7 @@
 import type { KernelContext, Plugin } from '../kernel'
 import type { Timeframe } from '../types'
 import { ALL_TIMEFRAMES } from '../types'
-import { classifyRegimeRow, MIN_BARS, REGIME_WINDOW, type RegimeKind, type RegimeRow } from '../analytics/regimescan'
+import { isReversing, classifyRegimeRow, MIN_BARS, REGIME_WINDOW, type RegimeKind, type RegimeRow } from '../analytics/regimescan'
 import type { MarketDataService } from './market-data'
 import { isOtcTicker } from '../lib/otc'
 
@@ -74,6 +74,20 @@ export class RegimeScanService {
       this.cache.set(key, hit)
     }
     return hit.row ? hit.row.regime : null
+  }
+
+  private revCache = new Map<string, { ts: number; v: boolean }>()
+  /** is this pair reversing on this timeframe (analytics/regimescan.ts isReversing), 15 s cache */
+  reversingOf(asset: string, tf: string): boolean {
+    if (!(ALL_TIMEFRAMES as string[]).includes(tf)) return false
+    const key = `${asset}:${tf}`
+    const now = Date.now()
+    const hit = this.revCache.get(key)
+    if (hit && now - hit.ts < TTL_MS) return hit.v
+    let v = false
+    try { v = isReversing(this.market.getCandlesDeep(asset, tf as Timeframe, CANDLE_LOOKBACK, true)) } catch { v = false }
+    this.revCache.set(key, { ts: now, v })
+    return v
   }
 
   global(opts: { tf?: string; category?: string; refresh?: boolean } = {}): RegimeBoard | { ok: false; error: string } {
