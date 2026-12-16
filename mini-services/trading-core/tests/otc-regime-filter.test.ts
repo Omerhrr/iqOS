@@ -94,3 +94,13 @@ describe('OTC map marks', () => {
     setOtcMarks(['ZZZZ'], null)
   })
 })
+
+import { staleFeedReason } from '../src/analytics/traderguard'
+describe('stale feeds stay out of the pool', () => {
+  it('a pair whose newest candle is hours old is reported stale', () => {
+    const now = 1_000_000
+    const mk = (age: number) => ({ getCandlesDeep: () => [{ time: now - age }] })
+    expect(staleFeedReason(mk(23174) as any, 'HCA', '1m', now)).toContain('stale feed')
+    expect(staleFeedReason(mk(30) as any, 'EURUSD', '1m', now)).toBeNull()
+  })
+})

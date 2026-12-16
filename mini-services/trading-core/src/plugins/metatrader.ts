@@ -599,20 +599,7 @@ export class MetaTraderService {
     this.ctx.log('meta-trader', 'stats cleared - starting fresh')
   }
 
-  /** how many pairs this trader may trade right now (after watchlist / feed family / regime filter / pool mode) and how many it checks per tick */
-  poolInfo(): { size: number; batch: number; mode: string } {
-    const mode = this.config.poolMode ?? 'all'
-    try {
-      const tickers = this.market.listAssets().filter((a) => a.open && inMarketScope(this.config.marketScope, a) && this.regimeOk(a.ticker)).map((a) => a.ticker)
-      const configured = this.config.assets?.length ? this.config.assets.filter((a) => tickers.includes(a)) : undefined
-      let ordered = configured ?? [...LIQUID_CANDIDATES.filter((a) => tickers.includes(a)), ...tickers.filter((a) => !LIQUID_CANDIDATES.includes(a))]
-      if (this.subMinuteScan()) ordered = ordered.slice(0, SUB_MINUTE_CAP)
-      const size = mode === 'setups' ? this.setupPool(ordered).length : mode === 'best' ? this.bestPool().length : ordered.length
-      return { size, batch: this.scanBatch(), mode }
-    } catch { return { size: 0, batch: this.scanBatch(), mode } }
-  }
-
-  status(): { enabled: boolean; mode: OsMode; active: boolean; config: MetaTraderConfig; runtime: MetaTraderRuntime; sources: readonly MetaTraderSource[]; pool: { size: number; batch: number; mode: string } } {
+  status(): { enabled: boolean; mode: OsMode; active: boolean; config: MetaTraderConfig; runtime: MetaTraderRuntime; sources: readonly MetaTraderSource[] } {
     let mode: OsMode = 'human'
     try {
       mode = this.ctx.use<{ status(): { mode: OsMode } }>('mode').status().mode
@@ -626,7 +613,6 @@ export class MetaTraderService {
       config: this.config,
       runtime: this.rt,
       sources: META_TRADER_SOURCES,
-      pool: this.poolInfo(),
     }
   }
 
@@ -802,7 +788,7 @@ export class MetaTraderService {
   pinnedAssets(): string[] {
     if (!this.config.enabled || !this.subMinuteScan()) return []
     try {
-      const open = this.market.listAssets().filter((a) => a.open && inMarketScope(this.config.marketScope, a) && this.regimeOk(a.ticker)).map((a) => a.ticker)
+      const open = this.market.listAssets().filter((a) => a.open && inMarketScope(this.config.marketScope, a) && this.feedFresh(a.ticker) && this.regimeOk(a.ticker)).map((a) => a.ticker)
       const configured = this.config.assets?.length ? this.config.assets.filter((a) => open.includes(a)) : undefined
       return (configured ?? [...LIQUID_CANDIDATES.filter((a) => open.includes(a)), ...open.filter((a) => !LIQUID_CANDIDATES.includes(a))]).slice(0, SUB_MINUTE_CAP)
     } catch {
@@ -944,7 +930,7 @@ export class MetaTraderService {
       const board = this.ctx.use<SignalService>('signal').best(this.config.tf)
       if (board.ok) names = board.leaderboard.map((r) => r.asset)
     } catch { names = [] }
-    const open = new Set(this.market.listAssets().filter((a) => a.open && inMarketScope(this.config.marketScope, a) && this.regimeOk(a.ticker)).map((a) => a.ticker))
+    const open = new Set(this.market.listAssets().filter((a) => a.open && inMarketScope(this.config.marketScope, a) && this.feedFresh(a.ticker) && this.regimeOk(a.ticker)).map((a) => a.ticker))
     return names.filter((a) => open.has(a)).slice(0, this.scanBatch())
       .filter((a) => !this.hasOpenOn(a))
       .filter((a) => (this.assetCooldownUntil.get(a) ?? 0) <= this.now())
@@ -952,7 +938,7 @@ export class MetaTraderService {
   }
 
   private candidatePool(): string[] {
-    const open = this.market.listAssets().filter((a) => a.open && inMarketScope(this.config.marketScope, a) && this.regimeOk(a.ticker))
+    const open = this.market.listAssets().filter((a) => a.open && inMarketScope(this.config.marketScope, a) && this.feedFresh(a.ticker) && this.regimeOk(a.ticker))
     const tickers = open.map((a) => a.ticker)
     // Watchlist override (same contract as Omni Trader's `assets` field) -
     // when set, scan ONLY these tickers (still market-scope/open filtered
@@ -973,6 +959,10 @@ export class MetaTraderService {
   }
 
   /** regime filter gate (lib/regimeFilter.ts): true when the filter is off or the pair's current regime is one of the wanted ones */
+  /** a pair whose newest candle is older than ~3 bars (frozen / paused feed) never enters the pool: any signal on it reads dead data and the order guard would refuse it anyway */
+  private feedFresh(asset: string): boolean {
+    return staleFeedReason(this.market, asset, this.config.tf, this.now()) === null
+  }
   private regimeOk(asset: string): boolean {
     let reader: RegimeReader | undefined
     try { reader = this.ctx.use<RegimeReader>('regimescan') } catch { reader = undefined }
@@ -1004,7 +994,7 @@ export class MetaTraderService {
       /* no mode plugin - treat as human (safe default), nothing trades */
     }
     if (mode !== 'auto') return
-    try { const all = this.market.listAssets().filter((a) => a.open && inMarketScope(this.config.marketScope, a) && this.regimeOk(a.ticker)).map((a) => a.ticker); this.rotation.advance(this.config.assets?.length ? this.config.assets.filter((a) => all.includes(a)) : [...LIQUID_CANDIDATES.filter((a) => all.includes(a)), ...all.filter((a) => !LIQUID_CANDIDATES.includes(a))], this.scanBatch()) } catch { /* market unavailable - keep the current window */ }
+    try { const all = this.market.listAssets().filter((a) => a.open && inMarketScope(this.config.marketScope, a) && this.feedFresh(a.ticker) && this.regimeOk(a.ticker)).map((a) => a.ticker); this.rotation.advance(this.config.assets?.length ? this.config.assets.filter((a) => all.includes(a)) : [...LIQUID_CANDIDATES.filter((a) => all.includes(a)), ...all.filter((a) => !LIQUID_CANDIDATES.includes(a))], this.scanBatch()) } catch { /* market unavailable - keep the current window */ }
     if (this.config.stakePlan && this.rt.halted) {
       this.rt.lastRejection = 'compound cycle halted on a loss - restart to trade again'
       return

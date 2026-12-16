@@ -37,7 +37,7 @@ const upSeries = (n: number, s0: number) => { const out: any[] = []; let p = 1.2
 test('poolMode "setups": the plan scan is the pool; the pair traded and anything duplicating it are dropped, and a trade forces a rescan', () => {
   const s: any = new OmniTraderService(); const list = ['EURUSD', 'GBPUSD', 'XAUUSD', 'RANGE1']; const bars: Record<string, any[]> = { EURUSD: upSeries(500, 0), GBPUSD: upSeries(500, 0.1), XAUUSD: upSeries(500, 0.2), RANGE1: upSeries(80, 0) }
   let scans = 0; s.market = { listAssets: () => list.map((t) => ({ ticker: t, open: true, otc: false })), getCandlesDeep: (t: string) => { if (t === 'EURUSD') scans++; return bars[t] } }
-  s.ctx = { log: () => {} }; let open: any[] = []; s.store = { listPositions: () => open }; s.config.poolMode = 'setups'
+  s.ctx = { log: () => {} }; let open: any[] = []; s.store = { listPositions: () => open }; s.config.poolMode = 'setups'; s.feedFresh = () => true // fixture candles carry old timestamps
   const first = s.candidatePool(); assert.ok(first.length >= 1, 'no setups found in the up-trending pairs'); assert.ok(!first.includes('RANGE1'), 'a pair with thin history cannot be a setup')
   const before = scans; s.candidatePool(); assert.equal(scans, before, 'the scan must be reused inside the ttl')
   open = [{ asset: first[0], side: first[0] === 'XAUUSD' ? 'call' : 'call', note: 'omni:trader' }]; s.setups.invalidate()

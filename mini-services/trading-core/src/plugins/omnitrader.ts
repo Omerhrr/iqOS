@@ -301,26 +301,21 @@ export class OmniTraderService {
     this.ctx.log('omni-trader', 'stats cleared - starting fresh')
   }
 
-  /** how many pairs this trader may trade right now and how many it checks per tick */
-  poolInfo(): { size: number; batch: number; mode: string } {
-    const mode = this.config.poolMode ?? 'all'
-    try {
-      const size = mode === 'setups' ? this.setupPool().length : mode === 'best' ? this.bestPool().length : (this.subMinuteScan() ? this.orderedPool().slice(0, SUB_MINUTE_CAP) : this.orderedPool()).length
-      return { size, batch: this.scanBatch(), mode }
-    } catch { return { size: 0, batch: this.scanBatch(), mode } }
-  }
-
-  status(): { enabled: boolean; mode: OsMode; active: boolean; config: OmniTraderConfig; runtime: OmniTraderRuntime; pool: { size: number; batch: number; mode: string } } {
+  status(): { enabled: boolean; mode: OsMode; active: boolean; config: OmniTraderConfig; runtime: OmniTraderRuntime } {
     let mode: OsMode = 'human'
     try {
       mode = this.ctx.use<{ status(): { mode: OsMode } }>('mode').status().mode
     } catch {
       /* mode plugin always loaded in practice - fall back to 'human' */
     }
-    return { enabled: this.config.enabled, mode, active: this.config.enabled && mode === 'auto', config: this.config, runtime: this.rt, pool: this.poolInfo() }
+    return { enabled: this.config.enabled, mode, active: this.config.enabled && mode === 'auto', config: this.config, runtime: this.rt }
   }
 
   /** regime filter gate (lib/regimeFilter.ts): true when the filter is off or the pair's current regime is one of the wanted ones */
+  /** a pair whose newest candle is older than ~3 bars (frozen / paused feed) never enters the pool: any signal on it reads dead data and the order guard would refuse it anyway */
+  private feedFresh(asset: string): boolean {
+    return staleFeedReason(this.market, asset, this.config.tf, this.now()) === null
+  }
   private regimeOk(asset: string): boolean {
     let reader: RegimeReader | undefined
     try { reader = this.ctx.use<RegimeReader>('regimescan') } catch { reader = undefined }
@@ -385,7 +380,7 @@ export class OmniTraderService {
 
   /** Every open in-scope asset in a stable order (the explicit watchlist, else liquid majors first). */
   private orderedPool(): string[] {
-    const open = this.market.listAssets().filter((a) => a.open && inMarketScope(this.config.marketScope, a) && this.regimeOk(a.ticker))
+    const open = this.market.listAssets().filter((a) => a.open && inMarketScope(this.config.marketScope, a) && this.feedFresh(a.ticker) && this.regimeOk(a.ticker))
     const tickers = open.map((a) => a.ticker)
     const configured = this.config.assets?.length ? this.config.assets.filter((a) => tickers.includes(a)) : undefined
     return configured ?? [...LIQUID_CANDIDATES.filter((a) => tickers.includes(a)), ...tickers.filter((a) => !LIQUID_CANDIDATES.includes(a))]
@@ -429,7 +424,7 @@ export class OmniTraderService {
       const board = this.ctx.use<SignalService>('signal').best(this.config.tf)
       if (board.ok) names = board.leaderboard.map((r) => r.asset)
     } catch { names = [] }
-    const open = new Set(this.market.listAssets().filter((a) => a.open && inMarketScope(this.config.marketScope, a) && this.regimeOk(a.ticker)).map((a) => a.ticker))
+    const open = new Set(this.market.listAssets().filter((a) => a.open && inMarketScope(this.config.marketScope, a) && this.feedFresh(a.ticker) && this.regimeOk(a.ticker)).map((a) => a.ticker))
     return names.filter((a) => open.has(a)).slice(0, this.scanBatch())
       .filter((a) => !this.hasOpenOn(a))
       .filter((a) => (this.assetCooldownUntil.get(a) ?? 0) <= this.now())
