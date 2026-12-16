@@ -60,6 +60,8 @@ type AnyPriceSeries =
   | ISeriesApi<'Histogram'>
 
 const UP = '#10b981'
+const COL_UP = 'rgba(16,185,129,0.62)'
+const COL_DOWN = 'rgba(244,63,94,0.62)'
 const DOWN = '#f43f5e'
 const GRID = 'rgba(28,39,57,0.55)'
 const TEXT = '#7c8aa5'
@@ -1552,8 +1554,10 @@ export default function ChartPanel({
         lineColor: '#38bdf8', topColor: 'rgba(56,189,248,0.28)', bottomColor: 'rgba(56,189,248,0.02)', lineWidth: 2,
       })
     } else if (chartType === 'columns') {
-      // COLUMN chart: one bar per candle rising from the low of the loaded range (base is re-centred in the data effect) up to the close; colour per point = close vs previous close
-      price = chart.addSeries(HistogramSeries, { color: UP, base: 0, priceLineColor: '#38bdf8' })
+      // COLUMN chart: one bar per candle rising from the low of the loaded range (base is re-centred in the data effect) up to the close; colour per point = close vs its own open, translucent
+      price = chart.addSeries(HistogramSeries, { color: COL_UP, base: 0, priceLineColor: '#38bdf8' })
+      // columns run to the bottom of the pane (volume shows through the translucent bodies), like Vela
+      chart.priceScale('right').applyOptions({ scaleMargins: { top: 0.08, bottom: 0 } })
     } else {
       // baseline
       price = chart.addSeries(BaselineSeries, {
@@ -1678,12 +1682,12 @@ export default function ChartPanel({
       let hi = -Infinity, lo = Infinity
       for (const c of displayCandles) { if (c.close > hi) hi = c.close; if (c.close < lo) lo = c.close }
       if (chartType === 'columns') {
-        if (Number.isFinite(hi) && Number.isFinite(lo)) (price as ISeriesApi<'Histogram'>).applyOptions({ base: lo - Math.max(hi - lo, Math.abs(hi) * 1e-6) * 0.05 })
+        if (Number.isFinite(hi) && Number.isFinite(lo)) (price as ISeriesApi<'Histogram'>).applyOptions({ base: lo - Math.max(hi - lo, Math.abs(hi) * 1e-6) * 0.12 })
         return
       }
       if (Number.isFinite(hi) && Number.isFinite(lo)) (price as ISeriesApi<'Baseline'>).applyOptions({ baseValue: { type: 'price', price: (hi + lo) / 2 } })
     }
-    const priceBarFor = (c: Candle, prevClose?: number) => (chartType === 'columns' ? { time: c.time as UTCTimestamp, value: c.close, color: c.close >= (prevClose ?? c.open) ? UP : DOWN } : isLineLike ? { time: c.time as UTCTimestamp, value: c.close } : { time: c.time as UTCTimestamp, open: c.open, high: c.high, low: c.low, close: c.close })
+    const priceBarFor = (c: Candle, prevClose?: number) => (chartType === 'columns' ? { time: c.time as UTCTimestamp, value: c.close, color: c.close >= c.open ? COL_UP : COL_DOWN } : isLineLike ? { time: c.time as UTCTimestamp, value: c.close } : { time: c.time as UTCTimestamp, open: c.open, high: c.high, low: c.low, close: c.close })
 
     if (prev) {
       if (last.time === prev.lastTime) {
