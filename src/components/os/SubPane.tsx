@@ -3,7 +3,7 @@
 // IQAIR//OS - SubPane: oscillator indicator pane rendered under the main chart
 import { useEffect, useRef, useState } from 'react'
 import { GripVertical } from 'lucide-react'
-import { ColorType, HistogramSeries, LineSeries, LineStyle, createChart, createSeriesMarkers, type IChartApi, type ISeriesApi, type UTCTimestamp } from 'lightweight-charts'
+import { CandlestickSeries, ColorType, HistogramSeries, LineSeries, LineStyle, createChart, createSeriesMarkers, type IChartApi, type ISeriesApi, type UTCTimestamp } from 'lightweight-charts'
 import type { IndicatorSeries, Timeframe } from '@/lib/os/client'
 import { osGet } from '@/lib/os/client'
 import { registerSyncChart, alignToMain, SHIFT_BARS } from '@/lib/os/chartSync'
@@ -148,9 +148,13 @@ export default function SubPane({ id, asset, tf, params, onRemove, fill, dragInd
         const ls = addLine([{ time, value }], 'rgba(0,0,0,0)', 1)
         createSeriesMarkers(ls, [{ time: time as UTCTimestamp, position, shape, color, text }])
       }
+      const colBuckets = new Map<string, Map<number, { top: number; bottom: number }>>()
       for (const o of series.draws) {
         const col = o.color ?? '#f59e0b'
-        if (o.kind === 'hline' && o.p1 !== undefined && anchor) {
+        if (o.kind === 'column' && o.top !== undefined && o.bottom !== undefined && o.t1) {
+          let m = colBuckets.get(col); if (!m) { m = new Map(); colBuckets.set(col, m) }
+          m.set(o.t1, { top: o.top, bottom: o.bottom })
+        } else if (o.kind === 'hline' && o.p1 !== undefined && anchor) {
           anchor.createPriceLine({ price: o.p1, color: col, lineWidth: 1, lineStyle: LineStyle.Dashed, axisLabelVisible: !!o.text, title: o.text ?? '' })
         } else if (o.kind === 'line' && o.p1 !== undefined && o.p2 !== undefined && o.t1 && o.t2 && o.t1 !== o.t2) {
           const pts = [{ time: o.t1, value: o.p1 }, { time: o.t2, value: o.p2 }]
@@ -166,6 +170,11 @@ export default function SubPane({ id, asset, tf, params, onRemove, fill, dragInd
         } else if (o.kind === 'marker' && o.p1 !== undefined && o.t1) {
           tag(o.t1, o.p1, o.text ?? '', col, o.style === 'down' ? 'aboveBar' : 'belowBar', o.style === 'down' ? 'arrowDown' : 'arrowUp')
         }
+      }
+      for (const [color, m] of colBuckets) {
+        const cs = chart.addSeries(CandlestickSeries, { upColor: color, downColor: color, borderVisible: false, wickVisible: false, priceLineVisible: false, lastValueVisible: false })
+        cs.setData([...m.entries()].sort((a, b) => a[0] - b[0]).map(([time, v]) => ({ time: time as UTCTimestamp, open: v.bottom, high: v.top, low: v.bottom, close: v.top })))
+        seriesRef.current.push(cs as never)
       }
     }
     if (series.bands) {

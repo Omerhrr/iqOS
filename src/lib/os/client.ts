@@ -42,7 +42,7 @@ export function fmtExpiryMinutes(m: number): string {
 }
 
 export type ChartType =
-  | 'candles' | 'hollow' | 'heikin' | 'bars' | 'line' | 'area' | 'baseline'
+  | 'candles' | 'hollow' | 'heikin' | 'bars' | 'line' | 'area' | 'baseline' | 'columns'
   | 'renko' | 'pointfigure'
   // Task 63 chart-type engines (kernel routes: /rangebars /volumebars
   // /footprint /tpo /ticks /iv_hv - engines of record in trading-core)
@@ -140,6 +140,7 @@ export const CHART_TYPES: { id: ChartType; label: string }[] = [
   { id: 'line', label: 'Line' },
   { id: 'area', label: 'Area' },
   { id: 'baseline', label: 'Baseline' },
+  { id: 'columns', label: 'Columns' },
   { id: 'renko', label: 'Renko' },
   { id: 'pointfigure', label: 'P&F' },
   { id: 'rangebars', label: 'Range' },
@@ -308,7 +309,7 @@ export interface IndicatorSeries {
   /** background shading (MSL plot.zone): bar i is shaded when on[i] */
   zones?: { color: string; on: boolean[] }[]
   /** free-form draw.* objects of a custom MSL indicator (time/price resolved) */
-  draws?: { kind: 'line' | 'hline' | 'zone' | 'label' | 'marker'; p1?: number; t1?: number; p2?: number; t2?: number; top?: number; bottom?: number; text?: string; color?: string; style?: string }[]
+  draws?: { kind: 'line' | 'hline' | 'zone' | 'label' | 'marker' | 'column'; p1?: number; t1?: number; p2?: number; t2?: number; top?: number; bottom?: number; text?: string; color?: string; style?: string }[]
   barSec?: number
   note?: string
 }
@@ -673,9 +674,9 @@ export async function getExpectedMove(asset: string, tf: string, p: ExpectedMove
   return osGet('/expected_move', { asset, tf, bars: String(p.bars), k: p.ks, window: String(p.window), mode: p.mode, hurst: String(p.hurst) })
 }
 
-export interface MslDrawObj { kind: 'line' | 'hline' | 'zone' | 'label' | 'marker'; p1?: number; t1?: number; p2?: number; t2?: number; top?: number; bottom?: number; text?: string; color?: string; style?: string }
+export interface MslDrawObj { kind: 'line' | 'hline' | 'zone' | 'label' | 'marker' | 'column'; p1?: number; t1?: number; p2?: number; t2?: number; top?: number; bottom?: number; text?: string; color?: string; style?: string }
 export interface MslDrawResponse { ok: boolean; error?: string; draws: MslDrawObj[]; trades?: number; lastTime?: number; barSec?: number }
-/** Run an MSL script bar by bar over recent candles and return the chart overlays it drew (draw.line / hline / zone / label / marker). */
+/** Run an MSL script bar by bar over recent candles and return the chart overlays it drew (draw.line / hline / zone / column / label / marker). */
 export async function runMslDraw(script: string, asset: string, tf: string): Promise<MslDrawResponse> {
   return osPost('/msl_draw', { script, asset, tf })
 }

@@ -1617,7 +1617,7 @@ export default function OSPage() {
               hollow: 'hollow', hollowcandle: 'hollow', hollowcandles: 'hollow',
               heikin: 'heikin', heikinashi: 'heikin', ha: 'heikin',
               bars: 'bars', ohlc: 'bars', ohlcbars: 'bars',
-              line: 'line', area: 'area', baseline: 'baseline',
+              line: 'line', area: 'area', baseline: 'baseline', columns: 'columns', column: 'columns', columnchart: 'columns',
               renko: 'renko',
               pointfigure: 'pointfigure', pointandfigure: 'pointfigure', pnf: 'pointfigure', pf: 'pointfigure',
               // Task 63 chart-type engines

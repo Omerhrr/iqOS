@@ -1502,7 +1502,7 @@ export default function ChartPanel({
     volRef.current = vol
     chart.priceScale('vol').applyOptions({ scaleMargins: { top: 0.85, bottom: 0 } })
 
-    let price: ISeriesApi<'Candlestick'> | ISeriesApi<'Bar'> | ISeriesApi<'Line'> | ISeriesApi<'Area'> | ISeriesApi<'Baseline'>
+    let price: ISeriesApi<'Candlestick'> | ISeriesApi<'Bar'> | ISeriesApi<'Line'> | ISeriesApi<'Area'> | ISeriesApi<'Baseline'> | ISeriesApi<'Histogram'>
     if (chartType === 'candles') {
       price = chart.addSeries(CandlestickSeries, {
         upColor: UP, downColor: DOWN, borderUpColor: UP, borderDownColor: DOWN, wickUpColor: UP, wickDownColor: DOWN,
@@ -1551,6 +1551,9 @@ export default function ChartPanel({
       price = chart.addSeries(AreaSeries, {
         lineColor: '#38bdf8', topColor: 'rgba(56,189,248,0.28)', bottomColor: 'rgba(56,189,248,0.02)', lineWidth: 2,
       })
+    } else if (chartType === 'columns') {
+      // COLUMN chart: one bar per candle rising from the low of the loaded range (base is re-centred in the data effect) up to the close; colour per point = close vs previous close
+      price = chart.addSeries(HistogramSeries, { color: UP, base: 0, priceLineColor: '#38bdf8' })
     } else {
       // baseline
       price = chart.addSeries(BaselineSeries, {
@@ -1667,28 +1670,32 @@ export default function ChartPanel({
     const last = displayCandles[displayCandles.length - 1]
     const prev = renderStateRef.current
     const volBarFor = (c: Candle) => ({ time: c.time as UTCTimestamp, value: c.volume, color: c.close >= c.open ? 'rgba(16,185,129,0.30)' : 'rgba(244,63,94,0.30)' })
-    const isLineLike = chartType === 'line' || chartType === 'area' || chartType === 'baseline'
+    const isLineLike = chartType === 'line' || chartType === 'area' || chartType === 'baseline' || chartType === 'columns'
     // BASELINE chart: lightweight-charts defaults the base level to price 0, so with prices like 1.30 every point sat on the bull side and the bear (red) half never showed.
     // Like TradingView, the base is the MIDDLE of the loaded range (50%), re-centred whenever a bar lands or the buffer rebuilds, so both sides exist.
     const applyBaseValue = () => {
-      if (chartType !== 'baseline' || !displayCandles.length) return
+      if ((chartType !== 'baseline' && chartType !== 'columns') || !displayCandles.length) return
       let hi = -Infinity, lo = Infinity
       for (const c of displayCandles) { if (c.close > hi) hi = c.close; if (c.close < lo) lo = c.close }
+      if (chartType === 'columns') {
+        if (Number.isFinite(hi) && Number.isFinite(lo)) (price as ISeriesApi<'Histogram'>).applyOptions({ base: lo - Math.max(hi - lo, Math.abs(hi) * 1e-6) * 0.05 })
+        return
+      }
       if (Number.isFinite(hi) && Number.isFinite(lo)) (price as ISeriesApi<'Baseline'>).applyOptions({ baseValue: { type: 'price', price: (hi + lo) / 2 } })
     }
-    const priceBarFor = (c: Candle) => (isLineLike ? { time: c.time as UTCTimestamp, value: c.close } : { time: c.time as UTCTimestamp, open: c.open, high: c.high, low: c.low, close: c.close })
+    const priceBarFor = (c: Candle, prevClose?: number) => (chartType === 'columns' ? { time: c.time as UTCTimestamp, value: c.close, color: c.close >= (prevClose ?? c.open) ? UP : DOWN } : isLineLike ? { time: c.time as UTCTimestamp, value: c.close } : { time: c.time as UTCTimestamp, open: c.open, high: c.high, low: c.low, close: c.close })
 
     if (prev) {
       if (last.time === prev.lastTime) {
         // the forming bar just ticked - replace just the last point
-        ;(price as ISeriesApi<'Line'>).update(priceBarFor(last) as never)
+        ;(price as ISeriesApi<'Line'>).update(priceBarFor(last, displayCandles[displayCandles.length - 2]?.close) as never)
         vol.update(volBarFor(last))
         renderStateRef.current = { len: displayCandles.length, lastTime: last.time }
         return
       }
       if (last.time > prev.lastTime && displayCandles.length === prev.len + 1) {
         // exactly one new bar landed and the buffer hasn't rolled yet - append
-        ;(price as ISeriesApi<'Line'>).update(priceBarFor(last) as never)
+        ;(price as ISeriesApi<'Line'>).update(priceBarFor(last, displayCandles[displayCandles.length - 2]?.close) as never)
         applyBaseValue()
         vol.update(volBarFor(last))
         renderStateRef.current = { len: displayCandles.length, lastTime: last.time }
@@ -1699,9 +1706,9 @@ export default function ChartPanel({
     }
 
     if (isLineLike) {
-      ;(price as ISeriesApi<'Line'>).setData(displayCandles.map(priceBarFor) as { time: UTCTimestamp; value: number }[])
+      ;(price as ISeriesApi<'Line'>).setData(displayCandles.map((c, i) => priceBarFor(c, displayCandles[i - 1]?.close)) as { time: UTCTimestamp; value: number }[])
     } else {
-      ;(price as unknown as ISeriesApi<'Candlestick'>).setData(displayCandles.map(priceBarFor) as never)
+      ;(price as unknown as ISeriesApi<'Candlestick'>).setData(displayCandles.map((c) => priceBarFor(c)) as never)
     }
     applyBaseValue()
     vol.setData(displayCandles.map(volBarFor))
@@ -2539,9 +2546,13 @@ export default function ChartPanel({
         const ls = addLine([{ time, value }], 'rgba(0,0,0,0)', 1)
         createSeriesMarkers(ls, [{ time: time as UTCTimestamp, position, shape, color, text }])
       }
+      const colBuckets = new Map<string, Map<number, { top: number; bottom: number }>>()
       for (const o of s.draws) {
         const col = o.color ?? '#f59e0b'
-        if (o.kind === 'hline' && o.p1 !== undefined && priceS) {
+        if (o.kind === 'column' && o.top !== undefined && o.bottom !== undefined && o.t1) {
+          let m = colBuckets.get(col); if (!m) { m = new Map(); colBuckets.set(col, m) }
+          m.set(o.t1, { top: o.top, bottom: o.bottom })
+        } else if (o.kind === 'hline' && o.p1 !== undefined && priceS) {
           const line = priceS.createPriceLine({ price: o.p1, color: col, lineWidth: 1, lineStyle: LineStyle.Dashed, axisLabelVisible: !!o.text, title: o.text ?? '' })
           indDrawRef.current.price.push({ series: priceS, line })
         } else if (o.kind === 'line' && o.p1 !== undefined && o.p2 !== undefined && o.t1 && o.t2 && o.t1 !== o.t2) {
@@ -2558,6 +2569,12 @@ export default function ChartPanel({
         } else if (o.kind === 'marker' && o.p1 !== undefined && o.t1) {
           tag(o.t1, o.p1, o.text ?? '', col, o.style === 'down' ? 'aboveBar' : 'belowBar', o.style === 'down' ? 'arrowDown' : 'arrowUp')
         }
+      }
+      // draw.column: one candlestick series per colour (body = bottom..top, no wick/border) so a column floats between two prices
+      for (const [color, m] of colBuckets) {
+        const cs = chart.addSeries(CandlestickSeries, { upColor: color, downColor: color, borderVisible: false, wickVisible: false, priceLineVisible: false, lastValueVisible: false })
+        cs.setData([...m.entries()].sort((a, b) => a[0] - b[0]).map(([time, v]) => ({ time: time as UTCTimestamp, open: v.bottom, high: v.top, low: v.bottom, close: v.top })))
+        indDrawRef.current.lines.push(cs as never)
       }
     }
     // remove stale
@@ -3320,9 +3337,13 @@ export default function ChartPanel({
             const ls = addLine([{ time, value }], 'rgba(0,0,0,0)', 1, LineStyle.Solid)
             createSeriesMarkers(ls, [{ time: time as UTCTimestamp, position, shape, color, text }])
           }
+          const colBuckets = new Map<string, Map<number, { top: number; bottom: number }>>()
           for (const o of d.draws) {
             const col = o.color ?? '#f59e0b'
-            if (o.kind === 'hline' && o.p1 !== undefined) {
+            if (o.kind === 'column' && o.top !== undefined && o.bottom !== undefined && o.t1) {
+              let m = colBuckets.get(col); if (!m) { m = new Map(); colBuckets.set(col, m) }
+              m.set(o.t1, { top: o.top, bottom: o.bottom })
+            } else if (o.kind === 'hline' && o.p1 !== undefined) {
               const line = series.createPriceLine({ price: o.p1, color: col, lineWidth: 1, lineStyle: LineStyle.Dashed, axisLabelVisible: !!o.text, title: o.text ?? '' })
               scrLinesRef.current.push({ series, line })
             } else if (o.kind === 'line' && o.p1 !== undefined && o.p2 !== undefined && o.t1 && o.t2 && o.t1 !== o.t2) {
@@ -3343,6 +3364,11 @@ export default function ChartPanel({
             } else if (o.kind === 'marker' && o.p1 !== undefined && o.t1) {
               tag(o.t1, o.p1, o.text ?? '', col, o.style === 'down' ? 'aboveBar' : 'belowBar', o.style === 'down' ? 'arrowDown' : 'arrowUp')
             }
+          }
+          for (const [color, m] of colBuckets) {
+            const cs = ch.addSeries(CandlestickSeries, { upColor: color, downColor: color, borderVisible: false, wickVisible: false, priceLineVisible: false, lastValueVisible: false })
+            cs.setData([...m.entries()].sort((a, b) => a[0] - b[0]).map(([time, v]) => ({ time: time as UTCTimestamp, open: v.bottom, high: v.top, low: v.bottom, close: v.top })))
+            scrSeriesRef.current.push(cs as never)
           }
         })
         .catch((e) => setScrNote(String(e instanceof Error ? e.message : e).slice(0, 120)))
@@ -3441,7 +3467,7 @@ export default function ChartPanel({
             e.preventDefault()
             setScrOpen((v) => !v)
           }}
-          title={`Script overlay: lines, zones, labels and markers drawn by your own MSL script (draw.line / draw.hline / draw.zone / draw.label / draw.marker). Click = on/off, right-click = edit the script.${scrNote ? ' - ' + scrNote : ''}`}
+          title={`Script overlay: lines, zones, labels and markers drawn by your own MSL script (draw.line / draw.hline / draw.zone / draw.column / draw.label / draw.marker). Click = on/off, right-click = edit the script.${scrNote ? ' - ' + scrNote : ''}`}
           className={`flex h-6 w-6 items-center justify-center rounded border font-mono text-[8px] font-bold leading-none transition-colors ${
             showScr ? 'border-fuchsia-500/60 bg-fuchsia-500/15 text-fuchsia-300' : 'border-[#1c2739] bg-[#0d1420]/90 text-[#7c8aa5] hover:border-fuchsia-500/40'
           }`}

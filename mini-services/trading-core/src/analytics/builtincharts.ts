@@ -36,4 +36,5 @@ export const ENGINE_CHART_NOTE: Record<string, string> = {
   line: 'A line chart draws the close only - a drawing style. A custom chart type draws candles.',
   area: 'An area chart draws the close only - a drawing style. A custom chart type draws candles.',
   baseline: 'A baseline chart draws the close against a base value - a drawing style.',
+  columns: 'A column chart draws one bar per candle from the low of the loaded range up to the close (green = close above the previous close) - a drawing style. For your own columns use draw.column(top, bottom, barsAgo) or plot.hist.',
 }

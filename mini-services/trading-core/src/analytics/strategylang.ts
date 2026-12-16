@@ -814,7 +814,7 @@ export interface MslShapeOut { title?: string; desc?: string; category?: string;
 export function emptyShapeOut(): MslShapeOut { return { shapes: [] } }
 export function shapeUsed(o: MslShapeOut): boolean { return !!(o.title || o.anchors || o.freehand || o.replaces || o.shapes.length) }
 
-export type MslDrawKind = 'line' | 'hline' | 'zone' | 'label' | 'marker'
+export type MslDrawKind = 'line' | 'hline' | 'zone' | 'label' | 'marker' | 'column'
 export interface MslDraw { kind: MslDrawKind; p1?: number; t1?: number; b1?: number; p2?: number; t2?: number; b2?: number; top?: number; bottom?: number; text?: string; color?: string; style?: string }
 
 // ---------- tokenizer ----------
@@ -8439,6 +8439,7 @@ function drawMethod(name: string, args: MslValue[], ctx: EvalEnv): MslValue {
     case 'line': { if (args.length < 4) throw new MslRuntimeError('draw.line(p1, barsAgo1, p2, barsAgo2 [, color [, text [, "right"]]])'); const [p1, b1, p2, b2] = [n(0), n(1), n(2), n(3)]; if (![p1, b1, p2, b2].every(isFinite)) return 0; d = { kind: 'line', p1, b1, p2, b2, t1: timeAt(b1), t2: timeAt(b2), color: col(4), text: str(5), style: str(6) === 'right' ? 'right' : undefined }; break }
     case 'hline': { if (args.length < 1) throw new MslRuntimeError('draw.hline(price [, color [, text]])'); const p = n(0); if (!isFinite(p)) return 0; d = { kind: 'hline', p1: p, color: col(1), text: str(2) }; break }
     case 'zone': { if (args.length < 3) throw new MslRuntimeError('draw.zone(top, bottom, barsAgoFrom [, barsAgoTo [, color [, text]]])'); const top = n(0), bottom = n(1), b1 = n(2), b2 = args.length > 3 ? n(3) : 0; if (![top, bottom, b1, b2].every(isFinite)) return 0; d = { kind: 'zone', top: Math.max(top, bottom), bottom: Math.min(top, bottom), b1, b2, t1: timeAt(b1), t2: timeAt(b2), color: col(4), text: str(5) }; break }
+    case 'column': { if (args.length < 3) throw new MslRuntimeError('draw.column(top, bottom, barsAgo [, color [, text]])'); const top = n(0), bottom = n(1), b = n(2); if (![top, bottom, b].every(isFinite)) return 0; d = { kind: 'column', top: Math.max(top, bottom), bottom: Math.min(top, bottom), b1: b, t1: timeAt(b), color: col(3), text: str(4)?.slice(0, 20) }; break }
     case 'label': { if (args.length < 3) throw new MslRuntimeError('draw.label(price, barsAgo, text [, color])'); const p = n(0), b = n(1); if (!isFinite(p) || !isFinite(b)) return 0; d = { kind: 'label', p1: p, b1: b, t1: timeAt(b), text: String(args[2]).slice(0, 40), color: col(3) }; break }
     case 'marker': {
       if (args.length < 2) throw new MslRuntimeError('draw.marker(barsAgo, "up"|"down" [, color [, text]])')
@@ -8447,7 +8448,7 @@ function drawMethod(name: string, args: MslValue[], ctx: EvalEnv): MslValue {
       const i = s.close.length - 1 - Math.trunc(b); if (i < 0 || i >= s.close.length) return 0
       d = { kind: 'marker', p1: dir === 'up' ? s.low[i] : s.high[i], b1: b, t1: timeAt(b), style: dir, color: col(2), text: str(3)?.slice(0, 20) }; break
     }
-    default: throw new MslRuntimeError(`unknown draw method "draw.${name}(...)" - use line/hline/zone/label/marker`)
+    default: throw new MslRuntimeError(`unknown draw method "draw.${name}(...)" - use line/hline/zone/column/label/marker`)
   }
   const key = JSON.stringify(d)
   if (ctx.drawKeys!.has(key)) return 1

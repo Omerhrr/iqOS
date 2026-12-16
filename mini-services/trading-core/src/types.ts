@@ -566,7 +566,7 @@ export interface IndicatorMarker {
   size?: number
 }
 
-export interface IndicatorDraw { kind: 'line' | 'hline' | 'zone' | 'label' | 'marker'; p1?: number; t1?: number; p2?: number; t2?: number; top?: number; bottom?: number; text?: string; color?: string; style?: string }
+export interface IndicatorDraw { kind: 'line' | 'hline' | 'zone' | 'label' | 'marker' | 'column'; p1?: number; t1?: number; p2?: number; t2?: number; top?: number; bottom?: number; text?: string; color?: string; style?: string }
 
 export interface IndicatorOutput {
   lines: IndicatorLine[]
