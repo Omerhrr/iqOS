@@ -5356,6 +5356,8 @@ export interface BacktestResult {
   timeStats?: TimeStats
   /** echo of the day/time/session filter the run applied + how many signals it skipped */
   timeFilter?: BacktestTimeFilter & { skipped: number }
+  /** echo of the regime filter the run applied + how many signals it skipped */
+  regimeFilter?: { wants: ('up' | 'down' | 'range' | 'reverse')[]; skipped: number }
 }
 
 export type SessionId = 'asia' | 'london' | 'overlap' | 'newyork' | 'late'
@@ -6701,6 +6703,7 @@ export type ReplaySourceInput =
 export interface ReplayTrade { index: number; time: number; direction: 'call' | 'put'; confidence?: number; entry: number; exit: number; win: boolean; expiryBars: number; /** exact expiry in seconds */ expirySec?: number; /** unix seconds the trade settles at */ exitTime?: number }
 export interface ReplayRunResult {
   ok: boolean
+  regimeFilter?: { wants: ('up' | 'down' | 'range' | 'reverse')[]; skipped: number }
   error?: string
   asset?: string
   tf?: string
@@ -6718,7 +6721,7 @@ export interface ReplayRunResult {
   candles?: [number, number, number, number, number][]
   trades?: ReplayTrade[]
 }
-export async function replayRun(input: { source: ReplaySourceInput; asset: string; tf: string; candles?: number; expiryBars?: number; expiryMin?: number; fallbackExpiryMin?: number; payout?: number; warmupBars?: number; inputs?: Record<string, number | string> }): Promise<ReplayRunResult> {
+export async function replayRun(input: { regimeFilter?: ('up' | 'down' | 'range' | 'reverse')[]; source: ReplaySourceInput; asset: string; tf: string; candles?: number; expiryBars?: number; expiryMin?: number; fallbackExpiryMin?: number; payout?: number; warmupBars?: number; inputs?: Record<string, number | string> }): Promise<ReplayRunResult> {
   return osPost('/replay_run', input)
 }
 export interface ReplayRulesResult { ok: boolean; error?: string; name?: string; variants?: Record<string, number>[]; rules?: { rule: string; label: string; params: Record<string, number | string> }[] }

@@ -13,6 +13,7 @@ import type { CustomSpec } from './custom'
 import { sharpeRatio } from '../analytics/quant'
 import { leadersFor } from '../analytics/leadlag'
 import { legsForCross, orientCandles } from '../analytics/triangulation'
+import { regimeMask, regimeSliceActive, regimeSliceReport, type RegimeSliceFilter } from './regimeslice'
 
 export type Objective = 'netPnl' | 'sharpe' | 'profitFactor' | 'winRate' | 'expectancy'
 export type SweepSpec = Record<string, { from: number; to: number; step: number }>
@@ -325,6 +326,7 @@ export function fastBacktest(
     tf?: Timeframe
     stakePlan?: StakePlan
     timeFilter?: TimeFilter
+    regimeFilter?: RegimeSliceFilter
     // Evaluation context for tick-driven builtins (OTC velocity footprint) -
     // lets them read the right micro-tick buffer during optimizer replays.
     asset?: string
@@ -385,6 +387,7 @@ export function fastBacktest(
   const cycle: CompoundCycle = { pot: 0, rollN: 0, halted: false }
   const useTime = !!opts.tf && timeFilterActive(opts.timeFilter)
   const tfSec = opts.tf ? TIMEFRAME_SECONDS[opts.tf] : 0
+  const regimeOk = regimeSliceActive(opts.regimeFilter) ? regimeMask(candles, opts.regimeFilter) : null
   for (let i = warmup; i < stop; i++) {
     if ((i & 31) === 0) checkBudget('backtest')
     if (compoundPlan && cycle.halted) { cycle.pot = 0; cycle.rollN = 0; cycle.halted = false } // stopOnLoss ended a cycle: reseed at base like backtest.ts
@@ -407,6 +410,7 @@ export function fastBacktest(
     }
     if (ev.direction === 'none') continue
     if (useTime && !passesTimeFilter(candles[i].time + tfSec, opts.timeFilter)) continue
+    if (regimeOk && !regimeOk[i]) continue
     // Entry price is adjusted for spread/slippage in the unfavorable
     // direction for the side taken, same as a real fill would be worse than
     // the raw mid-price close.
@@ -566,6 +570,7 @@ export interface GridSearchOptions {
   // compounding ladder + weekday / session / hour filter, same as the Single-Run engine
   stakePlan?: StakePlan
   timeFilter?: TimeFilter
+  regimeFilter?: RegimeSliceFilter
   // For a lead-lag-style strategy only: the group leader's FULL candle
   // series, index-aligned 1:1 with the `candles` array passed to
   // gridSearch/walkForward (same tf, same length - the caller, e.g.
@@ -608,6 +613,7 @@ export function gridSearch(candles: Candle[], asset: string, tf: Timeframe, opts
     tf,
     stakePlan: opts.stakePlan,
     timeFilter: opts.timeFilter,
+    regimeFilter: opts.regimeFilter,
     asset,
     leaderCandles,
     leaderCandles2,
@@ -683,6 +689,7 @@ export function gridSearch(candles: Candle[], asset: string, tf: Timeframe, opts
           edgeTrigger: opts.edgeTrigger,
           stakePlan: opts.stakePlan,
           timeFilter: opts.timeFilter,
+          regimeFilter: opts.regimeFilter,
           leaderCandles,
           leaderCandles2,
           auxByStrategy: opts.auxByStrategy,
@@ -765,6 +772,7 @@ export function walkForward(candles: Candle[], asset: string, tf: Timeframe, opt
     tf,
     stakePlan: opts.stakePlan,
     timeFilter: opts.timeFilter,
+    regimeFilter: opts.regimeFilter,
     asset,
   }
   const warmup = strategyWarmup(strat.id)
@@ -902,6 +910,7 @@ export function walkForward(candles: Candle[], asset: string, tf: Timeframe, opt
       direction: opts.direction,
       stakePlan: opts.stakePlan,
       timeFilter: opts.timeFilter,
+      regimeFilter: opts.regimeFilter,
       leaderCandles: oosLeaderSlice,
       leaderCandles2: oosLeaderSlice2,
       auxByStrategy: oosAuxByStrategy,
@@ -1031,6 +1040,7 @@ export interface AssetSweepOptions {
   edgeTrigger?: boolean
   stakePlan?: StakePlan
   timeFilter?: TimeFilter
+  regimeFilter?: RegimeSliceFilter
   // triangulation-arb only: the FULL FX ticker universe (not just the
   // assets being swept) so legsForCross can find a triangle leg pair that
   // isn't itself one of the rows being tested. Omit for every other
@@ -1224,6 +1234,7 @@ export function sweepAssets(
         tf,
         stakePlan: opts.stakePlan,
         timeFilter: opts.timeFilter,
+        regimeFilter: opts.regimeFilter,
         leaderCandles,
         leaderCandles2,
         auxByStrategy,

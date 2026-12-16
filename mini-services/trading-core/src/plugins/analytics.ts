@@ -114,6 +114,7 @@ export class AnalyticsService {
         slippagePct: opts.slippagePct,
         commissionPct: opts.commissionPct,
         timeFilter: opts.timeFilter,
+        regimeFilter: opts.regimeFilter,
         params: opts.params,
       })
     }

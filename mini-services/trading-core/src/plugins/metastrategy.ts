@@ -84,6 +84,7 @@ import { getStrategy } from '../strategies/builtin'
 import { passesTimeFilter, timeFilterActive, timeStats, type TimeFilter } from '../strategies/timeslice'
 import { directionBreakdown, compoundStakeFor, compoundSettle, type CompoundCycle, type BacktestOptions } from '../strategies/backtest'
 import { sharpeRatio } from '../analytics/quant'
+import { regimeMask, regimeSliceActive, regimeSliceReport, type RegimeSliceFilter } from '../strategies/regimeslice'
 
 // ---------- backtest support (safe, pure-candle subset only) ----------
 //
@@ -3075,7 +3076,7 @@ export class MetaStrategyService {
     opts: {
       amount?: number; payout?: number; expiryBars?: number; warmupBars?: number; startEquity?: number
       stakePlan?: BacktestOptions['stakePlan']; direction?: 'call' | 'put' | 'both'; edgeTrigger?: boolean
-      spreadPct?: number; slippagePct?: number; commissionPct?: number; timeFilter?: TimeFilter
+      spreadPct?: number; slippagePct?: number; commissionPct?: number; timeFilter?: TimeFilter; regimeFilter?: RegimeSliceFilter
       /** edited values for the script's number `input`s (the Backtest Lab's parameter boxes) */
       params?: Record<string, number | string>
     } = {},
@@ -3145,6 +3146,8 @@ export class MetaStrategyService {
     const cycle: CompoundCycle = { pot: 0, rollN: 0, halted: false }
     let compoundCycles = 0
     let timeSkipped = 0
+    const regimeOk = regimeSliceActive(opts.regimeFilter) ? regimeMask(candles, opts.regimeFilter) : null
+    let regimeSkipped = 0
     let prevEvalDir: 'call' | 'put' | 'none' = 'none'
 
     // a script's reads are computed only for the sources it references; a conditions-built spec needs its own conditions' sources
@@ -3182,6 +3185,7 @@ export class MetaStrategyService {
         }
         if (result.direction === 'none') continue
         const entryTs = candles[i].time + TIMEFRAME_SECONDS[tf]
+        if (regimeOk && !regimeOk[i]) { regimeSkipped++; continue }
         if (timeFilterActive(opts.timeFilter) && !passesTimeFilter(entryTs, opts.timeFilter)) { timeSkipped++; continue }
         const rawEntry = candles[i].close
         const entry = result.direction === 'call' ? rawEntry * (1 + costPct / 100) : rawEntry * (1 - costPct / 100)
@@ -3256,6 +3260,7 @@ export class MetaStrategyService {
       ...(compoundPlan ? { compoundCycles } : {}),
       timeStats: timeStats(trades, expiryBars * TIMEFRAME_SECONDS[tf], opts.timeFilter?.utcOffsetHours ?? 0),
       ...(timeFilterActive(opts.timeFilter) ? { timeFilter: { ...opts.timeFilter, skipped: timeSkipped } } : {}),
+      ...(regimeOk && opts.regimeFilter ? { regimeFilter: regimeSliceReport(opts.regimeFilter, regimeSkipped) } : {}),
     }
   }
 }

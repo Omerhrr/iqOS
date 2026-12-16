@@ -23,6 +23,7 @@ import { fmtMoney, fmtPct, osPost } from '@/lib/os/client'
 import { FullscreenBackdrop, FullscreenButton } from './FullscreenButton'
 import { StrategyMslButton } from './StrategyMslButton'
 import { useResumableJob } from './useResumableJob'
+import RegimeSliceBar, { type RegimeSliceWant } from './RegimeSliceBar'
 
 type LabTab = 'single' | 'optimizer' | 'walkforward' | 'sweep'
 
@@ -714,7 +715,8 @@ interface AllRow { id: string; name: string; msl: boolean; result?: BacktestResu
 
 /** compounding ladder + when-to-trade filter for the Optimizer / Walk-Forward / Asset Sweep tabs: the same two controls and request fields as Single Run.
  * `ui` is the controls, `extra` is spread into the request body (stakePlan / timeFilter). Binary settlement only (these tabs have no spot mode). */
-export function usePlanTime(): { ui: React.ReactNode; extra: { stakePlan?: Record<string, unknown>; timeFilter?: BacktestTimeFilter } } {
+export function usePlanTime(): { ui: React.ReactNode; extra: { stakePlan?: Record<string, unknown>; timeFilter?: BacktestTimeFilter; regimeFilter?: RegimeSliceWant[] } } {
+  const [regimeWants, setRegimeWants] = useState<RegimeSliceWant[]>([])
   const [compound, setCompound] = useState(false)
   const [compBase, setCompBase] = useState('1')
   const [compRollPct, setCompRollPct] = useState('100')
@@ -750,6 +752,7 @@ export function usePlanTime(): { ui: React.ReactNode; extra: { stakePlan?: Recor
         <span className="font-mono text-[9px] text-[#4b5a72]">{compound ? 'the ladder below replaces the flat Amount: every combo / fold / asset is replayed with the same roll math as a compounding bot' : 'flat stake (Amount)'}</span>
       </div>
       <WhenToTradeBar value={timeFilter} onChange={setTimeFilter} />
+      <RegimeSliceBar value={regimeWants} onChange={setRegimeWants} />
       {compound && (
         <div className="flex flex-wrap items-end gap-2 rounded-lg border border-cyan-900/50 bg-cyan-950/10 p-3">
           <div className="w-full font-mono text-[9px] uppercase tracking-wider text-cyan-400">Compounding ladder - replays the SAME roll math as bot_create&apos;s stakePlan</div>
@@ -776,7 +779,7 @@ export function usePlanTime(): { ui: React.ReactNode; extra: { stakePlan?: Recor
       )}
     </>
   )
-  return { ui, extra: { stakePlan, timeFilter: timeFilterBody(timeFilter) } }
+  return { ui, extra: { stakePlan, timeFilter: timeFilterBody(timeFilter), regimeFilter: regimeWants.length ? regimeWants : undefined } }
 }
 
 // ---------------------------------------------------------------- timeframe x expiry scan
@@ -955,6 +958,7 @@ function SingleTab({ asset, strategies }: { asset: string; strategies: StrategyI
   const [edgeTrigger, setEdgeTrigger] = useState(false)
   const [direction, setDirection] = useState<'both' | 'call' | 'put'>('both')
   const [timeFilter, setTimeFilter] = useState<TimeFilterState>(NO_TIME_FILTER)
+  const [singleRegime, setSingleRegime] = useState<RegimeSliceWant[]>([])
   const [paramValues, setParamValues] = useState<Record<string, Record<string, string>>>({})
   const [result, setResult] = useState<BacktestResult | null>(null)
   const [busy, setBusy] = useState(false)
@@ -1018,6 +1022,7 @@ function SingleTab({ asset, strategies }: { asset: string; strategies: StrategyI
       direction,
       edgeTrigger,
       timeFilter: timeFilterBody(timeFilter),
+      regimeFilter: mode === 'binary' && singleRegime.length ? singleRegime : undefined,
     }
   }
 
@@ -1225,6 +1230,7 @@ function SingleTab({ asset, strategies }: { asset: string; strategies: StrategyI
       </div>
 
       {mode === 'binary' && <WhenToTradeBar value={timeFilter} onChange={setTimeFilter} />}
+      {mode === 'binary' && <RegimeSliceBar value={singleRegime} onChange={setSingleRegime} />}
 
       {compoundActive && (
         <div className="flex flex-wrap items-end gap-2 rounded-lg border border-cyan-900/50 bg-cyan-950/10 p-3">
@@ -1448,6 +1454,11 @@ function SingleTab({ asset, strategies }: { asset: string; strategies: StrategyI
             </div>
           )}
 
+          {result?.regimeFilter && (
+            <div className="rounded-lg border border-cyan-900/50 bg-cyan-950/10 px-3 py-2 font-mono text-[10px] text-cyan-300 lg:col-span-2">
+              Regime filter on ({result.regimeFilter.wants.join(' + ')}): {result.regimeFilter.skipped} signal{result.regimeFilter.skipped === 1 ? '' : 's'} outside {result.regimeFilter.wants.length === 1 ? 'that regime' : 'those regimes'} skipped.
+            </div>
+          )}
           {result?.timeFilter && (
             <div className="rounded-lg border border-cyan-900/50 bg-cyan-950/10 px-3 py-2 font-mono text-[10px] text-cyan-300 lg:col-span-2">
               Time filter on: {result.timeFilter.skipped} signal{result.timeFilter.skipped === 1 ? '' : 's'} outside the window skipped, {m.totalTrades} taken

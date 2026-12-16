@@ -521,6 +521,7 @@ export interface BacktestResult {
   timeStats?: import('./strategies/timeslice').TimeStats
   /** echo of the filter the run applied, with how many signals it skipped */
   timeFilter?: import('./strategies/timeslice').TimeFilter & { skipped: number }
+  regimeFilter?: { wants: ('up' | 'down' | 'range' | 'reverse')[]; skipped: number }
 }
 
 // ---------- Indicator registry ----------

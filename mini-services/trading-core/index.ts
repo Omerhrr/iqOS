@@ -150,6 +150,7 @@ import { chatComplete, providerStatus as llmProviderStatus } from './src/lib/llm
 import { wilsonLowerBound as aiWilson } from './src/analytics/mslai-stats'
 import { setBacktestTickFeed, setBacktestFastFeed, getBacktestTickCoverage, backtestMslScript, backtestMslScriptWalkForward, backtestMslScriptCrossAsset, replayMslScript, backtestMslManaged } from './src/analytics/mslbacktest'
 import { cleanTimeFilter } from './src/strategies/timeslice'
+import { cleanRegimeSlice, regimeMask } from './src/strategies/regimeslice'
 import { hvSeries, ivFromPayout, realizedUpProb } from './src/analytics/ivhv'
 import { buildCalibrationReport, type CalibrationStoreSlice } from './src/analytics/calibration'
 import { computeStepStats, computeIntervalStats } from './src/analytics/randomness'
@@ -1095,6 +1096,7 @@ const httpServer = createServer(async (req, res) => {
   const planAndTime = (b: Record<string, unknown>) => ({
     stakePlan: b.stakePlan && (b.stakePlan as { kind?: string }).kind === 'compound' ? (b.stakePlan as BacktestOptions['stakePlan']) : undefined,
     timeFilter: cleanTimeFilter(b.timeFilter),
+    regimeFilter: cleanRegimeSlice(b.regimeFilter),
   })
 
   try {
@@ -5709,6 +5711,7 @@ const httpServer = createServer(async (req, res) => {
           customSpec: resolveCustomSpec(backtestStrategyId),
           direction: directionOf(body),
           timeFilter: cleanTimeFilter(body.timeFilter),
+          regimeFilter: cleanRegimeSlice(body.regimeFilter),
         }
         // one at a time and under the server time budget (an MSL strategy replays through live services, so this one stays on the main thread)
         const btPrep = analytics.prepareBacktest(btAsset, btTf, btOpts) // a plain built-in strategy is a pure function of its candles -> a worker thread (long budget as a job, kernel stays responsive); meta:/custom: stay inline
@@ -6803,13 +6806,22 @@ const httpServer = createServer(async (req, res) => {
           const spanSec = candles.length ? candles[candles.length - 1].time + barSec - candles[0].time : 0
           const maxExpMin = explicitMin ?? (useScriptExpiry ? 60 : fallbackMin)
           const fine: Candle[] = barSec > 60 ? market.getCandlesDeep(asset, '1m' as Timeframe, Math.min(40000, Math.ceil(spanSec / 60) + Math.ceil(maxExpMin) + 5), true) : []
-          const done = (r: { ok: boolean; error?: string; trades: { expirySec?: number }[]; barsEvaluated?: number; unavailableSources?: string[] }, script2: string) => json(200, {
+          // REGIME FILTER: keep only signals whose signal bar was in a wanted regime (up / down / range / reverse); the label of a bar uses candles up to that bar only
+          const rf = cleanRegimeSlice(body.regimeFilter)
+          const rmask = rf ? regimeMask(candles, rf) : null
+          const regimeKeep = (t: { index?: number; time?: number }): boolean => {
+            if (!rmask) return true
+            const ix = typeof t.index === 'number' ? t.index : candles.findIndex((c) => c.time === t.time)
+            return ix >= 0 && rmask[ix] === 1
+          }
+          const done = (r0: { ok: boolean; error?: string; trades: { expirySec?: number }[]; barsEvaluated?: number; unavailableSources?: string[] }, script2: string) => { const r = rmask ? { ...r0, trades: (r0.trades as { index?: number; time?: number; expirySec?: number }[]).filter(regimeKeep) } : r0; return json(200, {
+            ...(rf && rmask ? { regimeFilter: { wants: rf.wants, skipped: r0.trades.length - r.trades.length } } : {}),
             ok: r.ok, error: r.error, asset, tf: tfv, label: rs.label, script: script2, barSeconds: barSec,
             expiryMin: explicitMin ?? null, scriptExpiry: useScriptExpiry, fineBars: fine.length, warmupBars: warm, payout: pay,
             unavailableSources: r.unavailableSources ?? [], barsEvaluated: r.barsEvaluated,
             candles: candles.map((c) => [c.time, c.open, c.high, c.low, c.close]),
             trades: r.trades, ts: Date.now(),
-          })
+          }) }
           if (rs.native) {
             const nat = runNativeReplay(candles, fine, asset, tfv, rs.native, explicitMin ?? fallbackMin, pay, warm)
             if (!nat.ok) return json(200, { ok: false, error: nat.error })

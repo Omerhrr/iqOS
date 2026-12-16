@@ -11,6 +11,7 @@ import { gateTrades, thinOneAtATime } from '@/lib/replayFilter'
 import ReplayPortfolio from './ReplayPortfolio'
 import { SearchSelect, type Opt } from './FuzzLabPanel'
 import { getFuzzCatalog, getMetaStrategies, replayRules, replayRun, ALL_SMC_KINDS, type AssetRow, type FuzzCatalog, type MetaStrategySpec, type ReplayRunResult, type ReplaySourceInput, type ReplayTrade } from '@/lib/os/client'
+import RegimeSliceBar, { type RegimeSliceWant } from './RegimeSliceBar'
 
 const UP = '#26a69a'
 const DOWN = '#ef5350'
@@ -77,6 +78,7 @@ export default function ReplayLab({ asset, assets, onError }: { asset: string; a
   const [count, setCount] = useState(1500)
   const [expiry, setExpiry] = useState(3) // minutes
   const [payout, setPayout] = useState(85)
+  const [regimeWants, setRegimeWants] = useState<RegimeSliceWant[]>([])
   const [stake, setStake] = useState(10)
   const [gateOn, setGateOn] = useState(false) // win-streak gate: only trade after the last N signals won
   const [gateN, setGateN] = useState(2)
@@ -268,9 +270,10 @@ export default function ReplayLab({ asset, assets, onError }: { asset: string; a
     if (typeof src === 'string') { setMsg(src); return }
     setBusy(true); setMsg(null); setPlaying(false)
     try {
-      const r = await replayRun({ source: src, asset: pair, tf, candles: count, ...(kind === 'script' || kind === 'saved' ? { fallbackExpiryMin: expiry } : { expiryMin: expiry }), payout: payout / 100 })
+      const r = await replayRun({ ...(regimeWants.length ? { regimeFilter: regimeWants } : {}), source: src, asset: pair, tf, candles: count, ...(kind === 'script' || kind === 'saved' ? { fallbackExpiryMin: expiry } : { expiryMin: expiry }), payout: payout / 100 })
       if (!r.ok) { setMsg(r.error ?? 'replay failed'); onError?.(r.error ?? 'replay failed'); return }
       setData(r)
+      if (r.regimeFilter) setMsg(`Regime filter (${r.regimeFilter.wants.join(' + ')}): ${r.regimeFilter.skipped} signal${r.regimeFilter.skipped === 1 ? '' : 's'} outside the regime skipped`)
       drawnRef.current = -1
       const start = Math.min(r.warmupBars ?? 0, Math.max(0, (r.candles?.length ?? 0) - 1))
       posRef.current = start; setPos(start)
@@ -290,7 +293,7 @@ export default function ReplayLab({ asset, assets, onError }: { asset: string; a
         const p = queue.shift(); if (!p) return
         setMBusy(`${p} (${done + 1}/${multiPairs.length})`)
         try {
-          const r = await replayRun({ source: src, asset: p, tf, candles: count, ...(kind === 'script' || kind === 'saved' ? { fallbackExpiryMin: expiry } : { expiryMin: expiry }), payout: payout / 100 })
+          const r = await replayRun({ ...(regimeWants.length ? { regimeFilter: regimeWants } : {}), source: src, asset: p, tf, candles: count, ...(kind === 'script' || kind === 'saved' ? { fallbackExpiryMin: expiry } : { expiryMin: expiry }), payout: payout / 100 })
           if (r.ok) setMResults((m) => ({ ...m, [p]: r })); else setMFailed((m) => ({ ...m, [p]: r.error ?? 'replay failed' }))
         } catch (e) { setMFailed((m) => ({ ...m, [p]: e instanceof Error ? e.message : String(e) })) }
         done++
@@ -368,6 +371,7 @@ export default function ReplayLab({ asset, assets, onError }: { asset: string; a
             : <label className={lab}>stake <input className={`${input} w-14`} type="number" min={1} value={stake} onChange={(e) => setStake(Math.max(1, Number(e.target.value) || 10))} /></label>}
           <label className="flex items-center gap-1 font-mono text-[9px] uppercase text-[#7c8aa5]" title="skip a signal while a trade is still open, like the live traders do"><input type="checkbox" checked={oneAtATime} onChange={(e) => setOneAtATime(e.target.checked)} />one at a time</label>
         </div>
+        <RegimeSliceBar value={regimeWants} onChange={setRegimeWants} />
 
         {kind === 'script' && (
           <div className="flex flex-col gap-1">

@@ -9,6 +9,7 @@ import { defaultParams, getStrategy } from './builtin'
 import { sharpeRatio } from '../analytics/quant'
 import type { StakePlan } from '../plugins/autopilot'
 import { evaluateCustom, type CustomSpec } from './custom'
+import { regimeMask, regimeSliceActive, regimeSliceReport, type RegimeSliceFilter } from './regimeslice'
 
 /** Resolves a strategy id to a StrategyDef, understanding BOTH the static
  * builtin registry (builtin.ts's STRATEGIES) and AI Lab-learned "custom:<id>"
@@ -190,6 +191,8 @@ export interface BacktestOptions {
   // Only take signals whose entry time (close of the signal bar) is on these weekdays / sessions / hours. Skipped signals are counted, not traded, so a compounding
   // ladder only ever sees the trades that were actually taken.
   timeFilter?: TimeFilter
+  // Only take signals whose SIGNAL BAR was in one of these regimes (up / down / range / reverse - strategies/regimeslice.ts). Binary mode only, like timeFilter.
+  regimeFilter?: RegimeSliceFilter
 }
 
 /** Mutable compounding-cycle state, mirroring autopilot.ts's RuntimeState
@@ -266,6 +269,9 @@ export function backtest(candles: Candle[], asset: string, tf: Timeframe, opts: 
   const compoundPlan = mode === 'binary' && opts.stakePlan?.kind === 'compound' ? opts.stakePlan : null
   const cycle: CompoundCycle = { pot: 0, rollN: 0, halted: false }
   let timeSkipped = 0
+  const regimeOn = mode === 'binary' && regimeSliceActive(opts.regimeFilter)
+  const regimeOk = regimeOn ? regimeMask(candles, opts.regimeFilter as RegimeSliceFilter) : null
+  let regimeSkipped = 0
   let compoundCycles = 0 // how many times stopOnLoss ended a cycle and a fresh one restarted at base
 
   // -------- binary settlement --------
@@ -293,6 +299,7 @@ export function backtest(candles: Candle[], asset: string, tf: Timeframe, opts: 
         if (suppress) continue
       }
       if (ev.direction === 'none') continue
+      if (regimeOk && !regimeOk[i]) { regimeSkipped++; continue }
       const entryTs = candles[i].time + TIMEFRAME_SECONDS[tf]
       if (timeFilterActive(opts.timeFilter) && !passesTimeFilter(entryTs, opts.timeFilter)) { timeSkipped++; continue }
       const rawEntry = candles[i].close
@@ -458,6 +465,7 @@ export function backtest(candles: Candle[], asset: string, tf: Timeframe, opts: 
       ? {
           timeStats: timeStats(trades, expiryBars * TIMEFRAME_SECONDS[tf], opts.timeFilter?.utcOffsetHours ?? 0),
           ...(timeFilterActive(opts.timeFilter) ? { timeFilter: { ...opts.timeFilter, skipped: timeSkipped } } : {}),
+          ...(regimeOn ? { regimeFilter: regimeSliceReport(opts.regimeFilter as RegimeSliceFilter, regimeSkipped) } : {}),
         }
       : {}),
   }
