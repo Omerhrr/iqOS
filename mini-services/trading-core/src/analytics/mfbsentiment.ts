@@ -68,6 +68,39 @@ export function parseMfbOutlook(html: string): MfbRow[] {
   return out
 }
 
+/** parse the Myfxbook EMBEDDABLE widget (https://widgets.mfbcdn.net/widgets/outlook.html?...): the same data as the Community Outlook page for the symbols asked for, laid out differently - the lots / positions / shares sit in a hidden
+ * tooltip per row, the average entries and pip distances in the cells, the live price in the rate cell. The shares are whole numbers there (21% + 78%), the popularity is the width of its bar. */
+export function parseMfbWidget(html: string): MfbRow[] {
+  const out: MfbRow[] = []
+  const parts = html.split('id="symbolNameCell').slice(1)
+  for (const p of parts) {
+    const symRaw = grab(p, /^([A-Za-z0-9]+)"/)
+    const sym = mfbCanonical(symRaw)
+    if (!sym) continue
+    const side = (name: 'Short' | 'Long') => {
+      const m = new RegExp(`<td>${name}</td>\\s*<td>\\s*([\\d.]+)%\\s*</td>\\s*<td>\\s*([\\d.,]+)\\s*Lots\\s*</td>\\s*<td>\\s*([\\d,]+)\\s*</td>`, 'i').exec(p)
+      return m ? { pct: num(m[1]), lots: num(m[2]), pos: num(m[3]) } : null
+    }
+    const sh = side('Short'), lg = side('Long')
+    const avgShort = num(grab(p, /id="shortPriceCell[^"]*"[^>]*>\s*([\d.,]+)\s*</))
+    const avgLong = num(grab(p, /id="longPriceCell[^"]*"[^>]*>\s*([\d.,]+)\s*</))
+    const price = num(grab(p, /id="rateCell[^"]*"[^>]*>\s*([\d.,]+)\s*</))
+    if (!sh || !lg || !(price > 0) || !Number.isFinite(avgShort) || !Number.isFinite(avgLong)) continue
+    const dis = (kind: 'short' | 'long'): number => {
+      const m = new RegExp(`id="${kind}DisCell[^"]*"[\\s\\S]{0,200}?>\\s*([+-]?[\\d.,]+)\\s*pips`).exec(p)
+      return m ? num(m[1]) : 0
+    }
+    out.push({
+      sym, id: 0,
+      shortPct: sh.pct, longPct: lg.pct, shortLots: sh.lots, longLots: lg.lots, shortPos: sh.pos, longPos: lg.pos,
+      popularity: num(grab(p, /outlookYellow[^>]*width:\s*(\d+)/)) || 0,
+      tradersPct: num(grab(p, /(\d+)% of traders are currently trading/)) || 0,
+      avgShort, avgLong, shortPips: dis('short'), longPips: dis('long'), price,
+    })
+  }
+  return out
+}
+
 const KEEP_SEC = 6 * 3600
 
 /** latest snapshot per symbol + a rolling 6 h history of the long share, so scripts can read how the crowd is MOVING, not just where it stands */
@@ -117,19 +150,24 @@ export function mfbDirection(r: MfbRow | undefined, minPct = 60): 1 | -1 | 0 {
 export const MFB_HEAT_FRAMES = [1, 5, 15, 30, 60, 240, 1440, 10080, 43200] as const
 export interface MfbHeatRow { sym: string; price: number; frames: Record<number, { pct: number; open: number }> }
 
-/** parse the heat-map table. A symbol needs every window readable, else it is skipped (never guessed). */
+/** parse the heat-map table (the main page or the embeddable widget). A symbol needs every window readable, else it is skipped (never guessed).
+ * The main page gives the change as a percent in `value`; the widget gives PIPS in `value` (and again in `val`), so for the widget the percent is worked out from the window's open and the current price. */
 export function parseMfbHeat(html: string): MfbHeatRow[] {
   const bySym = new Map<string, MfbHeatRow>()
-  const re = /name="([A-Z0-9]{6,8})TimeScale(\d+)"\s+value="([+-]?[\d.]+)"\s+close="([\d.]+)"\s+openval="([\d.]+)"/g
+  const re = /<span\s[^>]*?name="([A-Z0-9]{6,8})TimeScale(\d+)"[^>]*>/g
   let m: RegExpExecArray | null
   while ((m = re.exec(html))) {
+    const tag = m[0]
+    const attr = (n: string): string | undefined => { const x = new RegExp(`\\s${n}="([^"]*)"`, 'i').exec(tag); return x ? x[1] : undefined }
     const sym = mfbCanonical(m[1])
     const tf = Number(m[2])
-    const pct = Number(m[3]), close = Number(m[4]), open = Number(m[5])
-    if (!sym || !Number.isFinite(pct) || !(close > 0) || !(open > 0)) continue
+    const close = Number(attr('close')), open = Number(attr('openval'))
+    if (!sym || !(close > 0) || !(open > 0)) continue
+    const pct = attr('val') !== undefined ? ((close - open) / open) * 100 : Number(attr('value'))
+    if (!Number.isFinite(pct)) continue
     const r = bySym.get(sym) ?? { sym, price: close, frames: {} }
     r.price = close
-    r.frames[tf] = { pct, open }
+    r.frames[tf] = { pct: attr('val') !== undefined ? Math.round(pct * 1e4) / 1e4 : pct, open }
     bySym.set(sym, r)
   }
   return [...bySym.values()].filter((r) => MFB_HEAT_FRAMES.every((f) => r.frames[f] !== undefined))

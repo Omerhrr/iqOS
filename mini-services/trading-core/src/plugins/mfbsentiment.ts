@@ -2,14 +2,18 @@
 // parses it (analytics/mfbsentiment.ts), keeps the latest snapshot + a 6 h history of the long share and serves it to MSL as `mfb.*`.
 // Polite by design: one request per interval with jitter, back-off on any error, and a 30-minute stop if the site answers with a block / challenge page - it never tries to get around one.
 import type { KernelContext, Plugin } from '../kernel'
-import { MfbStore, MfbHeatStore, mfbCanonical, parseMfbHeat, parseMfbOutlook, type MfbHeatRow, type MfbRow } from '../analytics/mfbsentiment'
+import { MfbStore, MfbHeatStore, mfbCanonical, parseMfbHeat, parseMfbWidget, type MfbHeatRow, type MfbRow } from '../analytics/mfbsentiment'
 import { setMfbReader } from '../analytics/strategylang'
 
-const URL_OUTLOOK = 'https://www.myfxbook.com/community/outlook'
-const URL_HEAT = 'https://www.myfxbook.com/forex-market/heat-map'
+// The main Community Outlook page answers the VPS with HTTP 403 (datacenter addresses are refused), so the feed reads Myfxbook's own EMBEDDABLE widget instead: it is published for other sites to embed, lives on a
+// different host and carries the same numbers for the symbols asked for (the 30 below). The 30 are myfxbook symbol ids, in this order: EURUSD GBPUSD USDJPY GBPJPY USDCAD EURAUD EURJPY AUDCAD AUDJPY AUDNZD AUDUSD CADJPY EURCAD EURCHF EURGBP
+// EURNZD GBPCAD GBPCHF NZDCAD NZDJPY NZDUSD USDCHF CHFJPY AUDCHF GBPNZD NZDCHF XAGUSD XAUUSD CADCHF GBPAUD.
+const URL_OUTLOOK = 'https://widgets.mfbcdn.net/widgets/outlook.html?type=1&symbols=,1,2,3,4,5,6,7,8,9,10,11,12,13,14,17,20,24,25,26,27,28,29,46,47,48,49,50,51,103,107'
+// the heat-map page is refused (403) from the VPS like the main outlook page, so this reads Myfxbook's embeddable heat-map widget (same host as the outlook widget): AUDCAD AUDCHF AUDJPY AUDNZD AUDUSD CADCHF CADJPY CHFJPY EURAUD EURCAD EURCHF EURGBP EURJPY EURNZD EURUSD GBPAUD GBPCAD GBPCHF GBPJPY GBPNZD GBPUSD NZDCAD NZDCHF NZDJPY NZDUSD USDCAD USDCHF USDJPY XAGUSD XAUUSD
+const URL_HEAT = 'https://widgets.mfbcdn.net/widgets/heat-map.html?symbols=8,9,10,11,12,6,13,14,17,7,1,4,2,28,5,29,3,50,47,103,46,25,24,107,20,48,26,49,27,51&type=0'
 const FRESH_SEC = 300
 
-export interface MfbConfig { enabled: boolean; intervalSec: number }
+export interface MfbConfig { enabled: boolean; intervalSec: number; heat: boolean }
 
 export class MfbSentimentService {
   private ctx!: KernelContext
@@ -27,7 +31,7 @@ export class MfbSentimentService {
   private heatFails = 0
   private heatBlockedUntilMs = 0
   private heatError = ''
-  config: MfbConfig = { enabled: process.env.MFB_OUTLOOK !== 'off', intervalSec: 75 }
+  config: MfbConfig = { enabled: process.env.MFB_OUTLOOK !== 'off', intervalSec: 75, heat: process.env.MFB_HEAT !== 'off' }
 
   async start(ctx: KernelContext): Promise<void> {
     this.ctx = ctx
@@ -39,7 +43,7 @@ export class MfbSentimentService {
       heatOk: () => this.heatFresh(),
       heat: (sym) => this.heat.get(sym),
     })
-    if (this.config.enabled) { this.schedule(7_000); this.scheduleHeat(25_000) }
+    if (this.config.enabled) { this.schedule(7_000); if (this.config.heat) this.scheduleHeat(25_000) }
     ctx.log('mfbsentiment', this.config.enabled ? 'Myfxbook community outlook online (1 request / ~75 s)' : 'Myfxbook community outlook OFF (MFB_OUTLOOK=off)')
   }
   stop(): void { if (this.timer) clearTimeout(this.timer); this.timer = null; if (this.heatTimer) clearTimeout(this.heatTimer); this.heatTimer = null; setMfbReader(null) }
@@ -53,7 +57,12 @@ export class MfbSentimentService {
       this.config.enabled = !!p.enabled
       if (this.timer) { clearTimeout(this.timer); this.timer = null }
       if (this.heatTimer) { clearTimeout(this.heatTimer); this.heatTimer = null }
-      if (this.config.enabled) { this.schedule(1_000); this.scheduleHeat(6_000) }
+      if (this.config.enabled) { this.schedule(1_000); if (this.config.heat) this.scheduleHeat(6_000) }
+    }
+    if (p.heat !== undefined) {
+      this.config.heat = !!p.heat
+      if (this.heatTimer) { clearTimeout(this.heatTimer); this.heatTimer = null }
+      if (this.config.enabled && this.config.heat) this.scheduleHeat(1_000)
     }
     return this.config
   }
@@ -91,13 +100,13 @@ export class MfbSentimentService {
       signal: AbortSignal.timeout(25_000),
     })
     const html = await res.text()
-    if (res.status === 403 || res.status === 429 || res.status === 503 || (/cf-chl|Just a moment|captcha/i.test(html.slice(0, 6000)) && !html.includes('outlook-symbol-row'))) {
+    if (res.status === 403 || res.status === 429 || res.status === 503 || (/cf-chl|Just a moment|captcha/i.test(html.slice(0, 6000)) && !html.includes('symbolNameCell'))) {
       this.noteFail(`blocked or challenged (HTTP ${res.status})`, true)
       return { rows: 0 }
     }
     if (!res.ok) { this.noteFail(`HTTP ${res.status}`, false); return { rows: 0 } }
-    const rows = parseMfbOutlook(html)
-    if (!rows.length) { this.noteFail('page loaded but no Community Outlook rows were found (layout changed?)', false); return { rows: 0 } }
+    const rows = parseMfbWidget(html)
+    if (!rows.length) { this.noteFail('page loaded but no Community Outlook rows were found in the widget (layout changed?)', false); return { rows: 0 } }
     this.store.add(rows, Math.floor(Date.now() / 1000))
     this.fails = 0; this.lastError = ''; this.lastOkMs = Date.now(); this.lastRows = rows.length
     return { rows: rows.length }
@@ -110,7 +119,7 @@ export class MfbSentimentService {
 
   private async heatTick(): Promise<void> {
     this.heatTimer = null
-    if (!this.config.enabled) return
+    if (!this.config.enabled || !this.config.heat) return
     let next = this.config.intervalSec * 1000 + Math.round((Math.random() - 0.5) * 20_000)
     const now = Date.now()
     if (now < this.heatBlockedUntilMs) next = this.heatBlockedUntilMs - now + 1000
@@ -119,7 +128,7 @@ export class MfbSentimentService {
       if (this.heatFails > 0) next = Math.min(30 * 60_000, this.config.intervalSec * 1000 * 2 ** Math.min(this.heatFails, 5))
       if (Date.now() < this.heatBlockedUntilMs) next = this.heatBlockedUntilMs - Date.now() + 1000
     }
-    if (this.config.enabled) this.scheduleHeat(Math.max(30_000, next))
+    if (this.config.enabled && this.config.heat) this.scheduleHeat(Math.max(30_000, next))
   }
 
   private noteHeatFail(msg: string, block: boolean): void {
@@ -136,13 +145,13 @@ export class MfbSentimentService {
       signal: AbortSignal.timeout(25_000),
     })
     const html = await res.text()
-    if (res.status === 403 || res.status === 429 || res.status === 503 || (/cf-chl|Just a moment|captcha/i.test(html.slice(0, 6000)) && !html.includes('heatMapValue'))) {
+    if (res.status === 403 || res.status === 429 || res.status === 503 || (/cf-chl|Just a moment|captcha/i.test(html.slice(0, 6000)) && !html.includes('TimeScale'))) {
       this.noteHeatFail(`blocked or challenged (HTTP ${res.status})`, true)
       return { rows: 0 }
     }
     if (!res.ok) { this.noteHeatFail(`HTTP ${res.status}`, false); return { rows: 0 } }
     const rows = parseMfbHeat(html)
-    if (!rows.length) { this.noteHeatFail('page loaded but no heat-map cells were found (the table may be loaded by script, or the layout changed)', false); return { rows: 0 } }
+    if (!rows.length) { this.noteHeatFail('page loaded but no heat-map cells were found in the widget (layout changed?)', false); return { rows: 0 } }
     this.heat.add(rows)
     this.heatFails = 0; this.heatError = ''; this.heatLastOkMs = Date.now()
     return { rows: rows.length }

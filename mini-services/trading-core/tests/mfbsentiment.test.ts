@@ -1,11 +1,12 @@
 import { describe, it, expect, afterEach } from 'bun:test'
 import { readFileSync } from 'node:fs'
 import { join } from 'node:path'
-import { parseMfbOutlook, MfbStore, mfbCanonical, mfbDirection } from '../src/analytics/mfbsentiment'
+import { parseMfbOutlook, parseMfbWidget, MfbStore, mfbCanonical, mfbDirection } from '../src/analytics/mfbsentiment'
 import { parseStrategyScript, evaluateStrategyScript, setMfbReader } from '../src/analytics/strategylang'
 import { MfbSentimentService } from '../src/plugins/mfbsentiment'
 
 const html = readFileSync(join(import.meta.dir, 'fixtures', 'mfb-outlook.html'), 'utf8')
+const widgetHtml = readFileSync(join(import.meta.dir, 'fixtures', 'mfb-widget.html'), 'utf8')
 
 describe('Myfxbook community outlook parser', () => {
   it('reads shares, lots, positions, entries and prices from the saved page', () => {
@@ -72,12 +73,22 @@ describe('mfb.* in MSL', () => {
   })
 })
 
+describe('Myfxbook embeddable widget (what the poller reads)', () => {
+  it('reads shares, lots, positions, entries, pips and price from the widget page', () => {
+    const rows = parseMfbWidget(widgetHtml)
+    expect(rows.map((r) => r.sym)).toEqual(['EURUSD', 'XAUUSD'])
+    expect(rows[0]).toMatchObject({ shortPct: 21, longPct: 78, shortLots: 3384.64, longLots: 12246.73, shortPos: 8270, longPos: 24433, popularity: 46, tradersPct: 31, avgShort: 1.0798, avgLong: 1.1181, shortPips: 99, longPips: -482, price: 1.06989 })
+    expect(rows[1].longPips).toBe(-43509)
+  })
+  it('a page without rows reads as empty, never as zeros', () => { expect(parseMfbWidget('<html>nothing</html>')).toEqual([]) })
+})
+
 describe('Myfxbook poller', () => {
   const mk = () => { const s: any = new MfbSentimentService(); s.ctx = { log() {} }; return s as MfbSentimentService & { fails: number; blockedUntilMs: number; lastError: string } }
   const page = (body: string, status = 200) => (async () => new Response(body, { status })) as unknown as typeof fetch
   it('stores a good page and marks the feed fresh', async () => {
     const s = mk()
-    expect((await s.pollOnce(page(html))).rows).toBe(3)
+    expect((await s.pollOnce(page(widgetHtml))).rows).toBe(2)
     const st = s.status('EURUSD')
     expect(st.fresh).toBe(true)
     expect(st.rows[0].sym).toBe('EURUSD')
@@ -105,6 +116,15 @@ describe('Myfxbook heat map', () => {
     expect(x.frames[15]).toEqual({ pct: -0.08, open: 3683.18 })
     expect(x.frames[43200]).toEqual({ pct: 1.384, open: 3630 })
     expect(Object.keys(x.frames).length).toBe(9)
+  })
+  it('reads the embeddable widget: pips in the cell, the percent worked out from open and close', () => {
+    const rows = parseMfbHeat(readFileSync(join(import.meta.dir, 'fixtures', 'mfb-heat-widget.html'), 'utf8'))
+    expect(rows.map((r) => r.sym)).toEqual(['AUDCAD'])
+    expect(rows[0].price).toBe(0.93333)
+    expect(rows[0].frames[1].open).toBe(0.93345)
+    expect(rows[0].frames[1].pct).toBeCloseTo(-0.0129, 3) // (0.93333 - 0.93345) / 0.93345
+    expect(rows[0].frames[43200].pct).toBeCloseTo(-1.0453, 3)
+    expect(Object.keys(rows[0].frames).length).toBe(9)
   })
   it('snaps a requested window to the nearest one', () => {
     expect([mfbHeatFrame(1), mfbHeatFrame(3), mfbHeatFrame(10), mfbHeatFrame(20), mfbHeatFrame(45), mfbHeatFrame(120), mfbHeatFrame(1000), mfbHeatFrame(100000)]).toEqual([1, 5, 15, 15, 60, 60, 1440, 43200])

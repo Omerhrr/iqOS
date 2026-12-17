@@ -3227,12 +3227,12 @@ const httpServer = createServer(async (req, res) => {
           return json(400, { ok: false, error: String(err instanceof Error ? err.message : err) })
         }
       }
-      // GET /mfb_outlook[?sym=EURUSD,XAUUSD][&enabled=0|1][&interval=75] -> the Myfxbook Community Outlook feed: status + each symbol's long/short share, lots, positions, average entries and the 15-minute change (default: the 40 most-traded symbols).
+      // GET /mfb_outlook[?sym=EURUSD,XAUUSD][&enabled=0|1][&interval=75][&heat=0|1] -> the Myfxbook Community Outlook feed: status + each symbol's long/short share, lots, positions, average entries and the 15-minute change (default: the 40 most-traded symbols).
       if (path === '/mfb_outlook') {
         try {
           const svc = kernel.context().use<MfbSentimentService>('mfbsentiment')
-          const en = q.get('enabled'); const iv = q.get('interval')
-          svc.setConfig({ enabled: en === null ? undefined : en === '1' || en === 'true', intervalSec: iv === null || iv === '' ? undefined : Number(iv) })
+          const en = q.get('enabled'); const iv = q.get('interval'); const ht = q.get('heat')
+          svc.setConfig({ enabled: en === null ? undefined : en === '1' || en === 'true', intervalSec: iv === null || iv === '' ? undefined : Number(iv), heat: ht === null ? undefined : ht === '1' || ht === 'true' })
           return json(200, { ok: true, ...svc.status(q.get('sym') ?? undefined) })
         } catch (err) {
           return json(400, { ok: false, error: String(err instanceof Error ? err.message : err) })
