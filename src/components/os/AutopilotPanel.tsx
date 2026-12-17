@@ -22,7 +22,7 @@ import {
   DialogTitle,
 } from '@/components/ui/dialog'
 import type { AssetRow, AutoTraderConfig, BotConfig, BotRow, MetaStakePlan, MetaStrategySpec, MetaTraderConfig, MetaTraderSource, MetaTraderStatus, OmniTraderConfig, OmniTraderStatus, OsModeStatus, OtcConfig, OtcPolicy, StrategyInfo, Timeframe, TradeKind, ValidationRow } from '@/lib/os/client'
-import { BLITZ_EXPIRY_SECONDS, KIND_LABEL, META_TRADER_SOURCE_LABELS, TIMEFRAMES, fmtMoney, fmtTime, getMetaStrategies, getOtcConfig, osGet, osPost, setOtcConfig } from '@/lib/os/client'
+import { BLITZ_EXPIRY_SECONDS, KIND_LABEL, META_TRADER_SOURCE_LABELS, TIMEFRAMES, fmtMoney, fmtTime, getMetaInputs, getMetaStrategies, getOtcConfig, osGet, osPost, setMetaInputs, setOtcConfig } from '@/lib/os/client'
 
 const GATE_MAX_AGE_SEC = 14 * 24 * 60 * 60
 
@@ -112,6 +112,8 @@ export default function AutopilotPanel({ bots, assets, strategies, modeStatus, m
   const [mtOpen, setMtOpen] = useState(false)
   const [otOpen, setOtOpen] = useState(false)
   const [draft, setDraft] = useState<BotConfig>(emptyDraft())
+  // set while the editor holds a DUPLICATE: the bot it was copied from, so its edited strategy inputs follow the copy on save
+  const [dupFrom, setDupFrom] = useState<{ id: string; strategyId: string } | null>(null)
   const [busy, setBusy] = useState(false)
   const [filter, setFilter] = useState('')
   const [validations, setValidations] = useState<Map<string, ValidationRow>>(new Map())
@@ -217,13 +219,28 @@ export default function AutopilotPanel({ bots, assets, strategies, modeStatus, m
   })
 
   const openNew = () => {
+    setDupFrom(null)
     setDraft(emptyDraft())
     setGateError('')
     setEditorOpen(true)
   }
 
   const openEdit = (row: BotRow) => {
+    setDupFrom(null)
     setDraft({ ...row.bot })
+    setGateError('')
+    setEditorOpen(true)
+  }
+
+  /** Duplicate: opens the editor on a copy of the bot (new id, a free "<name> copy" name, NOT armed, compounding roll reset) so it can be tweaked and saved - nothing is created until Save. */
+  const openDuplicate = (row: BotRow) => {
+    const copy = JSON.parse(JSON.stringify(row.bot)) as BotConfig
+    const taken = new Set(bots.map((b) => b.bot.name.toLowerCase()))
+    const base = `${row.bot.name.replace(/ copy( \d+)?$/i, '')} copy`.slice(0, 26)
+    let name = base
+    for (let n = 2; taken.has(name.toLowerCase()); n++) name = `${base} ${n}`
+    setDupFrom({ id: row.bot.id, strategyId: row.bot.strategyId })
+    setDraft({ ...copy, id: '', name, enabled: false, planState: undefined })
     setGateError('')
     setEditorOpen(true)
   }
@@ -232,8 +249,16 @@ export default function AutopilotPanel({ bots, assets, strategies, modeStatus, m
     setBusy(true)
     if (!force) setGateError('')
     try {
-      const res = await osPost<{ ok: boolean; error?: string }>('/bot_save', { ...draft, force })
+      const res = await osPost<{ ok: boolean; error?: string; bot?: { id: string } }>('/bot_save', { ...draft, force })
       if (res.ok) {
+        // a duplicate carries over the strategy inputs edited on the original bot (they are stored per bot, not in the config)
+        if (dupFrom && res.bot?.id && dupFrom.strategyId === draft.strategyId && draft.strategyId.startsWith('meta:')) {
+          try {
+            const src = await getMetaInputs(`bot:${dupFrom.id}`, dupFrom.strategyId)
+            if (src.ok && Object.keys(src.edited ?? {}).length) await setMetaInputs(`bot:${res.bot.id}`, draft.strategyId, src.edited)
+          } catch { /* the copy still runs with the script defaults */ }
+        }
+        setDupFrom(null)
         setEditorOpen(false)
         setGateError('')
         onChanged()
@@ -556,6 +581,7 @@ export default function AutopilotPanel({ bots, assets, strategies, modeStatus, m
             gate={gateStatus(row.bot, validations)}
             onToggle={() => toggle(row)}
             onEdit={() => openEdit(row)}
+            onDuplicate={() => openDuplicate(row)}
             onDelete={() => remove(row)}
             onRestart={() => restart(row)}
           />
@@ -1134,6 +1160,7 @@ function BotCard({
   gate,
   onToggle,
   onEdit,
+  onDuplicate,
   onDelete,
   onRestart,
 }: {
@@ -1141,6 +1168,7 @@ function BotCard({
   gate: { ready: boolean; missing: string[] }
   onToggle: () => void
   onEdit: () => void
+  onDuplicate: () => void
   onDelete: () => void
   onRestart: () => void
 }) {
@@ -1217,6 +1245,13 @@ function BotCard({
             className="rounded px-1.5 py-0.5 text-[9px] font-bold uppercase tracking-wider text-[#7c8aa5] hover:bg-[#1c2739] hover:text-cyan-300"
           >
             Edit
+          </button>
+          <button
+            onClick={onDuplicate}
+            title="Duplicate this bot: opens the editor on a copy (not armed) to tweak and save"
+            className="rounded px-1.5 py-0.5 text-[9px] font-bold uppercase tracking-wider text-[#7c8aa5] hover:bg-[#1c2739] hover:text-cyan-300"
+          >
+            Copy
           </button>
           <button
             onClick={onDelete}
