@@ -271,6 +271,7 @@ import { stepLimit, limitKey, limitRec, limitText, buildLevelBook, type LimitMod
 import { stepHold, holdKey, holdRec, clearHolds, inReplay, replayBypassOn, stepBypass, clearBypass } from './timing'
 import { brokerNowMs, iqZoneHours, orderLeadMs } from '../lib/brokerclock'
 import { ffCanonical, ffDirection, type FfSummary } from './fftrades'
+import { mfbCanonical, mfbDirection, mfbHeatFrame, type MfbRow } from './mfbsentiment'
 import { isOtcTicker } from '../lib/otc'
 import { planEntry, predictNominal, normalizeEntryTiming, DEFAULT_ENTRY_TIMING } from './entrytiming'
 import { liveRiskOutcomes, riskStats, sessionAt, minsIn, minsLeft, inWindow, inDates, weekendAt, type RiskOutcome } from './mslrisk'
@@ -6912,6 +6913,59 @@ function ffMethod(name: string, args: MslValue[], ctx: EvalEnv): MslValue {
   return sm[name as 'longs' | 'shorts' | 'opens' | 'net' | 'traders' | 'closedLong' | 'closedShort']
 }
 
+// ---------------- mfb.* : Myfxbook "Community Outlook" - how the verified-account community is positioned (LIVE ONLY) ----------------
+// mfb.long(["SYM"]) / mfb.short() = % of the community's positions on that side (0-100). mfb.skew() = long% - short% (-100..100). mfb.dir(minPct = 60) = +1 when the LONG share is >= minPct, -1 when the SHORT share is, else 0
+// (the crowd's side - a script decides whether to follow or fade it). mfb.longLots() / shortLots() / longPos() / shortPos() / pos() (total open positions: use it to ignore thin symbols). mfb.popularity() (0-100), mfb.traders() (% of
+// traders trading the symbol). mfb.avgLong() / avgShort() = the average entry price of each side, mfb.price() = the price on the page, mfb.longPips() / shortPips() = pips the AVERAGE long / short is in profit (negative = underwater).
+// mfb.longChange(mins) = change of the long share in percentage points over the last mins; mfb.netLotsChange(mins) = change of (long lots - short lots); both 0 until that much history has been collected (in-memory, lost on restart).
+// HEAT MAP (the same site's forex heat map): mfb.heat(mins) = % price change over the window, mins snaps to the nearest of 1, 5, 15, 30, 60, 240, 1440 (daily), 10080 (weekly), 43200 (monthly); mfb.heatOpen(mins) = that window's opening price; mfb.heatOk() = the heat map was fetched in the last 5 minutes (it has its own feed: ok() is the outlook's).
+// mfb.has() = the symbol is on the page. mfb.ok() = fetched in the last 5 minutes; mfb.age() = seconds since. The pair defaults to the evaluated asset (XAUUSD-op = XAUUSD); a stale feed makes every read 0.
+// Live only: Myfxbook is not recorded for replay, so a backtest errors instead of inventing a number. OTC pairs are synthetic and have no community data.
+export interface MfbReaderRow { shortPct: number; longPct: number; shortLots: number; longLots: number; shortPos: number; longPos: number; popularity: number; tradersPct: number; avgShort: number; avgLong: number; shortPips: number; longPips: number; price: number }
+export interface MfbHeatReaderRow { price: number; frames: Record<number, { pct: number; open: number }> }
+export interface MfbReader { ok: () => boolean; ageSec: () => number; row: (sym: string) => MfbReaderRow | undefined; change: (sym: string, mins: number) => { longPct: number; netLots: number } | null; heatOk?: () => boolean; heat?: (sym: string) => MfbHeatReaderRow | undefined }
+let mfbReader: MfbReader | null = null
+export function setMfbReader(r: MfbReader | null): void { mfbReader = r }
+const MFB_ROW: Record<string, (r: MfbReaderRow) => number> = {
+  long: (r) => r.longPct, short: (r) => r.shortPct, skew: (r) => r.longPct - r.shortPct,
+  longLots: (r) => r.longLots, shortLots: (r) => r.shortLots, longPos: (r) => r.longPos, shortPos: (r) => r.shortPos, pos: (r) => r.longPos + r.shortPos,
+  popularity: (r) => r.popularity, traders: (r) => r.tradersPct, avgLong: (r) => r.avgLong, avgShort: (r) => r.avgShort, price: (r) => r.price, longPips: (r) => r.longPips, shortPips: (r) => r.shortPips,
+}
+function mfbMethod(name: string, args: MslValue[], ctx: EvalEnv): MslValue {
+  const USE = 'use ok/age/has/long/short/skew/dir/longLots/shortLots/longPos/shortPos/pos/popularity/traders/avgLong/avgShort/price/longPips/shortPips/longChange/netLotsChange/heat/heatOpen/heatOk'
+  const known = name in MFB_ROW || ['ok', 'age', 'has', 'dir', 'longChange', 'netLotsChange', 'heat', 'heatOpen', 'heatOk'].includes(name)
+  if (!known) throw new MslRuntimeError(`unknown mfb method "mfb.${name}(...)" - ${USE}`)
+  if (inMslBacktest()) throw new MslRuntimeError(`mfb.${name}() is live-only: the Myfxbook community data is not recorded for replay, so it never runs in a backtest`)
+  const r = mfbReader
+  if (!r) throw new MslRuntimeError('mfb.*() has no Myfxbook data here: the feed service is off or has not started')
+  if (name === 'ok') return r.ok()
+  if (name === 'age') return r.ageSec()
+  if (name === 'heatOk') return !!(r.heatOk && r.heatOk())
+  const strs = args.filter((a) => typeof a === 'string') as string[]
+  const nums = args.filter((a) => typeof a === 'number') as number[]
+  const asset = strs.length ? strs[strs.length - 1] : ctx.series?.asset
+  if (!asset) throw new MslRuntimeError(`mfb.${name}() needs the evaluated pair, or pass it: mfb.${name}("EURUSD")`)
+  if (isOtcTicker(asset)) throw new MslRuntimeError(`mfb.${name}() has no data for ${asset}: OTC pairs are synthetic, Myfxbook only covers real markets`)
+  const sym = mfbCanonical(asset)
+  if (name === 'heat' || name === 'heatOpen') {
+    const hm = r.heatOk && r.heatOk() && r.heat ? r.heat(sym) : undefined
+    const mins = nums.length ? nums[0] : 15
+    if (!Number.isFinite(mins) || mins <= 0) throw new MslRuntimeError(`mfb.${name}(mins): mins must be a positive number of minutes (1, 5, 15, 30, 60, 240, 1440, 10080 or 43200)`)
+    const f = hm ? hm.frames[mfbHeatFrame(mins)] : undefined
+    return f ? (name === 'heat' ? f.pct : f.open) : 0
+  }
+  const row = r.ok() ? r.row(sym) : undefined
+  if (name === 'has') return !!row
+  if (name === 'dir') return row ? mfbDirection(row as MfbRow, nums.length ? nums[0] : 60) : 0
+  if (name === 'longChange' || name === 'netLotsChange') {
+    const mins = nums.length ? nums[0] : 15
+    if (!Number.isFinite(mins) || mins <= 0 || mins > 360) throw new MslRuntimeError(`mfb.${name}(mins): mins must be between 0 and 360`)
+    const c = row ? r.change(sym, mins) : null
+    return c ? (name === 'longChange' ? c.longPct : c.netLots) : 0
+  }
+  return row ? MFB_ROW[name](row) : 0
+}
+
 let binanceReader: BinanceReader | null = null
 export function setBinanceReader(r: BinanceReader | null): void { binanceReader = r }
 const BINANCE_LEAD_METHODS = new Set(['gap', 'leadMs', 'leadCorr', 'leadStable', 'leadOk'])
@@ -7701,6 +7755,9 @@ function evalExpr(e: Expr, env: Record<string, MslValue>, ctx: EvalEnv): MslValu
         const args = e.args.map((a) => evalExpr(a, env, ctx))
         const tf = args.length && typeof args[args.length - 1] === 'string' ? (args.pop() as string) : undefined
         return tickbarMethod(e.name, args, ctx, tf)
+      }
+      if (e.obj.t === 'ident' && e.obj.name === 'mfb' && !(e.obj.name in env)) {
+        return mfbMethod(e.name, e.args.map((a) => evalExpr(a, env, ctx)), ctx)
       }
       if (e.obj.t === 'ident' && e.obj.name === 'ff' && !(e.obj.name in env)) {
         return ffMethod(e.name, e.args.map((a) => evalExpr(a, env, ctx)), ctx)

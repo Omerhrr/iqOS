@@ -1567,6 +1567,13 @@ const TOOLS: ToolSpec[] = [
     run: (a) => coreGet(`/ff_trades?${new URLSearchParams({ ...(a.window !== undefined ? { window: String(Number(a.window)) } : {}), ...(a.log !== undefined ? { log: String(Number(a.log)) } : {}) }).toString()}`),
   },
   {
+    name: 'mfb_status',
+    description:
+      'Myfxbook Community Outlook feed status (the mfb.* MSL reads): enabled, fresh (fetched in the last 5 min), ageSec, number of symbols, fails / blockedForMin / lastError (a block pauses it 30 min), and per symbol the long/short share, lots, positions, popularity, average entries, current price and the 15-minute change of the long share. Pass sym (comma list, e.g. "EURUSD,XAUUSD") for specific pairs, otherwise the 40 most-traded symbols. Use it to check the feed is alive before debugging an mfb.* script.',
+    args: '{"sym": "EURUSD,XAUUSD"}',
+    run: (a) => coreGet(`/mfb_outlook${a.sym ? `?sym=${encodeURIComponent(String(a.sym))}` : ''}`),
+  },
+  {
     name: 'ff_trades_eval',
     description:
       'Forward check of the Forex Factory feed\'s LOGGED (never traded) calls for one pair: for every non-zero call, the move of the real pair 1/3/5 minutes later in the call\'s direction - hit rate and average % move per horizon. Says "too few calls" under 30. Use it BEFORE trusting an ff.* strategy.',

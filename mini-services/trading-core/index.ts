@@ -44,6 +44,7 @@ import { otcGuardPlugin, OtcGuardService, type OtcDefenseReport } from './src/pl
 import { otcFootprintPlugin, OtcFootprintService } from './src/plugins/otcfootprint'
 import { otcWatchPlugin, OtcWatchService } from './src/plugins/otcwatch'
 import { ffTradesPlugin, FfTradesService } from './src/plugins/fftrades'
+import { mfbSentimentPlugin, MfbSentimentService } from './src/plugins/mfbsentiment'
 import { chartSignalsPlugin, ChartSignalsService } from './src/plugins/chartsignals'
 import { leadLagScanPlugin, LeadLagScanService } from './src/plugins/leadlagscan'
 import { leadLagBoardPlugin, LeadLagBoardService } from './src/plugins/leadlagboard'
@@ -356,6 +357,8 @@ kernel.register(otcFootprintPlugin)
 kernel.register(otcWatchPlugin)
 // Forex Factory public Trades feed (1 request/min, log-only watch): ff.* in MSL, GET /ff_trades, GET /ff_eval. Off with FF_TRADES=off.
 kernel.register(ffTradesPlugin)
+// Myfxbook Community Outlook (public page, ~1 request / 75 s): mfb.* in MSL, GET /mfb_outlook. Off with MFB_OUTLOOK=off.
+kernel.register(mfbSentimentPlugin)
 kernel.register(chartSignalsPlugin)
 kernel.register(leadLagScanPlugin)
 kernel.register(leadLagBoardPlugin)
@@ -3224,6 +3227,17 @@ const httpServer = createServer(async (req, res) => {
           return json(400, { ok: false, error: String(err instanceof Error ? err.message : err) })
         }
       }
+      // GET /mfb_outlook[?sym=EURUSD,XAUUSD][&enabled=0|1][&interval=75] -> the Myfxbook Community Outlook feed: status + each symbol's long/short share, lots, positions, average entries and the 15-minute change (default: the 40 most-traded symbols).
+      if (path === '/mfb_outlook') {
+        try {
+          const svc = kernel.context().use<MfbSentimentService>('mfbsentiment')
+          const en = q.get('enabled'); const iv = q.get('interval')
+          svc.setConfig({ enabled: en === null ? undefined : en === '1' || en === 'true', intervalSec: iv === null || iv === '' ? undefined : Number(iv) })
+          return json(200, { ok: true, ...svc.status(q.get('sym') ?? undefined) })
+        } catch (err) {
+          return json(400, { ok: false, error: String(err instanceof Error ? err.message : err) })
+        }
+      }
       // GET|POST /otc_extra[?add=USDBDT,HBARUSD&remove=X] -> the list of OTC pairs whose name has no "OTC" in it (lib/otc.ts). Persisted in data/otc_extra.json.
       // GET /otc_detect[?apply=1] -> open pairs with NO OTC in their name whose candles look like the generator (otcwatch fingerprint 'generator-like'). apply=1 adds them all to the OTC list. Heavy: fingerprints every open pair (cached 15 min).
       if (path === '/otc_detect') {
@@ -4020,6 +4034,7 @@ const httpServer = createServer(async (req, res) => {
             crossTimeframe: 'Any ind.*(...) call or ohlc(offset) takes an OPTIONAL trailing timeframe string to read a DIFFERENT timeframe\'s own candle history instead of the signal\'s native tf - e.g. ind.rsi(14, "5m") or ohlc(-1, "1h") while evaluating on the 1m. Valid tf strings: 5s/15s/30s/1m/2m/5m/15m/30m/1h/4h/1d. Fails closed with a clear error if that tf has too little history yet.',
             ohlc: 'ohlc(offset) or ohlc(offset, tf?) - ONE raw historical CLOSED bar as {o,h,l,c,v,body,range,upper_wick,lower_wick} (access fields with .close, .body, etc, no parens). offset -1 = the latest closed bar, -2 = one before that. For custom one-off math no named pattern/indicator covers (e.g. "is the 3rd-to-last candle the widest of the last 10") - use ohlc(-3).range vs a let-bound loop of max()/avg() over several ohlc() calls.',
             live: 'live() - the CURRENTLY FORMING (not yet closed) bar, same {o,h,l,c,v,body,range,upper_wick,lower_wick} shape as ohlc(). Only meaningful in a context that feeds one in - today that is the omni-trader (see omni_trader_status/omni_trader_configure below) and any Autopilot bot with live:true (bot_create); meta_strategy_eval/meta_strategy_test_script/Meta Trader never do (they are candle-close-paced by design), so live() there fails closed with a clear "not available in this evaluation context" error, not a silent zero.',
+            mfbFlow: 'mfb.* - LIVE ONLY reads of Myfxbook\'s public Community Outlook (verified real accounts, refreshed ~1/min): mfb.long(["SYM"]) / mfb.short() = % of positions on that side, mfb.skew() = long% - short%, mfb.dir(minPct=60) = +1/-1/0 crowd side (a script decides to follow or fade it), mfb.longLots/shortLots/longPos/shortPos/pos (use pos() to ignore thin symbols), mfb.popularity/traders, mfb.avgLong/avgShort/price, mfb.longPips/shortPips (pips the AVERAGE position is in profit), mfb.longChange(mins) / netLotsChange(mins) = how the crowd moved (0 until history exists, kept in memory), mfb.has/ok/age. HEAT MAP (own feed): mfb.heat(mins) = % price change over the window (mins snaps to 1/5/15/30/60/240/1440/10080/43200), mfb.heatOpen(mins) = that window\'s open, mfb.heatOk(). Pair defaults to the evaluated asset (XAUUSD-op = XAUUSD). A stale feed reads 0; a backtest errors on purpose; OTC pairs have no data. Check the feed with the mfb_status tool.',
             ffFlow: 'ff.* - LIVE ONLY reads of Forex Factory\'s public Trades feed (fetched ~1/min, 6 h kept; counts are DISTINCT TRADERS, the feed has no lot size; any broker spelling of a market is one symbol, e.g. Gold/USD, Gold#, Xauusdc -> XAUUSD; real pairs only). Pair defaults to the evaluated asset, or pass it as the LAST arg: ff.dir(3, "XAUUSD"). ff.ok() · ff.age() · ff.since() · ff.dir(mins, minTraders=2, minShare=0.7) -> +1/-1/0 · ff.longs/shorts/opens/net/traders/closedLong/closedShort(mins) · ff.signal(mins) -> direction of the NEWEST open (one trader is enough) · ff.signalPrice(mins) its price (0 none) · ff.signalAge(mins) seconds · ff.claim(holdMins) spends the signal and mutes the pair until the trade expires (saved strategies only). A stale feed returns 0. Starters: meta:builtin-ff-gold-follow (closed candle past the signal price) and meta:builtin-ff-gold-live (flow + live candle).',
             drawing: 'draw.line(p1, barsAgo1, p2, barsAgo2 [, color [, text [, "right"]]]) · draw.hline(price [, color [, text]]) · draw.zone(top, bottom, barsAgoFrom [, barsAgoTo [, color [, text]]]) · draw.column(top, bottom, barsAgo [, color [, text]]) a floating column between two prices at one bar · draw.label(price, barsAgo, text [, color]) · draw.marker(barsAgo, "up"|"down" [, color [, text]]) - max 300 objects, barsAgo 0 = the latest closed bar. Indicator-pane columns: plot.hist(value [, color | "updown"]).',
             tick: 'tick.delta(windowSec?) / tick.velocity(windowSec?) / tick.ratio(windowSec?) / tick.count(windowSec?) - RAW (not z-scored/thresholded, unlike otcvdelta/otcvratio/otcstagn above) live tick-window stats over the real broker tick buffer, default window 5 seconds, measured back from actual wall-clock now (so a genuine stall - no new ticks for windowSec - correctly reads near-zero, it is not frozen at the last tick\'s own old timestamp). Same real tick data for BOTH OTC and real-market pairs (the "otc" in otcfootprint.ts\'s name is legacy - the sidecar polls the broker\'s actual tick feed either way). Only meaningful where a live tick feed is wired in - same "omni-trader only, fails closed elsewhere" contract as live(). tick.acceleration(windowSec?) -> SCALAR (post-roadmap follow-up session) - the 2nd-derivative primitive previously flagged as missing: this window\'s tick.velocity() minus the PREVIOUS same-width window\'s velocity (a 2-point finite difference, no new engine) - positive = the tape is speeding up, negative = slowing down. Historical SERIES siblings: tick.deltaSeries(windowSec?, buckets?) / tick.velocitySeries(...) / tick.ratioSeries(...) / tick.countSeries(...) - a chronological series of the last `buckets` (default 10, max 50) consecutive non-overlapping `windowSec`-wide (default 5) readings of the same metric, `[-1]` = most recent - usable with every series method (.slope()/.mean(n)/.crossed()/[n]) for rate-of-change on the tape ("velocity rising" = tick.velocitySeries().slope() > 0), not just an instantaneous snapshot.',
