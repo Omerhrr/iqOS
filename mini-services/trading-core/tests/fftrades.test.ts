@@ -1,4 +1,4 @@
-import { describe, it, expect, afterEach } from 'bun:test'
+import { describe, it, expect, afterEach, beforeAll, afterAll } from 'bun:test'
 import { readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { parseFfTrades, FfStore, ffDirection, ffCanonical } from '../src/analytics/fftrades'
@@ -20,7 +20,7 @@ describe('Forex Factory trades parser', () => {
   })
   it('maps every spelling of gold / oil / indices to one symbol', () => {
     for (const g of ['Gold/USD', 'Gold', 'Gold#', 'Xauusdc', 'Xauusdb', 'Xauusd.vxc', 'Xauusd.sc', 'XAUUSD', 'xauusdx']) expect(ffCanonical(g)).toBe('XAUUSD')
-    for (const o of ['Oilcash', 'US /OIL', 'USOIL']) expect(ffCanonical(o)).toBe('USOIL')
+    for (const o of ['Oilcash', 'US /OIL', 'USOIL', 'USOUSD', 'USCrude', 'OIL_WTI', 'WTI']) expect(ffCanonical(o)).toBe('USOIL')
     expect(ffCanonical('Us500')).toBe('US500')
     expect(ffCanonical('EUR/USD')).toBe('EURUSD')
     expect(ffCanonical('EURUSDc')).toBe('EURUSD')
@@ -88,6 +88,11 @@ describe('ff.* in MSL', () => {
 
 import { FfTradesService } from '../src/plugins/fftrades'
 describe('Forex Factory poller', () => {
+  // the fixture is a captured page: pin the clock just after its newest row so the 6 h retention never drops it as time passes
+  const fixNow = Math.max(...parseFfTrades(html).map((t) => t.ts)) * 1000 + 30_000
+  const realNow = Date.now
+  beforeAll(() => { Date.now = () => fixNow })
+  afterAll(() => { Date.now = realNow })
   const mk = () => { const s: any = new FfTradesService(); s.ctx = { log() {} }; s.config.watch = []; return s as FfTradesService & { fails: number; blockedUntilMs: number; lastError: string } }
   const page = (body: string, status = 200) => (async () => new Response(body, { status })) as unknown as typeof fetch
   it('stores a good page and marks the feed fresh', async () => {
