@@ -825,8 +825,9 @@ export class AutopilotService {
       name: (input.name ?? existing?.name ?? `Bot ${id.slice(-4)}`).trim().slice(0, 32) || 'Bot',
       enabled: input.enabled ?? existing?.enabled ?? false,
       watchlist: (Array.isArray(input.watchlist) ? input.watchlist : existing?.watchlist ?? [])
-        .map((a) => String(a).toUpperCase())
-        .filter((a) => a && this.market.assets.some((x) => x.ticker === a))
+        .map((a) => String(a).trim())
+        .map((a) => this.market.assets.find((x) => x.ticker === a)?.ticker ?? this.market.assets.find((x) => x.ticker.toUpperCase() === a.toUpperCase())?.ticker ?? '')
+        .filter((a, i, arr) => a && arr.indexOf(a) === i)
         .slice(0, 12),
       strategyId: this.validStrategy(input.strategyId ?? existing?.strategyId ?? DEFAULT_BOT.strategyId),
       tf: (input.tf ?? existing?.tf ?? DEFAULT_BOT.tf) as Timeframe,
