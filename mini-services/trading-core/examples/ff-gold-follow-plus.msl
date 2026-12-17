@@ -1,0 +1,57 @@
+# Forex Factory SIGNAL -> candle closes past its price -> PARABOLIC SAR agrees -> trade.   (the upgraded ff-gold-follow; works on any pair, gold is just the default sizing)
+#   1. SIGNAL  : the newest trade OPENED on Forex Factory's public feed for this pair, no older than `maxWaitMin` minutes. Its direction and the PRICE it got are noted. `minTraders` above 1 also asks that many
+#                distinct traders to lean the same way (`sharePct` of them), instead of letting one trader decide.
+#   2. CANDLE  : our last CLOSED candle must be past that price by a margin: the bigger of `marginPct` (percent of the price) and `marginAtr` x ATR(14), so the margin follows how fast the market is moving.
+#                With `freshCandle` on, that candle must also have OPENED after the trader's entry (so a candle that closed before the trade existed can never confirm it): set `candleMin` to your bot's timeframe in minutes.
+#   3. TREND   : Parabolic SAR must be on the trade's side of price: SAR BELOW the last close for a call, ABOVE it for a put (`psarStep` / `psarMax` are the usual 0.02 / 0.2).
+#   4. SECOND OPINION (`useMfb` = 1): the Myfxbook heat map must show price already moving the trade's way over `heatMins` minutes by at least `heatMinPct` percent. A crowd that is lopsided AGAINST the trade
+#                (retail on the wrong side) adds to the confidence. Needs the Myfxbook feed: with `useMfb` = 1 a pair Myfxbook does not cover never trades. Set it to 0 to ignore Myfxbook.
+#   5. TRADE   : called on that close and the signal is SPENT (ff.claim): Forex Factory events on the pair are ignored until the expiry is over. Confidence runs 60 to 90 with the confirming candle's strength
+#                (its body in ATRs), the number of traders on the signal and the crowd bonus, so the bot's minimum-score gate can tell a clean setup from a marginal one.
+# Closed candles: run it in an Autopilot bot (live mode not needed) or the Meta Trader, keep max open = 1. Live only: ff.* and mfb.* have no history, so a backtest errors on purpose.
+# A signal that a gate blocks (cooldown / payout floor / a suspended instrument) is still spent. A manual Evaluate of the saved strategy spends it too; the Test button does not.
+
+input maxWaitMin = 3 min 1 max 30 "Newest signal only: ignored once it is older than this many minutes"
+input minTraders = 1 min 1 max 10 "Distinct Forex Factory traders that must lean the same way (1 = the newest trader alone)"
+input sharePct = 70 min 50 max 100 "...and the share of them (%) on the same side, when minTraders is above 1"
+input marginPct = 0 min 0 max 2 "Close must be past the signal price by this percent of the price..."
+input marginAtr = 0.1 min 0 max 2 "...or by this many ATRs, whichever is bigger"
+input freshCandle = 1 min 0 max 1 "1 = the confirming candle must have opened AFTER the trader's entry"
+input candleMin = 1 min 1 max 60 "Your bot's timeframe in minutes (used by freshCandle)"
+input psarStep = 0.02 min 0.001 max 0.2 "Parabolic SAR step"
+input psarMax = 0.2 min 0.02 max 1 "Parabolic SAR maximum"
+input useMfb = 1 min 0 max 1 "1 = also require the Myfxbook heat map to agree (needs the Myfxbook feed)"
+input heatMins = 15 min 1 max 1440 "Heat-map window in minutes (1, 5, 15, 30, 60, 240, 1440)"
+input heatMinPct = 0.01 min 0 max 2 "Price must have moved at least this percent over that window, in the trade's direction"
+input crowdPct = 70 min 55 max 95 "A crowd share (%) this lopsided AGAINST the trade adds confidence"
+input expiryMin = 3 min 1 max 15 "Expiry (minutes); also how long new signals are ignored after a trade"
+
+let sig = ff.signal(maxWaitMin)
+let sp = ff.signalPrice(maxWaitMin)
+let age = ff.signalAge(maxWaitMin)
+let c = px.close[-1]
+let o = px.open[-1]
+let atr = ind.atr(14)[-1]
+let sar = ind.psar(psarStep, psarMax)[-1]
+
+let need = max(sp * marginPct / 100, marginAtr * atr)
+let fresh = freshCandle == 0 or age >= candleMin * 60
+let agree = minTraders <= 1 or ff.dir(maxWaitMin, minTraders, sharePct / 100) == sig
+let heat = if(useMfb == 1, mfb.heat(heatMins), 0)
+let mfbOk = useMfb == 0 or mfb.heatOk()
+let heatUp = useMfb == 0 or heat >= heatMinPct
+let heatDn = useMfb == 0 or heat <= 0 - heatMinPct
+
+let buyNow = ff.ok() and sig == 1 and sp > 0 and c > sp + need and sar < c and fresh and agree and mfbOk and heatUp
+let sellNow = ff.ok() and sig == -1 and sp > 0 and c < sp - need and sar > c and fresh and agree and mfbOk and heatDn
+
+let strength = if(atr > 0, min(abs(c - o) / atr, 1), 0)
+let crowdAgainst = useMfb == 1 and ((sig == 1 and mfb.short() >= crowdPct) or (sig == -1 and mfb.long() >= crowdPct))
+
+call when buyNow
+put when sellNow
+if buyNow or sellNow
+  ff.claim(expiryMin)
+end
+confidence = clamp(60 + 15 * strength + 5 * min(ff.traders(maxWaitMin) - 1, 2) + if(crowdAgainst, 5, 0), 0, 90)
+expiry = expiryMin
