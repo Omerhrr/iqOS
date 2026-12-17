@@ -1,0 +1,35 @@
+# Myfxbook CROWD + HEAT MAP + our own candle. Live only (mfb.* has no history), on closed candles: run it in an Autopilot bot (live mode not needed) or the Meta Trader.
+#   1. CROWD   : the verified-account community must lean hard one way: at least `extremePct` percent of the open positions on one side, with at least `minPos` positions so a thin symbol cannot fake it.
+#   2. HEAT    : the Myfxbook heat map must show price already MOVING in the trade's direction over `heatMins` minutes by at least `heatMinPct` percent (of the price).
+#   3. CANDLE  : our last CLOSED candle must agree (a green one for a call, a red one for a put).
+#   FADE (fadeCrowd = 1, the default): trade AGAINST the crowd. Crowd long and price already falling = the crowd is being hurt, so PUT. Crowd short and price already rising = CALL. Retail crowds are often on the wrong side of a move that has started.
+#   FOLLOW (fadeCrowd = 0): trade WITH the crowd when price is already moving that way (crowd long, price rising = CALL).
+# Pairs: the 30 on Myfxbook's widgets (majors, crosses, XAUUSD, XAGUSD); any other pair reads 0 and never trades. Several pairs in one bot is fine (keep max open = 1).
+# A stale feed makes every read 0, so the script stands aside instead of trading on old data. The crowd shares are whole numbers (21% + 78%), the heat map's 5/15/30 minute windows are coarse snapshots.
+# This is an idea to MEASURE, not a proven edge: run it on a demo account first.
+
+input extremePct = 70 min 55 max 95 "Crowd share (%) on one side before it counts as lopsided"
+input minPos = 1000 min 10 max 100000 "Minimum open community positions on the pair (thin symbols are ignored)"
+input fadeCrowd = 1 min 0 max 1 "1 = trade against the crowd, 0 = trade with it"
+input heatMins = 15 min 1 max 1440 "Heat-map window (minutes: 1, 5, 15, 30, 60, 240, 1440)"
+input heatMinPct = 0.02 min 0 max 2 "Price must have moved at least this many percent over that window, in the trade's direction"
+input expiryMin = 5 min 1 max 30 "Expiry (minutes)"
+
+let feedOk = mfb.ok() and mfb.heatOk() and mfb.has()
+let crowdLong = mfb.long() >= extremePct
+let crowdShort = mfb.short() >= extremePct
+let thick = mfb.pos() >= minPos
+let moved = mfb.heat(heatMins)
+let up = moved >= heatMinPct and px.close[-1] > px.open[-1]
+let down = moved <= 0 - heatMinPct and px.close[-1] < px.open[-1]
+
+let fadeCall = fadeCrowd == 1 and crowdShort and up
+let fadePut = fadeCrowd == 1 and crowdLong and down
+let followCall = fadeCrowd == 0 and crowdLong and up
+let followPut = fadeCrowd == 0 and crowdShort and down
+
+call when feedOk and thick and (fadeCall or followCall)
+put when feedOk and thick and (fadePut or followPut)
+let share = max(mfb.long(), mfb.short())
+confidence = 60 + min(20, share - extremePct)
+expiry = expiryMin
