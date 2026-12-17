@@ -830,6 +830,39 @@ expiry = expiryMin
 `,
   },
   {
+    id: 'meta:builtin-ff-eurusd-follow',
+    name: 'Builtin: Forex Factory signal -> close past its price, EURUSD sizing (live only)',
+    script: `
+# EURUSD version of ff-gold-follow (same logic, margin default sized for forex). Forex Factory SIGNAL -> wait for a candle to CLOSE in its favour -> trade. One trader is enough.
+#   1. SIGNAL  : ONLY the newest trade OPENED on Forex Factory's public feed for this pair, and only if it is no older than 'maxWaitMin' minutes (default 3). Older ones are never used. Its direction (buy / sell) and the PRICE it was opened at are noted.
+#   2. CONFIRM : we do not copy it. We wait for our own candle to CLOSE past that price: a BUY signal needs a closed candle ABOVE the signal price, a SELL signal a closed candle BELOW it
+#                ('marginPct' can ask for a little more distance, as a percent of the price, so one setting fits every pair). No close in its favour inside the wait window = the signal simply expires.
+#   3. TRADE   : the trade is called on that close, and the signal is SPENT (ff.claim): every Forex Factory event on this pair is ignored until the trade's expiry is over, so nothing
+#                re-triggers or flips us while it runs. The bot's own cooldown / max-open (keep max open = 1) then decide when we can go again.
+# Works on closed candles: run it in an Autopilot bot (live mode not needed) or the Meta Trader. Live only: ff.* has no history, so a backtest errors on purpose.
+# CAUTION: the signal price is the trader's BROKER price. IQ Option's quote can differ slightly (a fraction of a pip on EURUSD), so a close that is only just past the price is a noisy test: use 'marginPct' (0.004 = 0.004% of the price, about 0.5 pip on EURUSD at 1.17).
+# A signal that a gate blocks (cooldown / payout floor) is still spent. A manual Evaluate of the saved strategy spends it too; the Test button does not.
+
+input maxWaitMin = 3 min 1 max 30 "Newest signal only: ignored once it is older than this many minutes"
+input marginPct = 0.004 min 0 max 2 "Close must be past the signal price by this many percent of the price"
+input expiryMin = 3 min 1 max 15 "Expiry (minutes); also how long new signals are ignored after a trade"
+
+let sig = ff.signal(maxWaitMin)
+let sp = ff.signalPrice(maxWaitMin)
+let c = px.close[-1]
+let buyNow = ff.ok() and sig == 1 and sp > 0 and c > sp * (1 + marginPct / 100)
+let sellNow = ff.ok() and sig == -1 and sp > 0 and c < sp * (1 - marginPct / 100)
+
+call when buyNow
+put when sellNow
+if buyNow or sellNow
+  ff.claim(expiryMin)
+end
+confidence = 70
+expiry = expiryMin
+`,
+  },
+  {
     id: 'meta:builtin-ff-gold-live',
     name: 'Builtin: Forex Factory flow + live candle (Omni / live bot)',
     script: `
