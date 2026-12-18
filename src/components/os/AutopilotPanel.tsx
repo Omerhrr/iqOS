@@ -339,6 +339,14 @@ export default function AutopilotPanel({ bots, assets, strategies, modeStatus, m
           at={modeStatus.autotrader}
           mode={mode}
           onConfigure={() => setAtOpen(true)}
+          onToggle={async (next) => {
+            try {
+              await osPost('/autotrader_config', { enabled: next })
+              refreshMode()
+            } catch (err) {
+              onError((err as Error).message)
+            }
+          }}
           onRestart={async () => {
             try {
               await osPost('/autotrader_restart', {})
@@ -383,6 +391,14 @@ export default function AutopilotPanel({ bots, assets, strategies, modeStatus, m
         <MetaTraderStrip
           mt={metaTraderStatus}
           onConfigure={() => setMtOpen(true)}
+          onToggle={async (next) => {
+            try {
+              await osPost('/meta_trader_config', { enabled: next })
+              refreshMetaTrader()
+            } catch (err) {
+              onError((err as Error).message)
+            }
+          }}
           onRestart={async () => {
             try {
               await osPost('/meta_trader_restart', {})
@@ -425,7 +441,18 @@ export default function AutopilotPanel({ bots, assets, strategies, modeStatus, m
           candle close. Same mode gate as autopilot/meta trader above. */}
       {tab === 'omni' && (view.omni ?? 'live') === 'live' && omniTraderStatus && (
        <div className="min-h-0 flex-1 space-y-2 overflow-y-auto pr-0.5">
-        <OmniTraderStrip mt={omniTraderStatus} onConfigure={() => setOtOpen(true)} />
+        <OmniTraderStrip
+          mt={omniTraderStatus}
+          onConfigure={() => setOtOpen(true)}
+          onToggle={async (next) => {
+            try {
+              await osPost('/omni_trader_config', { enabled: next })
+              refreshOmniTrader()
+            } catch (err) {
+              onError((err as Error).message)
+            }
+          }}
+        />
         {omniTraderStatus.config.metaStrategyId ? (
           <StrategyInputs
             slot="omni"
@@ -2004,11 +2031,13 @@ function AutoTraderStrip({
   mode,
   onConfigure,
   onRestart,
+  onToggle,
 }: {
   at: OsModeStatus['autotrader']
   mode: OsModeStatus['mode']
   onConfigure: () => void
   onRestart: () => void
+  onToggle: (next: boolean) => void
 }) {
   const state =
     mode === 'auto' && at.config.enabled
@@ -2091,6 +2120,14 @@ function AutoTraderStrip({
         </span>
         <Button
           size="sm"
+          onClick={() => onToggle(!at.config.enabled)}
+          title={at.config.enabled ? 'Stop: disarm this trader (open trades finish)' : 'Start: arm this trader'}
+          className={`h-5 rounded px-2 text-[9px] font-bold uppercase tracking-wider ${at.config.enabled ? 'bg-rose-500/15 text-rose-300 hover:bg-rose-500/25' : 'bg-emerald-500/15 text-emerald-300 hover:bg-emerald-500/25'}`}
+        >
+          {at.config.enabled ? 'Stop' : 'Start'}
+        </Button>
+        <Button
+          size="sm"
           onClick={onConfigure}
           className="h-5 rounded bg-[#1c2739] px-2 text-[9px] font-bold uppercase tracking-wider text-[#aab6cc] hover:bg-[#243352] hover:text-cyan-300"
         >
@@ -2156,8 +2193,17 @@ function EdgeMemoryRow({
     )
   }
   const rows = edges.held
+  const dg = edges.diag
   return (
     <div className="mt-0.5 flex flex-wrap items-center gap-x-2 gap-y-0.5 font-mono text-[8px]">
+      {edges.source === 'meta-strategy' && (
+        <span
+          className={`w-full ${dg && (dg.evaluated === 0 || dg.scriptErrors > 0 || dg.thrown > 0 || dg.note) ? 'text-amber-300' : 'text-[#4b5a72]'}`}
+          title="what the last sweep of your strategy actually did"
+        >
+          sweep · {dg ? `${Math.max(0, Math.round(nowSec - dg.ts))}s ago · pool ${dg.pool} · evaluated ${dg.evaluated} · with signal ${dg.signals}${dg.scriptErrors ? ` · script errors ${dg.scriptErrors}` : ''}${dg.thrown ? ` · crashed ${dg.thrown}` : ''}${dg.note ? ` · ${dg.note}` : ''}${dg.firstError ? ` · first: ${dg.firstError}` : ''}` : 'no sweep has run yet'}
+        </span>
+      )}
       <span className="font-bold uppercase tracking-wider text-[#4b5a72]">edges</span>
       {edges.cold ? (
         <span
@@ -3096,10 +3142,12 @@ function MetaTraderStrip({
   mt,
   onConfigure,
   onRestart,
+  onToggle,
 }: {
   mt: MetaTraderStatus
   onConfigure: () => void
   onRestart: () => void
+  onToggle: (next: boolean) => void
 }) {
   const state =
     mt.mode === 'auto' && mt.config.enabled
@@ -3135,6 +3183,14 @@ function MetaTraderStrip({
           </span>
           {mt.runtime.openCount > 0 && <span className="text-[#aab6cc]"> · {mt.runtime.openCount} open</span>}
         </span>
+        <Button
+          size="sm"
+          onClick={() => onToggle(!mt.config.enabled)}
+          title={mt.config.enabled ? 'Stop: disarm this trader (open trades finish)' : 'Start: arm this trader'}
+          className={`h-5 rounded px-2 text-[9px] font-bold uppercase tracking-wider ${mt.config.enabled ? 'bg-rose-500/15 text-rose-300 hover:bg-rose-500/25' : 'bg-emerald-500/15 text-emerald-300 hover:bg-emerald-500/25'}`}
+        >
+          {mt.config.enabled ? 'Stop' : 'Start'}
+        </Button>
         <Button
           size="sm"
           onClick={onConfigure}
@@ -3534,7 +3590,7 @@ const DEFAULT_OMNI_TRADER_UI: OmniTraderConfig = {
   intervalMs: 2000,
 }
 
-function OmniTraderStrip({ mt, onConfigure }: { mt: OmniTraderStatus; onConfigure: () => void }) {
+function OmniTraderStrip({ mt, onConfigure, onToggle }: { mt: OmniTraderStatus; onConfigure: () => void; onToggle: (next: boolean) => void }) {
   const state =
     mt.mode === 'auto' && mt.config.enabled
       ? { label: 'ARMED · trading', cls: 'border-fuchsia-500/50 bg-fuchsia-500/10 text-fuchsia-300', dot: 'animate-pulse bg-fuchsia-400' }
@@ -3567,6 +3623,14 @@ function OmniTraderStrip({ mt, onConfigure }: { mt: OmniTraderStatus; onConfigur
           </span>
           {mt.runtime.openCount > 0 && <span className="text-[#aab6cc]"> · {mt.runtime.openCount} open</span>}
         </span>
+        <Button
+          size="sm"
+          onClick={() => onToggle(!mt.config.enabled)}
+          title={mt.config.enabled ? 'Stop: disarm this trader (open trades finish)' : 'Start: arm this trader'}
+          className={`h-5 rounded px-2 text-[9px] font-bold uppercase tracking-wider ${mt.config.enabled ? 'bg-rose-500/15 text-rose-300 hover:bg-rose-500/25' : 'bg-emerald-500/15 text-emerald-300 hover:bg-emerald-500/25'}`}
+        >
+          {mt.config.enabled ? 'Stop' : 'Start'}
+        </Button>
         <Button
           size="sm"
           onClick={onConfigure}

@@ -14,7 +14,7 @@ const example = (f: string) => readFileSync(join(import.meta.dir, '..', 'example
 
 describe('Forex Factory built-in strategies', () => {
   it('are seeded, parse, and match their example files', () => {
-    for (const [id, file] of [['meta:builtin-ff-gold-follow', 'ff-gold-follow.msl'], ['meta:builtin-ff-gold-live', 'ff-gold-live.msl'], ['meta:builtin-ff-eurusd-follow', 'ff-eurusd-follow.msl'], ['meta:builtin-mfb-crowd-heat', 'mfb-crowd-heat.msl'], ['meta:builtin-ff-gold-follow-plus', 'ff-gold-follow-plus.msl']]) {
+    for (const [id, file] of [['meta:builtin-ff-gold-follow', 'ff-gold-follow.msl'], ['meta:builtin-ff-gold-live', 'ff-gold-live.msl'], ['meta:builtin-ff-eurusd-follow', 'ff-eurusd-follow.msl'], ['meta:builtin-mfb-crowd-heat', 'mfb-crowd-heat.msl'], ['meta:builtin-ff-gold-follow-plus', 'ff-gold-follow-plus.msl'], ['meta:builtin-ff-trader-follow', 'ff-trader-follow.msl']]) {
       const s = seeded(id)
       const P: any = parseStrategyScript(s)
       expect(P.ok).toBe(true)

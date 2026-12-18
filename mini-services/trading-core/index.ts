@@ -3238,6 +3238,16 @@ const httpServer = createServer(async (req, res) => {
           return json(400, { ok: false, error: String(err instanceof Error ? err.message : err) })
         }
       }
+      // GET /ff_traders[?sym=XAUUSD|*][&hours=168][&minTrades=5][&top=20] -> the Forex Factory traders ranked by the closed trades the poller saw (kept 14 days): trades, wins, win rate, the score (Wilson 80% lower bound of the win rate) and average return. sym * = every pair.
+      if (path === '/ff_traders') {
+        try {
+          const svc = kernel.context().use<FfTradesService>('fftrades')
+          const num = (k: string, d: number): number => { const v = q.get(k); const n = v === null || v === '' ? d : Number(v); return Number.isFinite(n) ? n : d }
+          return json(200, { ok: true, ...svc.traders(q.get('sym') ?? 'XAUUSD', Math.max(1, Math.min(336, num('hours', 168))), Math.max(1, Math.min(500, Math.round(num('minTrades', 5)))), Math.round(num('top', 20))) })
+        } catch (err) {
+          return json(400, { ok: false, error: String(err instanceof Error ? err.message : err) })
+        }
+      }
       // GET|POST /otc_extra[?add=USDBDT,HBARUSD&remove=X] -> the list of OTC pairs whose name has no "OTC" in it (lib/otc.ts). Persisted in data/otc_extra.json.
       // GET /otc_detect[?apply=1] -> open pairs with NO OTC in their name whose candles look like the generator (otcwatch fingerprint 'generator-like'). apply=1 adds them all to the OTC list. Heavy: fingerprints every open pair (cached 15 min).
       if (path === '/otc_detect') {

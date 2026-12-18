@@ -2160,11 +2160,16 @@ export class ModeService {
    * sweep-edge gate so a spec that keeps reading the same way bar after
    * bar doesn't re-fire on stale evidence.
    */
+  /** what the last meta-strategy sweep actually saw - the answer to "why is it still backfilling / not trading": pool size, pairs evaluated, script errors (+ the first one), pairs with a signal */
+  private metaDiag: { ts: number; pool: number; evaluated: number; thrown: number; scriptErrors: number; signals: number; firstError: string; note: string } | null = null
+
   private pickMetaStrategySignal(): ScreenRow | null {
     return this.edgeSweep('meta-strategy', (rec) => {
       const fresh: Array<{ row: ScreenRow; metric: number }> = []
       const id = this.config.metaStrategyId
-      if (!id) return null // source selected but no spec picked yet - idle, not an error
+      const dg = { ts: this.now(), pool: 0, evaluated: 0, thrown: 0, scriptErrors: 0, signals: 0, firstError: '', note: '' }
+      this.metaDiag = dg
+      if (!id) { dg.note = 'no strategy picked'; return null } // source selected but no spec picked yet - idle, not an error
       try {
         const market = this.ctx.use<MarketDataService>('market')
         let meta: MetaStrategyService
@@ -2173,9 +2178,11 @@ export class ModeService {
         } catch {
           return null // meta-strategy plugin not loaded - source configured but idle
         }
-        if (!meta.isValidStrategyId(id)) return null // saved spec was removed since this config was set
+        if (!meta.isValidStrategyId(id)) { dg.note = 'saved strategy no longer exists'; return null } // saved spec was removed since this config was set
         const open = market.assets.filter((a) => a.open).map((a) => a.ticker)
         const pool = this.candidatePool(open)
+        dg.pool = pool.length
+        if (!pool.length) dg.note = `no pairs to scan: ${open.length} open, pool filters (scope / watchlist / feed fresh / trend gate / pool mode) left none`
         let candidates = [...LIQUID_CANDIDATES.filter((a) => pool.includes(a)), ...pool.filter((a) => !LIQUID_CANDIDATES.includes(a))]
         // a sub-minute script can only read pairs the live feed keeps warm: a small STABLE set, not the whole universe
         if (this.subMinuteScan()) candidates = this.subMinuteList(pool)
@@ -2184,7 +2191,10 @@ export class ModeService {
           try {
             const { result, price } = meta.evaluate(id, asset, this.config.tf, { slot: 'auto' })
             rec(asset)
+            dg.evaluated++
+            if (String(result.notes ?? '').startsWith('script error')) { dg.scriptErrors++; if (!dg.firstError) dg.firstError = `${asset}: ${result.notes}` }
             if (result.direction === 'none' || !(price > 0)) continue
+            dg.signals++
             const dir: 'call' | 'put' = result.direction
             if (this.config.direction !== 'both' && dir !== this.config.direction) continue
             if (!finGte(Math.abs(result.score), this.config.minScore)) continue
@@ -2225,12 +2235,15 @@ export class ModeService {
                 },
               })
             }
-          } catch {
+          } catch (e) {
             // thin history / a condition's underlying plugin not loaded for this pair - try the next
+            dg.thrown++
+            if (!dg.firstError) dg.firstError = `${asset}: ${(e as Error)?.message ?? e}`
           }
         }
-      } catch {
+      } catch (e) {
         // market not loaded - no signal source
+        dg.note = `sweep failed: ${(e as Error)?.message ?? e}`
       }
       if (!fresh.length) return null
       fresh.sort((a, b) => b.metric - a.metric)
@@ -4076,6 +4089,8 @@ export class ModeService {
         cold: boolean
         held: Array<{ asset: string; dir: string; origin: 'backfill' | 'executed'; since: number }>
         screenerHeld: Array<{ asset: string; dir: string; origin: 'backfill' | 'executed'; since: number }>
+        /** last meta-strategy sweep (only while that source is selected) */
+        diag?: { ts: number; pool: number; evaluated: number; thrown: number; scriptErrors: number; signals: number; firstError: string; note: string } | null
       }
     }
   } {
@@ -4105,6 +4120,7 @@ export class ModeService {
           source: this.config.signalSource,
           cold: isSweepSource && sweepDesc.cold,
           held: isSweepSource ? sweepDesc.held.slice(0, 60) : [],
+          diag: this.config.signalSource === 'meta-strategy' ? this.metaDiag : null,
           screenerHeld: isScreener
             ? [...this.autoEdgeBackfill.entries()]
                 .map(([key, e]) => ({

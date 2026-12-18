@@ -6029,6 +6029,7 @@ export interface OsModeStatus {
       cold: boolean
       held: Array<{ asset: string; dir: string; origin: 'backfill' | 'executed'; since: number }>
       screenerHeld: Array<{ asset: string; dir: string; origin: 'backfill' | 'executed'; since: number }>
+      diag?: { ts: number; pool: number; evaluated: number; thrown: number; scriptErrors: number; signals: number; firstError: string; note: string } | null
     }
   }
 }

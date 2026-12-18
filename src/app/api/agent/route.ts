@@ -1567,6 +1567,13 @@ const TOOLS: ToolSpec[] = [
     run: (a) => coreGet(`/ff_trades?${new URLSearchParams({ ...(a.window !== undefined ? { window: String(Number(a.window)) } : {}), ...(a.log !== undefined ? { log: String(Number(a.log)) } : {}) }).toString()}`),
   },
   {
+    name: 'ff_traders',
+    description:
+      'Forex Factory trader LEADERBOARD built from the closed trades our poller has seen (kept 14 days): per trader trades, wins, win rate, average return and a Wilson score (rank order), for one pair (sym, e.g. XAUUSD) or all ("*"). Use it to choose who to follow with ff.traderSignal / ff.pick, or to check a username before putting it in the follow input. Fills over time after the kernel starts.',
+    args: '{"sym": "XAUUSD", "hours": 168, "minTrades": 3, "top": 20}',
+    run: (a) => coreGet(`/ff_traders?${new URLSearchParams({ sym: String(a.sym ?? '*'), ...(a.hours !== undefined ? { hours: String(Number(a.hours)) } : {}), ...(a.minTrades !== undefined ? { minTrades: String(Number(a.minTrades)) } : {}), ...(a.top !== undefined ? { top: String(Number(a.top)) } : {}) }).toString()}`),
+  },
+  {
     name: 'mfb_status',
     description:
       'Myfxbook Community Outlook feed status (the mfb.* MSL reads): enabled, fresh (fetched in the last 5 min), ageSec, number of symbols, fails / blockedForMin / lastError (a block pauses it 30 min), and per symbol the long/short share, lots, positions, popularity, average entries, current price and the 15-minute change of the long share. Pass sym (comma list, e.g. "EURUSD,XAUUSD") for specific pairs, otherwise the 40 most-traded symbols. Use it to check the feed is alive before debugging an mfb.* script.',

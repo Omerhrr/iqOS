@@ -5,7 +5,7 @@
 import { appendFileSync, existsSync, mkdirSync, readFileSync, renameSync, statSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import type { KernelContext, Plugin } from '../kernel'
-import { FfStore, ffCanonical, ffDirection, parseFfTrades, type FfSummary } from '../analytics/fftrades'
+import { FfStore, TraderBook, ffCanonical, ffDirection, parseFfTrades, type FfSummary, type FfTrade, type TraderStat } from '../analytics/fftrades'
 import { setFfReader } from '../analytics/strategylang'
 import type { MarketDataService } from './market-data'
 
@@ -13,6 +13,7 @@ const URL_TRADES = 'https://www.forexfactory.com/trades'
 const DIR = join(process.cwd(), 'data')
 const LOG_PATH = join(DIR, 'ff_signal_log.jsonl')
 const CLAIMS_PATH = join(DIR, 'ff_claims.json')
+const BOOK_PATH = join(DIR, 'ff_closed.jsonl') // every closed trade we saw with a result: the trader record book (kept 14 days)
 const FRESH_SEC = 180
 const LOG_MAX_BYTES = 3_000_000
 
@@ -23,6 +24,7 @@ export class FfTradesService {
   private ctx!: KernelContext
   private market: MarketDataService | null = null
   private store = new FfStore()
+  private book = new TraderBook()
   private timer: ReturnType<typeof setTimeout> | null = null
   private lastOkMs = 0
   private lastTryMs = 0
@@ -40,11 +42,14 @@ export class FfTradesService {
     try {
       if (existsSync(CLAIMS_PATH)) for (const [k, v] of Object.entries(JSON.parse(readFileSync(CLAIMS_PATH, 'utf8')) as Record<string, number>)) if (Number.isFinite(v)) this.claims.set(k, v)
     } catch { /* start with no claims */ }
+    this.loadBook()
     setFfReader({
       ok: () => this.fresh(),
       ageSec: () => (this.lastOkMs ? Math.round((Date.now() - this.lastOkMs) / 1000) : 999999),
       summary: (sym, w) => this.store.summary(sym, w, Math.floor(Date.now() / 1000)),
-      signal: (sym, w) => this.signal(sym, w),
+      signal: (sym, w, who) => this.signal(sym, w, who),
+      ranking: (sym, hours, minTrades) => this.book.ranking(sym, hours, minTrades, Math.floor(Date.now() / 1000)),
+      statOf: (who, sym, hours) => this.book.statOf(who, sym, hours, Math.floor(Date.now() / 1000)),
       claim: (sym, hold) => this.claim(sym, hold),
       sinceSec: (sym) => { const s = this.store.summary(sym, 6 * 3600, Math.floor(Date.now() / 1000)); return s.lastTs ? Math.max(0, Math.floor(Date.now() / 1000) - s.lastTs) : 999999 },
     })
@@ -54,9 +59,9 @@ export class FfTradesService {
   stop(): void { if (this.timer) clearTimeout(this.timer); this.timer = null; setFfReader(null) }
 
   /** the newest open on `sym` that has not been spent, as the `ff.signal*` reads see it */
-  signal(sym: string, windowSec: number): { dir: 1 | -1; price: number | null; ts: number; nowSec: number } | null {
+  signal(sym: string, windowSec: number, who = ''): { dir: 1 | -1; price: number | null; ts: number; nowSec: number } | null {
     const nowSec = Math.floor(Date.now() / 1000)
-    const t = this.store.lastOpen(sym, windowSec, nowSec, this.claims.get(ffCanonical(sym)) ?? 0)
+    const t = this.store.lastOpen(sym, windowSec, nowSec, this.claims.get(ffCanonical(sym)) ?? 0, who)
     return t ? { dir: t.pos === 'long' ? 1 : -1, price: t.price, ts: t.ts, nowSec } : null
   }
 
@@ -65,6 +70,30 @@ export class FfTradesService {
     const canon = ffCanonical(sym)
     this.claims.set(canon, Math.floor(Date.now() / 1000) + Math.max(0, Math.round(holdSec)))
     try { mkdirSync(DIR, { recursive: true }); writeFileSync(CLAIMS_PATH, JSON.stringify(Object.fromEntries(this.claims))) } catch { /* in-memory only */ }
+  }
+
+  /** read the persisted record book back (last 14 days) and rewrite it compact, so the file never grows without bound */
+  private loadBook(): void {
+    try {
+      if (!existsSync(BOOK_PATH)) return
+      const nowSec = Math.floor(Date.now() / 1000)
+      const rows: FfTrade[] = []
+      for (const l of readFileSync(BOOK_PATH, 'utf8').split('\n')) { if (!l) continue; try { rows.push(JSON.parse(l) as FfTrade) } catch { /* skip a torn line */ } }
+      this.book.add(rows, nowSec)
+      const keep = this.book.all()
+      writeFileSync(BOOK_PATH, keep.map((r) => JSON.stringify(r)).join('\n') + (keep.length ? '\n' : ''))
+    } catch { /* an unreadable book just starts empty */ }
+  }
+  private persistBook(fresh: FfTrade[], _nowSec: number): void {
+    if (!fresh.length) return
+    try { mkdirSync(DIR, { recursive: true }); appendFileSync(BOOK_PATH, fresh.map((r) => JSON.stringify(r)).join('\n') + '\n') } catch { /* in-memory only */ }
+  }
+
+  /** the ranked traders on one pair (or every pair with sym '*'): closed trades we saw, win rate, its Wilson lower bound (the score), average return. For GET /ff_traders and the Copilot. */
+  traders(sym: string, hours: number, minTrades: number, top: number): { sym: string; hours: number; minTrades: number; seen: number; oldestAgeH: number | null; traders: TraderStat[] } {
+    const nowSec = Math.floor(Date.now() / 1000)
+    const oldest = this.book.oldestTs()
+    return { sym: sym && sym !== '*' ? ffCanonical(sym) : '*', hours, minTrades, seen: this.book.size(), oldestAgeH: oldest ? Math.round(((nowSec - oldest) / 3600) * 10) / 10 : null, traders: this.book.ranking(sym, hours, minTrades, nowSec).slice(0, Math.max(1, Math.min(100, top))) }
   }
 
   private fresh(): boolean { return this.lastOkMs > 0 && Date.now() - this.lastOkMs <= FRESH_SEC * 1000 }
@@ -126,6 +155,7 @@ export class FfTradesService {
     if (!trades.length) { this.noteFail('page loaded but no Trade Feed rows were found (layout changed?)', false); return { rows: 0, added: 0 } }
     const nowSec = Math.floor(Date.now() / 1000)
     const added = this.store.add(trades, nowSec)
+    this.persistBook(this.book.add(trades, nowSec), nowSec)
     this.fails = 0; this.lastError = ''; this.lastOkMs = Date.now(); this.lastRows = trades.length
     this.logSignals(nowSec)
     return { rows: trades.length, added }

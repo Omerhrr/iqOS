@@ -270,7 +270,7 @@ import { readSp, readSsp, type SpPoint, type ShockMode, type PressureMode } from
 import { stepLimit, limitKey, limitRec, limitText, buildLevelBook, type LimitMode } from './sagelimit'
 import { stepHold, holdKey, holdRec, clearHolds, inReplay, replayBypassOn, stepBypass, clearBypass } from './timing'
 import { brokerNowMs, iqZoneHours, orderLeadMs } from '../lib/brokerclock'
-import { ffCanonical, ffDirection, type FfSummary } from './fftrades'
+import { ffCanonical, ffDirection, type FfSummary, type TraderStat } from './fftrades'
 import { mfbCanonical, mfbDirection, mfbHeatFrame, type MfbRow } from './mfbsentiment'
 import { isOtcTicker } from '../lib/otc'
 import { planEntry, predictNominal, normalizeEntryTiming, DEFAULT_ENTRY_TIMING } from './entrytiming'
@@ -6868,22 +6868,65 @@ function otcMethod(name: string, args: MslValue[], ctx: EvalEnv): MslValue {
 // to hold minShare of them, default 0.7). ff.longs(mins [, "SYM"]) / shorts / opens / net (longs - shorts) / traders / closedLong / closedShort count DISTINCT TRADERS, never lots: the feed has no size.
 // ONE-TRADER SIGNAL: ff.signal(mins [, "SYM"]) = +1 / -1 / 0, the direction of the NEWEST open on the pair in the last `mins` minutes (one trader is enough); ff.signalPrice(mins) = the price that trader got in
 // (0 = none); ff.signalAge(mins) = seconds since it; ff.claim(holdMins) = spend it: every Forex Factory event on the pair up to now + holdMins is ignored, so nothing re-triggers while the trade runs (only a saved strategy running for real claims).
+// FOLLOW ONE TRADER: ff.traderSignal(mins, "name" [, "SYM"]) / traderPrice / traderAge = the newest unspent open BY THAT TRADER (name is the Forex Factory username, any case) in the last mins. RANK WHO TO FOLLOW from the closed trades the poller
+// saw (kept 14 days): ff.traderTrades("name" [, hours]) / traderWinRate (%) / traderScore (the Wilson 80% lower bound of the win rate, %, the ranking score) / traderAvgReturn (% per closed trade), all on the evaluated pair, hours default 168.
+// ff.pick("name", rank, minTrades [, hours]) = the trader to follow: the name when one is given, else the rank-th best (1 = best) with at least minTrades closed trades on this pair ("" = nobody qualifies yet, so traderSignal reads 0).
 // ff.ok() = the feed was fetched in the last 3 minutes. ff.age() = seconds since that fetch. ff.since(["SYM"]) = seconds since the newest event on the pair (999999 = none seen).
 // The pair defaults to the evaluated asset (any broker spelling of gold, "XAUUSD", "Gold/USD", "Xauusdc", is ONE symbol). A stale or blocked feed makes every count 0 and dir 0, so a script never trades on old data.
 // Live only: a backtest / replay has no recorded feed, so it errors instead of inventing a number. OTC pairs are synthetic and have no Forex Factory feed.
-export interface FfReader { ok: () => boolean; ageSec: () => number; summary: (sym: string, windowSec: number) => FfSummary; sinceSec: (sym: string) => number; /** newest unclaimed open on the pair (one trader is enough) */ signal: (sym: string, windowSec: number) => { dir: 1 | -1; price: number | null; ts: number; nowSec: number } | null; /** ignore every Forex Factory event on the pair up to now + holdSec (the signal is spent and nothing new counts while the trade runs) */ claim: (sym: string, holdSec: number) => void }
+export interface FfReader { ok: () => boolean; ageSec: () => number; summary: (sym: string, windowSec: number) => FfSummary; sinceSec: (sym: string) => number; /** newest unclaimed open on the pair (one trader is enough) */ signal: (sym: string, windowSec: number, who?: string) => { dir: 1 | -1; price: number | null; ts: number; nowSec: number } | null; /** ranked trader records on the pair (see TraderBook) */ ranking?: (sym: string, hours: number, minTrades: number) => TraderStat[]; statOf?: (who: string, sym: string, hours: number) => TraderStat | null; /** ignore every Forex Factory event on the pair up to now + holdSec (the signal is spent and nothing new counts while the trade runs) */ claim: (sym: string, holdSec: number) => void }
 let ffReader: FfReader | null = null
 export function setFfReader(r: FfReader | null): void { ffReader = r }
 const FF_COUNTS = new Set(['longs', 'shorts', 'opens', 'net', 'traders', 'closedLong', 'closedShort'])
 const FF_SIGNAL = new Set(['signal', 'signalPrice', 'signalAge', 'claim'])
+// TRADER reads: follow ONE named Forex Factory trader, and rank who is worth following
+const FF_TRADER = new Set(['traderSignal', 'traderPrice', 'traderAge', 'traderTrades', 'traderWinRate', 'traderScore', 'traderAvgReturn', 'pick'])
+function ffTraderMethod(name: string, args: MslValue[], ctx: EvalEnv, r: FfReader): MslValue {
+  const strs = args.filter((a) => typeof a === 'string') as string[]
+  const nums = args.filter((a) => typeof a === 'number') as number[]
+  const who = (strs[0] ?? '').trim()
+  const asset = strs.length > 1 ? strs[strs.length - 1] : ctx.series?.asset
+  if (!asset) throw new MslRuntimeError(`ff.${name}() needs the evaluated pair, or pass it as the last string`)
+  if (isOtcTicker(asset)) throw new MslRuntimeError(`ff.${name}() has no feed for ${asset}: OTC pairs are synthetic, Forex Factory only shows real markets`)
+  const sym = ffCanonical(asset)
+  if (name === 'traderSignal' || name === 'traderPrice' || name === 'traderAge') {
+    const mins = nums.length ? nums[0] : 3
+    if (!Number.isFinite(mins) || mins <= 0 || mins > 180) throw new MslRuntimeError(`ff.${name}(mins, "trader"): mins must be between 0 and 180`)
+    const sg = who && r.ok() ? r.signal(sym, Math.round(mins * 60), who) : null
+    if (name === 'traderSignal') return sg ? sg.dir : 0
+    if (name === 'traderPrice') return sg && sg.price ? sg.price : 0
+    return sg ? Math.max(0, sg.nowSec - sg.ts) : 999999
+  }
+  // record reads: hours of history to look back over (default 168 = 7 days; the book keeps 14)
+  if (name === 'pick') {
+    // ff.pick("name", rank, minTrades [, hours] [, "SYM"]): the trader to follow. A name given wins; an empty name means the rank-th best trader (1 = best) with at least minTrades closed trades on this pair.
+    if (who) return who
+    if (!r.ranking) return ''
+    const rank = Math.max(1, Math.round(nums.length ? nums[0] : 1))
+    const minTrades = Math.max(1, Math.round(nums.length > 1 ? nums[1] : 5))
+    const hours = nums.length > 2 ? nums[2] : 168
+    const list = r.ranking(sym, hours, minTrades)
+    return list[rank - 1]?.trader ?? ''
+  }
+  const hours = nums.length ? nums[0] : 168
+  const st = who && r.statOf ? r.statOf(who, sym, hours) : null
+  if (!st) return 0
+  switch (name) {
+    case 'traderTrades': return st.trades
+    case 'traderWinRate': return st.winRate
+    case 'traderScore': return st.score
+    default: return st.avgReturn
+  }
+}
 function ffMethod(name: string, args: MslValue[], ctx: EvalEnv): MslValue {
-  const USE = 'use ok/age/since/dir/longs/shorts/opens/net/traders/closedLong/closedShort/signal/signalPrice/signalAge/claim'
-  if (!(FF_COUNTS.has(name) || FF_SIGNAL.has(name) || name === 'dir' || name === 'ok' || name === 'age' || name === 'since')) throw new MslRuntimeError(`unknown ff method "ff.${name}(...)" - ${USE}`)
+  const USE = 'use ok/age/since/dir/longs/shorts/opens/net/traders/closedLong/closedShort/signal/signalPrice/signalAge/claim/pick/traderSignal/traderPrice/traderAge/traderTrades/traderWinRate/traderScore/traderAvgReturn'
+  if (!(FF_COUNTS.has(name) || FF_SIGNAL.has(name) || FF_TRADER.has(name) || name === 'dir' || name === 'ok' || name === 'age' || name === 'since')) throw new MslRuntimeError(`unknown ff method "ff.${name}(...)" - ${USE}`)
   if (inMslBacktest()) throw new MslRuntimeError(`ff.${name}() is live-only: the Forex Factory feed is not recorded for replay, so it never runs in a backtest (the signal log at /ff_eval measures it forward instead)`)
   const r = ffReader
   if (!r) throw new MslRuntimeError('ff.*() has no Forex Factory feed here: the feed service is off or has not started')
   if (name === 'ok') return r.ok()
   if (name === 'age') return r.ageSec()
+  if (FF_TRADER.has(name)) return ffTraderMethod(name, args, ctx, r)
   const strs = args.filter((a) => typeof a === 'string') as string[]
   const nums = args.filter((a) => typeof a === 'number') as number[]
   const asset = strs.length ? strs[strs.length - 1] : ctx.series?.asset
