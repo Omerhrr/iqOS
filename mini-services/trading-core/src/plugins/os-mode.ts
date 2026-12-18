@@ -2662,6 +2662,18 @@ export class ModeService {
   private subMinuteList(pool: string[]): string[] {
     return [...LIQUID_CANDIDATES.filter((a) => pool.includes(a)), ...pool.filter((a) => !LIQUID_CANDIDATES.includes(a)).sort()].slice(0, SUB_MINUTE_CAP)
   }
+  /** the Auto Trader's scan universe BEFORE the freshness / regime / pool-mode filters (candidatePool applies them): what market-data must keep warm so those pairs can ever pass the fresh-feed check */
+  warmAssets(): string[] {
+    if (!this.config.enabled || this.mode !== 'auto') return []
+    try {
+      const open = this.ctx.use<MarketDataService>('market').assets.filter((a) => a.open).map((a) => a.ticker).filter((a) => this.scopeAllows(a))
+      const wl = this.config.watchlist
+      const base = wl.length ? (this.config.watchlistMode === 'exclude' ? open.filter((a) => !wl.includes(a)) : open.filter((a) => wl.includes(a))) : open
+      return [...LIQUID_CANDIDATES.filter((a) => base.includes(a)), ...base.filter((a) => !LIQUID_CANDIDATES.includes(a))].slice(0, 150)
+    } catch {
+      return []
+    }
+  }
   /** the pairs market-data keeps live right after the charted pair (empty unless a sub-minute script is running) */
   pinnedAssets(): string[] {
     if (!this.config.enabled || !this.subMinuteScan()) return []

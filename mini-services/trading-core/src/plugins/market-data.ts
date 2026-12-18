@@ -28,6 +28,8 @@ const MEM_CAP = 1500 // in-memory closed bars per asset|tf (unchanged memory pro
 const MAX_LIVE_POLL_ASSETS = 16
 /** pairs the Brain Trader's watchlist gets refreshed per live poll (rotating, candles forced): 50 pairs -> every ~60s at 4s polls */
 const BRAIN_ROTATE_PER_POLL = 5
+/** pairs of the Auto/Meta Trader universe refreshed per poll (about 4 s apart) */
+const UNIVERSE_ROTATE_PER_POLL = 6
 const ARCHIVE_DEEP = 4000 // max bars hydrated/read from the sqlite archive per asset|tf
 const ARCHIVE_CAP = 4000 // archive trim cap per asset|tf (auto-prune)
 const ARCHIVE_FLUSH_MS = 5000 // batched write cadence
@@ -889,6 +891,11 @@ export class MarketDataService {
       for (const asset of this.brainRotation(assets)) {
         await this.pollLiveAsset(url, asset, Date.now() - (this.extraCandlePull.get(asset) ?? 0) > 30_000)
       }
+      // Auto Trader / Meta Trader scan the whole open universe, but their pools only keep pairs with a FRESH feed - so a pair nobody warmed could never get in (only the charted pair did).
+      // Rotate a slice of their unfiltered universe through a forced candle pull every poll so those pairs come alive.
+      for (const asset of this.universeRotation([...assets])) {
+        await this.pollLiveAsset(url, asset, Date.now() - (this.extraCandlePull.get(asset) ?? 0) > 30_000)
+      }
     } catch (err) {
       this.ctx.bus.emit('alert', { level: 'warn', message: `live feed hiccup: ${(err as Error).message}`, ts: Math.floor(Date.now() / 1000) })
     } finally {
@@ -974,6 +981,26 @@ export class MarketDataService {
       this.ctx.log('market-data', `live poll capped at ${MAX_LIVE_POLL_ASSETS} assets - ${out.length - MAX_LIVE_POLL_ASSETS} watchlist pair(s) beyond the cap get no live candles`)
     }
     return out.slice(0, MAX_LIVE_POLL_ASSETS)
+  }
+
+  private universeCursor = 0
+  /** the next few pairs of the Auto/Meta Trader scan universe (their warmAssets(), freshness not applied) to refresh, round-robin, skipping pairs already polled this cycle */
+  private universeRotation(already: string[]): string[] {
+    const pool: string[] = []
+    for (const name of ['mode', 'metaTrader']) {
+      try {
+        for (const a of this.ctx.use<{ warmAssets?: () => string[] }>(name)?.warmAssets?.() ?? []) {
+          const t = String(a).trim().toUpperCase()
+          if (t && !already.includes(t) && !pool.includes(t)) pool.push(t)
+        }
+      } catch { /* engine not loaded */ }
+    }
+    if (!pool.length) return []
+    const take = Math.min(UNIVERSE_ROTATE_PER_POLL, pool.length)
+    const out: string[] = []
+    for (let i = 0; i < take; i++) out.push(pool[(this.universeCursor + i) % pool.length])
+    this.universeCursor = (this.universeCursor + take) % pool.length
+    return out
   }
 
   private brainCursor = 0

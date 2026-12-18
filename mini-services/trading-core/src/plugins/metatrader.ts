@@ -796,6 +796,18 @@ export class MetaTraderService {
     }
   }
 
+  /** this trader's scan universe BEFORE the freshness/regime/rotation filters candidatePool() applies: what market-data must keep warm so those pairs can ever pass the fresh-feed check */
+  warmAssets(): string[] {
+    if (!this.config.enabled) return []
+    try {
+      const open = this.market.listAssets().filter((a) => a.open && inMarketScope(this.config.marketScope, a)).map((a) => a.ticker)
+      const configured = this.config.assets?.length ? this.config.assets.filter((a) => open.includes(a)) : undefined
+      return (configured ?? [...LIQUID_CANDIDATES.filter((a) => open.includes(a)), ...open.filter((a) => !LIQUID_CANDIDATES.includes(a))]).slice(0, 150)
+    } catch {
+      return []
+    }
+  }
+
   watchedAssets(): string[] {
     if (!this.config.enabled) return []
     try {
