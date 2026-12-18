@@ -2182,7 +2182,10 @@ export class ModeService {
         const open = market.assets.filter((a) => a.open).map((a) => a.ticker)
         const pool = this.candidatePool(open)
         dg.pool = pool.length
-        if (!pool.length) dg.note = `no pairs to scan: ${open.length} open, pool filters (scope / watchlist / feed fresh / trend gate / pool mode) left none`
+        if (!pool.length) {
+          const a1 = open.filter((a) => this.scopeAllows(a)), a2 = a1.filter((a) => this.feedFresh(a)), a3 = a2.filter((a) => this.regimeOk(a))
+          dg.note = `no pairs to scan: ${open.length} open -> ${a1.length} after market scope (${this.config.marketScope}) -> ${a2.length} with a fresh ${this.config.tf} feed -> ${a3.length} after the trend/regime gate -> 0 after pool mode "${this.config.poolMode}"${this.config.watchlist.length ? ` + ${this.config.watchlistMode ?? 'include'} watchlist of ${this.config.watchlist.length}` : ''}`
+        }
         let candidates = [...LIQUID_CANDIDATES.filter((a) => pool.includes(a)), ...pool.filter((a) => !LIQUID_CANDIDATES.includes(a))]
         // a sub-minute script can only read pairs the live feed keeps warm: a small STABLE set, not the whole universe
         if (this.subMinuteScan()) candidates = this.subMinuteList(pool)
