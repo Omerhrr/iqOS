@@ -5912,7 +5912,7 @@ export interface MetaTraderRuntime {
 export interface TraderPoolInfo { size: number; batch: number; mode: string }
 
 /** what a trader's last sweep did: shown as the "sweep ·" line under the Auto / Meta / Omni trader strips */
-export interface SweepDiag { ts: number; pool: number; evaluated: number; thrown: number; scriptErrors: number; signals: number; firstError: string; note: string; noLive?: number; funnel?: string }
+export interface SweepDiag { ts: number; pool: number; evaluated: number; thrown: number; scriptErrors: number; signals: number; firstError: string; note: string; noLive?: number; funnel?: string; stale?: number }
 
 export interface MetaTraderStatus {
   pool?: TraderPoolInfo
@@ -6034,7 +6034,7 @@ export interface OsModeStatus {
       cold: boolean
       held: Array<{ asset: string; dir: string; origin: 'backfill' | 'executed'; since: number }>
       screenerHeld: Array<{ asset: string; dir: string; origin: 'backfill' | 'executed'; since: number }>
-      diag?: { ts: number; pool: number; evaluated: number; thrown: number; scriptErrors: number; signals: number; firstError: string; note: string; funnel?: string } | null
+      diag?: { ts: number; pool: number; evaluated: number; thrown: number; scriptErrors: number; signals: number; firstError: string; note: string; funnel?: string; stale?: number } | null
     }
   }
 }

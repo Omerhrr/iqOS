@@ -2161,7 +2161,7 @@ export class ModeService {
    * bar doesn't re-fire on stale evidence.
    */
   /** what the last meta-strategy sweep actually saw - the answer to "why is it still backfilling / not trading": pool size, pairs evaluated, script errors (+ the first one), pairs with a signal */
-  private metaDiag: { ts: number; pool: number; evaluated: number; thrown: number; scriptErrors: number; signals: number; firstError: string; note: string; funnel?: string } | null = null
+  private metaDiag: { ts: number; pool: number; evaluated: number; thrown: number; scriptErrors: number; signals: number; firstError: string; note: string; funnel?: string; stale?: number } | null = null
 
   private pickMetaStrategySignal(): ScreenRow | null {
     return this.edgeSweep('meta-strategy', (rec) => {
@@ -2180,11 +2180,13 @@ export class ModeService {
         }
         if (!meta.isValidStrategyId(id)) { dg.note = 'saved strategy no longer exists'; return null } // saved spec was removed since this config was set
         const open = market.assets.filter((a) => a.open).map((a) => a.ticker)
-        const pool = this.candidatePool(open)
+        // regime gate ON: the pool is EXACTLY the pairs that pass it; a pair whose candles are stale stays pooled and is evaluated once the live feed has warmed it (counted as 'stale' below)
+        const regimeOn = Boolean(this.config.regimeFilter?.length)
+        const pool = this.candidatePool(open, regimeOn)
         dg.pool = pool.length
         {
-          const a1 = open.filter((a) => this.scopeAllows(a)), a2 = a1.filter((a) => this.feedFresh(a)), a3 = a2.filter((a) => this.regimeOk(a))
-          dg.funnel = `${open.length} open -> ${a1.length} in scope (${this.config.marketScope}) -> ${a2.length} fresh ${this.config.tf} feed -> ${a3.length} pass the regime gate${this.config.regimeFilter?.length ? ` (${this.config.regimeFilter.join('/')} on ${this.config.regimeTf || this.config.tf})` : ' (off)'} -> ${pool.length} in this sweep (pool mode ${this.config.poolMode}${this.config.watchlist.length ? `, watchlist ${this.config.watchlist.length}` : ''})`
+          const a1 = open.filter((a) => this.scopeAllows(a)), a2 = a1.filter((a) => this.regimeOk(a)), a3 = a2.filter((a) => this.feedFresh(a))
+          dg.funnel = `${open.length} open -> ${a1.length} in scope (${this.config.marketScope}) -> ${a2.length} pass the regime gate${this.config.regimeFilter?.length ? ` (${this.config.regimeFilter.join('/')} on ${this.config.regimeTf || this.config.tf})` : ' (off)'} -> ${a3.length} with a fresh ${this.config.tf} feed -> ${pool.length} in this sweep (pool mode ${this.config.poolMode}${this.config.watchlist.length ? `, watchlist ${this.config.watchlist.length}` : ''}${regimeOn ? '; stale pairs stay pooled and wait for live candles' : ''})`
           if (!pool.length) dg.note = 'no pairs to scan'
         }
         let candidates = [...LIQUID_CANDIDATES.filter((a) => pool.includes(a)), ...pool.filter((a) => !LIQUID_CANDIDATES.includes(a))]
@@ -2193,6 +2195,7 @@ export class ModeService {
         for (const asset of candidates) {
           if (this.assetBlocked(asset)) continue
           try {
+            if (regimeOn && !this.feedFresh(asset)) { dg.stale = (dg.stale ?? 0) + 1; continue } // pooled by the regime gate, but its candles are not live yet: wait for the feed instead of reading stale bars
             const { result, price } = meta.evaluate(id, asset, this.config.tf, { slot: 'auto' })
             rec(asset)
             dg.evaluated++
@@ -3395,8 +3398,8 @@ export class ModeService {
     try { reader = this.ctx.use<RegimeReader>('regimescan') } catch { reader = undefined }
     return regimeAllows(reader, asset, this.config as RegimeFilterConfig, String(this.config.tf))
   }
-  private candidatePool(openAll: string[]): string[] {
-    const open = openAll.filter((a) => this.scopeAllows(a) && this.feedFresh(a) && this.regimeOk(a)) // scope first: an out-of-scope pair never enters any pool, scan, auto-discover pass or warm-feed pin list
+  private candidatePool(openAll: string[], keepStale = false): string[] {
+    const open = openAll.filter((a) => this.scopeAllows(a) && (keepStale || this.feedFresh(a)) && this.regimeOk(a)) // scope first: an out-of-scope pair never enters any pool, scan, auto-discover pass or warm-feed pin list
     // 'best' = the Signal tab's Best pairs board supplies the pairs; the watchlist is ignored
     if (this.config.poolMode === 'best') return this.bestPool(open)
     let base = open
@@ -4108,7 +4111,7 @@ export class ModeService {
         held: Array<{ asset: string; dir: string; origin: 'backfill' | 'executed'; since: number }>
         screenerHeld: Array<{ asset: string; dir: string; origin: 'backfill' | 'executed'; since: number }>
         /** last meta-strategy sweep (only while that source is selected) */
-        diag?: { ts: number; pool: number; evaluated: number; thrown: number; scriptErrors: number; signals: number; firstError: string; note: string; funnel?: string } | null
+        diag?: { ts: number; pool: number; evaluated: number; thrown: number; scriptErrors: number; signals: number; firstError: string; note: string; funnel?: string; stale?: number } | null
       }
     }
   } {

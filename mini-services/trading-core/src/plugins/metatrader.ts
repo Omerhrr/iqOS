@@ -600,9 +600,9 @@ export class MetaTraderService {
   }
 
   /** what the last sweep actually did (the Meta Trader strip's "sweep ·" line): pool size, pairs evaluated, pairs with a signal, script errors / crashes + the first one */
-  private diag: { ts: number; pool: number; evaluated: number; thrown: number; scriptErrors: number; signals: number; firstError: string; note: string; funnel?: string } | null = null
+  private diag: { ts: number; pool: number; evaluated: number; thrown: number; scriptErrors: number; signals: number; firstError: string; note: string; funnel?: string; stale?: number } | null = null
 
-  status(): { enabled: boolean; mode: OsMode; active: boolean; config: MetaTraderConfig; runtime: MetaTraderRuntime; sources: readonly MetaTraderSource[]; diag: { ts: number; pool: number; evaluated: number; thrown: number; scriptErrors: number; signals: number; firstError: string; note: string; funnel?: string } | null } {
+  status(): { enabled: boolean; mode: OsMode; active: boolean; config: MetaTraderConfig; runtime: MetaTraderRuntime; sources: readonly MetaTraderSource[]; diag: { ts: number; pool: number; evaluated: number; thrown: number; scriptErrors: number; signals: number; firstError: string; note: string; funnel?: string; stale?: number } | null } {
     let mode: OsMode = 'human'
     try {
       mode = this.ctx.use<{ status(): { mode: OsMode } }>('mode').status().mode
@@ -955,8 +955,11 @@ export class MetaTraderService {
       .filter((a) => (this.rejectedUntil.get(a) ?? 0) <= this.now())
   }
 
+  /** regime gate ON for a script strategy: the pool is exactly the pairs that pass the gate; a stale-candle pair stays pooled and waits for the live feed (see pickMetaStrategy) */
+  private keepsStale(): boolean { return this.config.signalSource === 'meta-strategy' && Boolean(this.config.regimeFilter?.length) }
+
   private candidatePool(): string[] {
-    const open = this.market.listAssets().filter((a) => a.open && inMarketScope(this.config.marketScope, a) && this.feedFresh(a.ticker) && this.regimeOk(a.ticker))
+    const open = this.market.listAssets().filter((a) => a.open && inMarketScope(this.config.marketScope, a) && (this.keepsStale() || this.feedFresh(a.ticker)) && this.regimeOk(a.ticker))
     const tickers = open.map((a) => a.ticker)
     // Watchlist override (same contract as Omni Trader's `assets` field) -
     // when set, scan ONLY these tickers (still market-scope/open filtered
@@ -1015,7 +1018,7 @@ export class MetaTraderService {
       /* no mode plugin - treat as human (safe default), nothing trades */
     }
     if (mode !== 'auto') return
-    try { const all = this.market.listAssets().filter((a) => a.open && inMarketScope(this.config.marketScope, a) && this.feedFresh(a.ticker) && this.regimeOk(a.ticker)).map((a) => a.ticker); this.rotation.advance(this.config.assets?.length ? this.config.assets.filter((a) => all.includes(a)) : [...LIQUID_CANDIDATES.filter((a) => all.includes(a)), ...all.filter((a) => !LIQUID_CANDIDATES.includes(a))], this.scanBatch()) } catch { /* market unavailable - keep the current window */ }
+    try { const all = this.market.listAssets().filter((a) => a.open && inMarketScope(this.config.marketScope, a) && (this.keepsStale() || this.feedFresh(a.ticker)) && this.regimeOk(a.ticker)).map((a) => a.ticker); this.rotation.advance(this.config.assets?.length ? this.config.assets.filter((a) => all.includes(a)) : [...LIQUID_CANDIDATES.filter((a) => all.includes(a)), ...all.filter((a) => !LIQUID_CANDIDATES.includes(a))], this.scanBatch()) } catch { /* market unavailable - keep the current window */ }
     if (this.config.stakePlan && this.rt.halted) {
       this.rt.lastRejection = 'compound cycle halted on a loss - restart to trade again'
       return
@@ -1186,11 +1189,12 @@ export class MetaTraderService {
     this.diag = dg
     {
       const open = this.market.listAssets().filter((a) => a.open)
-      const a1 = open.filter((a) => inMarketScope(this.config.marketScope, a)), a2 = a1.filter((a) => this.feedFresh(a.ticker)), a3 = a2.filter((a) => this.regimeOk(a.ticker))
-      dg.funnel = `${open.length} open -> ${a1.length} in scope (${this.config.marketScope}) -> ${a2.length} fresh ${this.config.tf} feed -> ${a3.length} pass the regime gate${this.config.regimeFilter?.length ? ` (${this.config.regimeFilter.join('/')} on ${this.config.regimeTf || this.config.tf})` : ' (off)'} -> ${pool.length} in this sweep (pool mode ${this.config.poolMode}, minus open / cooling-down pairs)`
+      const a1 = open.filter((a) => inMarketScope(this.config.marketScope, a)), a2 = a1.filter((a) => this.regimeOk(a.ticker)), a3 = a2.filter((a) => this.feedFresh(a.ticker))
+      dg.funnel = `${open.length} open -> ${a1.length} in scope (${this.config.marketScope}) -> ${a2.length} pass the regime gate${this.config.regimeFilter?.length ? ` (${this.config.regimeFilter.join('/')} on ${this.config.regimeTf || this.config.tf})` : ' (off)'} -> ${a3.length} with a fresh ${this.config.tf} feed -> ${pool.length} in this sweep (pool mode ${this.config.poolMode}, minus open / cooling-down pairs${this.keepsStale() ? '; stale pairs stay pooled and wait for live candles' : ''})`
       if (!pool.length) dg.note = 'no pairs to scan'
     }
     for (const asset of pool) {
+      if (this.keepsStale() && !this.feedFresh(asset)) { dg.stale = (dg.stale ?? 0) + 1; continue } // pooled by the regime gate, candles not live yet: wait, do not read stale bars
       this.attemptedThisTick.add(asset)
       try {
         const { result, price } = meta.evaluate(id, asset, this.config.tf, { slot: 'meta' })

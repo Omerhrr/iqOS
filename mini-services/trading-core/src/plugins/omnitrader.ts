@@ -302,9 +302,9 @@ export class OmniTraderService {
   }
 
   /** what the last sweep actually did (the Omni Trader strip's "sweep ·" line) */
-  private diag: ({ ts: number; pool: number; evaluated: number; thrown: number; scriptErrors: number; signals: number; firstError: string; note: string; funnel?: string } & { noLive: number }) | null = null
+  private diag: ({ ts: number; pool: number; evaluated: number; thrown: number; scriptErrors: number; signals: number; firstError: string; note: string; funnel?: string; stale?: number } & { noLive: number }) | null = null
 
-  status(): { enabled: boolean; mode: OsMode; active: boolean; config: OmniTraderConfig; runtime: OmniTraderRuntime; diag: ({ ts: number; pool: number; evaluated: number; thrown: number; scriptErrors: number; signals: number; firstError: string; note: string; funnel?: string } & { noLive: number }) | null } {
+  status(): { enabled: boolean; mode: OsMode; active: boolean; config: OmniTraderConfig; runtime: OmniTraderRuntime; diag: ({ ts: number; pool: number; evaluated: number; thrown: number; scriptErrors: number; signals: number; firstError: string; note: string; funnel?: string; stale?: number } & { noLive: number }) | null } {
     let mode: OsMode = 'human'
     try {
       mode = this.ctx.use<{ status(): { mode: OsMode } }>('mode').status().mode
@@ -383,7 +383,7 @@ export class OmniTraderService {
 
   /** Every open in-scope asset in a stable order (the explicit watchlist, else liquid majors first). */
   private orderedPool(): string[] {
-    const open = this.market.listAssets().filter((a) => a.open && inMarketScope(this.config.marketScope, a) && this.feedFresh(a.ticker) && this.regimeOk(a.ticker))
+    const open = this.market.listAssets().filter((a) => a.open && inMarketScope(this.config.marketScope, a) && (Boolean(this.config.regimeFilter?.length) || this.feedFresh(a.ticker)) && this.regimeOk(a.ticker))
     const tickers = open.map((a) => a.ticker)
     const configured = this.config.assets?.length ? this.config.assets.filter((a) => tickers.includes(a)) : undefined
     return configured ?? [...LIQUID_CANDIDATES.filter((a) => tickers.includes(a)), ...tickers.filter((a) => !LIQUID_CANDIDATES.includes(a))]
@@ -578,8 +578,8 @@ export class OmniTraderService {
     this.diag = dg
     {
       const open = this.market.listAssets().filter((a) => a.open)
-      const a1 = open.filter((a) => inMarketScope(this.config.marketScope, a)), a2 = a1.filter((a) => this.feedFresh(a.ticker)), a3 = a2.filter((a) => this.regimeOk(a.ticker))
-      dg.funnel = `${open.length} open -> ${a1.length} in scope (${this.config.marketScope}) -> ${a2.length} fresh ${this.config.tf} feed -> ${a3.length} pass the regime gate${this.config.regimeFilter?.length ? ` (${this.config.regimeFilter.join('/')} on ${this.config.regimeTf || this.config.tf})` : ' (off)'} -> ${assets.length} in this sweep (pool mode ${this.config.poolMode}, minus open / cooling-down pairs)`
+      const a1 = open.filter((a) => inMarketScope(this.config.marketScope, a)), a2 = a1.filter((a) => this.regimeOk(a.ticker)), a3 = a2.filter((a) => this.feedFresh(a.ticker))
+      dg.funnel = `${open.length} open -> ${a1.length} in scope (${this.config.marketScope}) -> ${a2.length} pass the regime gate${this.config.regimeFilter?.length ? ` (${this.config.regimeFilter.join('/')} on ${this.config.regimeTf || this.config.tf})` : ' (off)'} -> ${a3.length} with a fresh ${this.config.tf} feed -> ${assets.length} in this sweep (pool mode ${this.config.poolMode}, minus open / cooling-down pairs${this.config.regimeFilter?.length ? '; pairs without a forming candle wait for live data' : ''})`
       if (!assets.length) dg.note = 'no pairs to scan'
     }
     if (this.config.poolMode === 'best' && !assets.length) this.rt.lastRejection = 'the Signal tab Best pairs board has no tradable pair right now (none listed, or all already held / cooling down) - re-reading every tick'
