@@ -2161,7 +2161,7 @@ export class ModeService {
    * bar doesn't re-fire on stale evidence.
    */
   /** what the last meta-strategy sweep actually saw - the answer to "why is it still backfilling / not trading": pool size, pairs evaluated, script errors (+ the first one), pairs with a signal */
-  private metaDiag: { ts: number; pool: number; evaluated: number; thrown: number; scriptErrors: number; signals: number; firstError: string; note: string } | null = null
+  private metaDiag: { ts: number; pool: number; evaluated: number; thrown: number; scriptErrors: number; signals: number; firstError: string; note: string; funnel?: string } | null = null
 
   private pickMetaStrategySignal(): ScreenRow | null {
     return this.edgeSweep('meta-strategy', (rec) => {
@@ -2182,9 +2182,10 @@ export class ModeService {
         const open = market.assets.filter((a) => a.open).map((a) => a.ticker)
         const pool = this.candidatePool(open)
         dg.pool = pool.length
-        if (!pool.length) {
+        {
           const a1 = open.filter((a) => this.scopeAllows(a)), a2 = a1.filter((a) => this.feedFresh(a)), a3 = a2.filter((a) => this.regimeOk(a))
-          dg.note = `no pairs to scan: ${open.length} open -> ${a1.length} after market scope (${this.config.marketScope}) -> ${a2.length} with a fresh ${this.config.tf} feed -> ${a3.length} after the trend/regime gate -> 0 after pool mode "${this.config.poolMode}"${this.config.watchlist.length ? ` + ${this.config.watchlistMode ?? 'include'} watchlist of ${this.config.watchlist.length}` : ''}`
+          dg.funnel = `${open.length} open -> ${a1.length} in scope (${this.config.marketScope}) -> ${a2.length} fresh ${this.config.tf} feed -> ${a3.length} pass the regime gate${this.config.regimeFilter?.length ? ` (${this.config.regimeFilter.join('/')} on ${this.config.regimeTf || this.config.tf})` : ' (off)'} -> ${pool.length} in this sweep (pool mode ${this.config.poolMode}${this.config.watchlist.length ? `, watchlist ${this.config.watchlist.length}` : ''})`
+          if (!pool.length) dg.note = 'no pairs to scan'
         }
         let candidates = [...LIQUID_CANDIDATES.filter((a) => pool.includes(a)), ...pool.filter((a) => !LIQUID_CANDIDATES.includes(a))]
         // a sub-minute script can only read pairs the live feed keeps warm: a small STABLE set, not the whole universe
@@ -2669,7 +2670,9 @@ export class ModeService {
       const open = this.ctx.use<MarketDataService>('market').assets.filter((a) => a.open).map((a) => a.ticker).filter((a) => this.scopeAllows(a))
       const wl = this.config.watchlist
       const base = wl.length ? (this.config.watchlistMode === 'exclude' ? open.filter((a) => !wl.includes(a)) : open.filter((a) => wl.includes(a))) : open
-      return [...LIQUID_CANDIDATES.filter((a) => base.includes(a)), ...base.filter((a) => !LIQUID_CANDIDATES.includes(a))].slice(0, 150)
+      // with a regime gate on, warm ONLY the pairs that pass it (judged on the candles we have; once warmed they are re-judged on fresh data), so the gate's pairs are the ones that come alive and get pooled
+      const gated = this.config.regimeFilter?.length ? base.filter((a) => this.regimeOk(a)) : base
+      return [...LIQUID_CANDIDATES.filter((a) => gated.includes(a)), ...gated.filter((a) => !LIQUID_CANDIDATES.includes(a))].slice(0, 150)
     } catch {
       return []
     }
@@ -4105,7 +4108,7 @@ export class ModeService {
         held: Array<{ asset: string; dir: string; origin: 'backfill' | 'executed'; since: number }>
         screenerHeld: Array<{ asset: string; dir: string; origin: 'backfill' | 'executed'; since: number }>
         /** last meta-strategy sweep (only while that source is selected) */
-        diag?: { ts: number; pool: number; evaluated: number; thrown: number; scriptErrors: number; signals: number; firstError: string; note: string } | null
+        diag?: { ts: number; pool: number; evaluated: number; thrown: number; scriptErrors: number; signals: number; firstError: string; note: string; funnel?: string } | null
       }
     }
   } {

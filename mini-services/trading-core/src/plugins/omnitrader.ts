@@ -302,9 +302,9 @@ export class OmniTraderService {
   }
 
   /** what the last sweep actually did (the Omni Trader strip's "sweep ·" line) */
-  private diag: ({ ts: number; pool: number; evaluated: number; thrown: number; scriptErrors: number; signals: number; firstError: string; note: string } & { noLive: number }) | null = null
+  private diag: ({ ts: number; pool: number; evaluated: number; thrown: number; scriptErrors: number; signals: number; firstError: string; note: string; funnel?: string } & { noLive: number }) | null = null
 
-  status(): { enabled: boolean; mode: OsMode; active: boolean; config: OmniTraderConfig; runtime: OmniTraderRuntime; diag: ({ ts: number; pool: number; evaluated: number; thrown: number; scriptErrors: number; signals: number; firstError: string; note: string } & { noLive: number }) | null } {
+  status(): { enabled: boolean; mode: OsMode; active: boolean; config: OmniTraderConfig; runtime: OmniTraderRuntime; diag: ({ ts: number; pool: number; evaluated: number; thrown: number; scriptErrors: number; signals: number; firstError: string; note: string; funnel?: string } & { noLive: number }) | null } {
     let mode: OsMode = 'human'
     try {
       mode = this.ctx.use<{ status(): { mode: OsMode } }>('mode').status().mode
@@ -503,7 +503,9 @@ export class OmniTraderService {
     try {
       const open = this.market.listAssets().filter((a) => a.open && inMarketScope(this.config.marketScope, a)).map((a) => a.ticker)
       const configured = this.config.assets?.length ? this.config.assets.filter((a) => open.includes(a)) : undefined
-      return (configured ?? [...LIQUID_CANDIDATES.filter((a) => open.includes(a)), ...open.filter((a) => !LIQUID_CANDIDATES.includes(a))]).slice(0, 150)
+      // with a regime gate on, warm ONLY the pairs that pass it (judged on the candles we have; once warmed they are re-judged on fresh data), so the gate's pairs are the ones that come alive and get pooled
+      const base = configured ?? [...LIQUID_CANDIDATES.filter((a) => open.includes(a)), ...open.filter((a) => !LIQUID_CANDIDATES.includes(a))]
+      return (this.config.regimeFilter?.length ? base.filter((a) => this.regimeOk(a)) : base).slice(0, 150)
     } catch {
       return []
     }
@@ -574,10 +576,11 @@ export class OmniTraderService {
     const assets = this.candidatePool()
     const dg = { ts: this.now(), pool: assets.length, evaluated: 0, thrown: 0, scriptErrors: 0, signals: 0, noLive: 0, firstError: '', note: '' }
     this.diag = dg
-    if (!assets.length) {
+    {
       const open = this.market.listAssets().filter((a) => a.open)
       const a1 = open.filter((a) => inMarketScope(this.config.marketScope, a)), a2 = a1.filter((a) => this.feedFresh(a.ticker)), a3 = a2.filter((a) => this.regimeOk(a.ticker))
-      dg.note = `no pairs to scan: ${open.length} open -> ${a1.length} after market scope (${this.config.marketScope}) -> ${a2.length} with a fresh ${this.config.tf} feed -> ${a3.length} after the trend/regime gate -> 0 after pool mode "${this.config.poolMode}" / cooldowns / open positions`
+      dg.funnel = `${open.length} open -> ${a1.length} in scope (${this.config.marketScope}) -> ${a2.length} fresh ${this.config.tf} feed -> ${a3.length} pass the regime gate${this.config.regimeFilter?.length ? ` (${this.config.regimeFilter.join('/')} on ${this.config.regimeTf || this.config.tf})` : ' (off)'} -> ${assets.length} in this sweep (pool mode ${this.config.poolMode}, minus open / cooling-down pairs)`
+      if (!assets.length) dg.note = 'no pairs to scan'
     }
     if (this.config.poolMode === 'best' && !assets.length) this.rt.lastRejection = 'the Signal tab Best pairs board has no tradable pair right now (none listed, or all already held / cooling down) - re-reading every tick'
     if (this.config.poolMode === 'setups' && !assets.length) { const st = this.setups.stats; this.rt.lastRejection = `no pair is in a favourable plan setup right now (${st.scanned} scanned, ${st.withTrend} in a trend, ${st.ready} ready before exclusions) - rescanning every ${this.config.setupScanSec}s`; this.sweepEdge.beginSweep(`omni:${this.config.metaStrategyId}`); return }

@@ -2170,7 +2170,7 @@ function SweepLine({ diag: dg, nowSec }: { diag?: SweepDiag | null; nowSec: numb
   const warn = dg && (dg.evaluated === 0 || dg.scriptErrors > 0 || dg.thrown > 0 || dg.note)
   return (
     <span className={`mt-0.5 block w-full font-mono text-[8px] ${warn ? 'text-amber-300' : 'text-[#4b5a72]'}`} title="what the last sweep of your strategy actually did">
-      sweep · {dg ? `${Math.max(0, Math.round(nowSec - dg.ts))}s ago · pool ${dg.pool} · evaluated ${dg.evaluated} · with signal ${dg.signals}${dg.noLive ? ` · no live candle ${dg.noLive}` : ''}${dg.scriptErrors ? ` · script errors ${dg.scriptErrors}` : ''}${dg.thrown ? ` · crashed ${dg.thrown}` : ''}${dg.note ? ` · ${dg.note}` : ''}${dg.firstError ? ` · first: ${dg.firstError}` : ''}` : 'no sweep has run yet'}
+      sweep · {dg ? `${Math.max(0, Math.round(nowSec - dg.ts))}s ago · pool ${dg.pool} · evaluated ${dg.evaluated} · with signal ${dg.signals}${dg.noLive ? ` · no live candle ${dg.noLive}` : ''}${dg.scriptErrors ? ` · script errors ${dg.scriptErrors}` : ''}${dg.thrown ? ` · crashed ${dg.thrown}` : ''}${dg.note ? ` · ${dg.note}` : ''}${dg.funnel ? ` · pool: ${dg.funnel}` : ''}${dg.firstError ? ` · first: ${dg.firstError}` : ''}` : 'no sweep has run yet'}
     </span>
   )
 }
