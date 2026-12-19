@@ -599,7 +599,10 @@ export class MetaTraderService {
     this.ctx.log('meta-trader', 'stats cleared - starting fresh')
   }
 
-  status(): { enabled: boolean; mode: OsMode; active: boolean; config: MetaTraderConfig; runtime: MetaTraderRuntime; sources: readonly MetaTraderSource[] } {
+  /** what the last sweep actually did (the Meta Trader strip's "sweep ·" line): pool size, pairs evaluated, pairs with a signal, script errors / crashes + the first one */
+  private diag: { ts: number; pool: number; evaluated: number; thrown: number; scriptErrors: number; signals: number; firstError: string; note: string } | null = null
+
+  status(): { enabled: boolean; mode: OsMode; active: boolean; config: MetaTraderConfig; runtime: MetaTraderRuntime; sources: readonly MetaTraderSource[]; diag: { ts: number; pool: number; evaluated: number; thrown: number; scriptErrors: number; signals: number; firstError: string; note: string } | null } {
     let mode: OsMode = 'human'
     try {
       mode = this.ctx.use<{ status(): { mode: OsMode } }>('mode').status().mode
@@ -613,6 +616,7 @@ export class MetaTraderService {
       config: this.config,
       runtime: this.rt,
       sources: META_TRADER_SOURCES,
+      diag: this.diag,
     }
   }
 
@@ -990,8 +994,11 @@ export class MetaTraderService {
   private async tick(): Promise<void> {
     if (this.ticking) return
     this.ticking = true
+    const tickStart = this.now()
     try {
       await this.metaTraderTick()
+      // a tick that stood down before scanning (human mode, halted, limits ...) says why instead of leaving a stale sweep line
+      if (this.config.enabled && (!this.diag || this.diag.ts < tickStart)) this.diag = { ts: this.now(), pool: 0, evaluated: 0, thrown: 0, scriptErrors: 0, signals: 0, firstError: '', note: `did not scan: ${this.rt.lastRejection ?? 'not in NO-HUMAN mode'}` }
     } finally {
       this.ticking = false
     }
@@ -1022,6 +1029,7 @@ export class MetaTraderService {
     }
 
     const rows = this.pickCandidates()
+    if (this.config.signalSource !== 'meta-strategy') this.diag = { ts: this.now(), pool: this.attemptedThisTick.size, evaluated: this.attemptedThisTick.size, thrown: 0, scriptErrors: 0, signals: rows.length, firstError: '', note: '' }
     if (!rows.length) {
       this.rt.lastRejection = `no ${this.config.signalSource} signal meets the ${this.config.minConfidence}% confidence floor right now`
       return
@@ -1171,10 +1179,21 @@ export class MetaTraderService {
     }
     if (!meta.isValidStrategyId(id)) return []
     const out: MetaTraderRow[] = []
-    for (const asset of this.candidatePool()) {
+    const pool = this.candidatePool()
+    const dg = { ts: this.now(), pool: pool.length, evaluated: 0, thrown: 0, scriptErrors: 0, signals: 0, firstError: '', note: '' }
+    this.diag = dg
+    if (!pool.length) {
+      const open = this.market.listAssets().filter((a) => a.open)
+      const a1 = open.filter((a) => inMarketScope(this.config.marketScope, a)), a2 = a1.filter((a) => this.feedFresh(a.ticker)), a3 = a2.filter((a) => this.regimeOk(a.ticker))
+      dg.note = `no pairs to scan: ${open.length} open -> ${a1.length} after market scope (${this.config.marketScope}) -> ${a2.length} with a fresh ${this.config.tf} feed -> ${a3.length} after the trend/regime gate -> 0 after pool mode "${this.config.poolMode}" / cooldowns / open positions`
+    }
+    for (const asset of pool) {
       this.attemptedThisTick.add(asset)
       try {
         const { result, price } = meta.evaluate(id, asset, this.config.tf, { slot: 'meta' })
+        dg.evaluated++
+        if (String(result.notes ?? '').startsWith('script error')) { dg.scriptErrors++; if (!dg.firstError) dg.firstError = `${asset}: ${result.notes}` }
+        if (result.direction !== 'none') dg.signals++
         // a script ERROR (no live ticks yet, no sentiment yet, thin history) or a glitched price is NOT an observation that the signal lapsed: leaving the pair "attempted" would erase its held mark and
         // the same still-standing signal would then trade as a "fresh" edge the moment the error clears (a duplicate entry)
         if (!(price > 0) || String(result.notes ?? '').startsWith('script error')) { this.attemptedThisTick.delete(asset); continue }
@@ -1183,8 +1202,10 @@ export class MetaTraderService {
         if (!finGte(result.confidence, this.config.minConfidence)) continue
         const row = this.rowFrom(asset, result.direction, result.confidence, price, `meta-strategy "${id}": ${result.notes}`)
         if (row) out.push(result.expiryMin !== undefined ? { ...row, expiryMin: result.expiryMin } : row)
-      } catch {
+      } catch (e) {
         this.attemptedThisTick.delete(asset) // an exception is not an observation (see above)
+        dg.thrown++
+        if (!dg.firstError) dg.firstError = `${asset}: ${(e as Error)?.message ?? e}`
       }
     }
     return this.rankRows(out)

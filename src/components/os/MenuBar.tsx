@@ -18,6 +18,7 @@ import type { AccountState, AssetRow, ChartType, OsMode, RiskConfig, Timeframe }
 import { CHART_TYPES, TIMEFRAMES, fmtClock, fmtMoney, fmtPct, osGet, osPost } from '@/lib/os/client'
 import ChartTypePicker from './ChartTypePicker'
 import PairSearch from './PairSearch'
+import RegimeSettings from './RegimeSettings'
 import type { PatternDetail } from './PairSignalPanel'
 
 interface Props {
@@ -541,6 +542,7 @@ function SettingsDialog(props: Props & { onReset: () => void }) {
               [
                 ['risk', 'Risk'],
                 ['chart', 'Chart'],
+                ['regime', 'Regime'],
                 ['data', 'Data'],
                 ['live', 'Live broker'],
               ] as const
@@ -607,6 +609,10 @@ function SettingsDialog(props: Props & { onReset: () => void }) {
               <h4 className="mb-2 text-[10px] font-bold uppercase tracking-[0.18em] text-cyan-400">Indicators</h4>
               <label className="flex items-center gap-2 text-[11px] text-[#dbe4f0]"><input type="checkbox" checked={rememberOv} onChange={(e) => saveRememberOv(e.target.checked)} />Remember chart overlays after a reload (sub-pane indicators are always remembered)</label>
             </section>
+          </TabsContent>
+
+          <TabsContent value="regime" className="max-h-[65vh] space-y-4 overflow-y-auto pr-1">
+            <RegimeSettings />
           </TabsContent>
 
           <TabsContent value="data" className="max-h-[65vh] space-y-4 overflow-y-auto pr-1">

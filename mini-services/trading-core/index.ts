@@ -2572,6 +2572,19 @@ const httpServer = createServer(async (req, res) => {
         }
       }
 
+      // GET /regime_params[?tf=1m] -> the Regime classifier's thresholds in force + factory defaults + how many open pairs sit in each regime right now (Settings > Regime).
+      // POST /regime_params {trendErMin?, ... (null = default), reset?: true} -> edit them; every trader's regime gate and the Regime tab read the new rules immediately.
+      if (path === '/regime_params') {
+        try {
+          const svc = kernel.context().use<RegimeScanService>('regimescan')
+          if (req.method === 'POST') svc.setParams(body as Record<string, number | null>, (body as { reset?: unknown }).reset === true)
+          const tfv = tfStrict(q.get('tf') ?? '1m')
+          return json(200, svc.paramsView(tfv ?? '1m'))
+        } catch (err) {
+          return json(400, { ok: false, error: String(err instanceof Error ? err.message : err) })
+        }
+      }
+
       // ---------- Script panels (plugins/scriptpanel.ts) ----------
       // GET /script_panels -> the saved panels. GET /script_panel_run?id=panel:x&asset=EURUSD[&force=1] runs a saved panel.
       // POST /script_panel_save {id?, name, script, tf, source: current|open|best|list, category?, limit?, pairs?, includeOtc?, inputs?, refreshSec?, tab?},

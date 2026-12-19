@@ -21,7 +21,7 @@ import {
   DialogHeader,
   DialogTitle,
 } from '@/components/ui/dialog'
-import type { AssetRow, AutoTraderConfig, BotConfig, BotRow, MetaStakePlan, MetaStrategySpec, MetaTraderConfig, MetaTraderSource, MetaTraderStatus, OmniTraderConfig, OmniTraderStatus, OsModeStatus, OtcConfig, OtcPolicy, StrategyInfo, Timeframe, TradeKind, ValidationRow } from '@/lib/os/client'
+import type { AssetRow, AutoTraderConfig, BotConfig, BotRow, MetaStakePlan, MetaStrategySpec, MetaTraderConfig, MetaTraderSource, MetaTraderStatus, OmniTraderConfig, OmniTraderStatus, OsModeStatus, OtcConfig, OtcPolicy, StrategyInfo, SweepDiag, Timeframe, TradeKind, ValidationRow } from '@/lib/os/client'
 import { BLITZ_EXPIRY_SECONDS, KIND_LABEL, META_TRADER_SOURCE_LABELS, TIMEFRAMES, fmtMoney, fmtTime, getMetaInputs, getMetaStrategies, getOtcConfig, osGet, osPost, setMetaInputs, setOtcConfig } from '@/lib/os/client'
 
 const GATE_MAX_AGE_SEC = 14 * 24 * 60 * 60
@@ -2165,6 +2165,16 @@ function AutoTraderStrip({
   )
 }
 
+/** "sweep · 8s ago · pool 5 · evaluated 5 · with signal 0": what the trader's last scan of its pairs actually did - the answer to "why is it not trading" */
+function SweepLine({ diag: dg, nowSec }: { diag?: SweepDiag | null; nowSec: number }) {
+  const warn = dg && (dg.evaluated === 0 || dg.scriptErrors > 0 || dg.thrown > 0 || dg.note)
+  return (
+    <span className={`mt-0.5 block w-full font-mono text-[8px] ${warn ? 'text-amber-300' : 'text-[#4b5a72]'}`} title="what the last sweep of your strategy actually did">
+      sweep · {dg ? `${Math.max(0, Math.round(nowSec - dg.ts))}s ago · pool ${dg.pool} · evaluated ${dg.evaluated} · with signal ${dg.signals}${dg.noLive ? ` · no live candle ${dg.noLive}` : ''}${dg.scriptErrors ? ` · script errors ${dg.scriptErrors}` : ''}${dg.thrown ? ` · crashed ${dg.thrown}` : ''}${dg.note ? ` · ${dg.note}` : ''}${dg.firstError ? ` · first: ${dg.firstError}` : ''}` : 'no sweep has run yet'}
+    </span>
+  )
+}
+
 /** The auto-trader's edge memory, operator-facing: the already-true
  * conditions this source is refusing to trade, since when, and whether the
  * hold came from arming into them (backfill) or from consuming them with an
@@ -2196,14 +2206,7 @@ function EdgeMemoryRow({
   const dg = edges.diag
   return (
     <div className="mt-0.5 flex flex-wrap items-center gap-x-2 gap-y-0.5 font-mono text-[8px]">
-      {edges.source === 'meta-strategy' && (
-        <span
-          className={`w-full ${dg && (dg.evaluated === 0 || dg.scriptErrors > 0 || dg.thrown > 0 || dg.note) ? 'text-amber-300' : 'text-[#4b5a72]'}`}
-          title="what the last sweep of your strategy actually did"
-        >
-          sweep · {dg ? `${Math.max(0, Math.round(nowSec - dg.ts))}s ago · pool ${dg.pool} · evaluated ${dg.evaluated} · with signal ${dg.signals}${dg.scriptErrors ? ` · script errors ${dg.scriptErrors}` : ''}${dg.thrown ? ` · crashed ${dg.thrown}` : ''}${dg.note ? ` · ${dg.note}` : ''}${dg.firstError ? ` · first: ${dg.firstError}` : ''}` : 'no sweep has run yet'}
-        </span>
-      )}
+      {edges.source === 'meta-strategy' && <SweepLine diag={dg} nowSec={nowSec} />}
       <span className="font-bold uppercase tracking-wider text-[#4b5a72]">edges</span>
       {edges.cold ? (
         <span
@@ -3205,6 +3208,7 @@ function MetaTraderStrip({
           {mt.runtime.lastRejection && <span className="text-amber-500/70"> · standing down: {mt.runtime.lastRejection}</span>}
         </p>
       )}
+      {mt.active && <SweepLine diag={mt.diag} nowSec={Date.now() / 1000} />}
       {mt.config.stakePlan && mt.runtime.halted && (
         <div className="mt-1 flex items-center justify-between rounded border border-amber-500/40 bg-amber-500/10 px-2 py-1">
           <span className="text-[9px] text-amber-300">compound cycle halted on a loss - standing down until restarted</span>
@@ -3645,6 +3649,7 @@ function OmniTraderStrip({ mt, onConfigure, onToggle }: { mt: OmniTraderStatus; 
           {mt.runtime.lastRejection && <span className="text-amber-500/70"> · standing down: {mt.runtime.lastRejection}</span>}
         </p>
       )}
+      {mt.active && <SweepLine diag={mt.diag} nowSec={Date.now() / 1000} />}
     </div>
   )
 }

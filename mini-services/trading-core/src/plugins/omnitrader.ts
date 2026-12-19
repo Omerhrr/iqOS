@@ -301,14 +301,17 @@ export class OmniTraderService {
     this.ctx.log('omni-trader', 'stats cleared - starting fresh')
   }
 
-  status(): { enabled: boolean; mode: OsMode; active: boolean; config: OmniTraderConfig; runtime: OmniTraderRuntime } {
+  /** what the last sweep actually did (the Omni Trader strip's "sweep ·" line) */
+  private diag: ({ ts: number; pool: number; evaluated: number; thrown: number; scriptErrors: number; signals: number; firstError: string; note: string } & { noLive: number }) | null = null
+
+  status(): { enabled: boolean; mode: OsMode; active: boolean; config: OmniTraderConfig; runtime: OmniTraderRuntime; diag: ({ ts: number; pool: number; evaluated: number; thrown: number; scriptErrors: number; signals: number; firstError: string; note: string } & { noLive: number }) | null } {
     let mode: OsMode = 'human'
     try {
       mode = this.ctx.use<{ status(): { mode: OsMode } }>('mode').status().mode
     } catch {
       /* mode plugin always loaded in practice - fall back to 'human' */
     }
-    return { enabled: this.config.enabled, mode, active: this.config.enabled && mode === 'auto', config: this.config, runtime: this.rt }
+    return { enabled: this.config.enabled, mode, active: this.config.enabled && mode === 'auto', config: this.config, runtime: this.rt, diag: this.diag }
   }
 
   /** regime filter gate (lib/regimeFilter.ts): true when the filter is off or the pair's current regime is one of the wanted ones */
@@ -494,6 +497,18 @@ export class OmniTraderService {
     try { return this.orderedPool().slice(0, SUB_MINUTE_CAP) } catch { return [] }
   }
 
+  /** this trader's scan universe BEFORE the freshness / regime filters candidatePool() applies: what market-data must keep warm so those pairs can ever pass the fresh-feed check */
+  warmAssets(): string[] {
+    if (!this.config.enabled || !this.config.metaStrategyId) return []
+    try {
+      const open = this.market.listAssets().filter((a) => a.open && inMarketScope(this.config.marketScope, a)).map((a) => a.ticker)
+      const configured = this.config.assets?.length ? this.config.assets.filter((a) => open.includes(a)) : undefined
+      return (configured ?? [...LIQUID_CANDIDATES.filter((a) => open.includes(a)), ...open.filter((a) => !LIQUID_CANDIDATES.includes(a))]).slice(0, 150)
+    } catch {
+      return []
+    }
+  }
+
   watchedAssets(): string[] {
     if (!this.config.enabled || !this.config.metaStrategyId) return []
     try {
@@ -516,8 +531,10 @@ export class OmniTraderService {
   private async tick(): Promise<void> {
     if (this.ticking) return
     this.ticking = true
+    const tickStart = this.now()
     try {
       await this.omniTick()
+      if (this.config.enabled && this.config.metaStrategyId && (!this.diag || this.diag.ts < tickStart)) this.diag = { ts: this.now(), pool: 0, evaluated: 0, thrown: 0, scriptErrors: 0, signals: 0, noLive: 0, firstError: '', note: `did not scan: ${this.rt.lastRejection ?? 'not in NO-HUMAN mode'}` }
     } finally {
       this.ticking = false
     }
@@ -555,6 +572,13 @@ export class OmniTraderService {
     }
 
     const assets = this.candidatePool()
+    const dg = { ts: this.now(), pool: assets.length, evaluated: 0, thrown: 0, scriptErrors: 0, signals: 0, noLive: 0, firstError: '', note: '' }
+    this.diag = dg
+    if (!assets.length) {
+      const open = this.market.listAssets().filter((a) => a.open)
+      const a1 = open.filter((a) => inMarketScope(this.config.marketScope, a)), a2 = a1.filter((a) => this.feedFresh(a.ticker)), a3 = a2.filter((a) => this.regimeOk(a.ticker))
+      dg.note = `no pairs to scan: ${open.length} open -> ${a1.length} after market scope (${this.config.marketScope}) -> ${a2.length} with a fresh ${this.config.tf} feed -> ${a3.length} after the trend/regime gate -> 0 after pool mode "${this.config.poolMode}" / cooldowns / open positions`
+    }
     if (this.config.poolMode === 'best' && !assets.length) this.rt.lastRejection = 'the Signal tab Best pairs board has no tradable pair right now (none listed, or all already held / cooling down) - re-reading every tick'
     if (this.config.poolMode === 'setups' && !assets.length) { const st = this.setups.stats; this.rt.lastRejection = `no pair is in a favourable plan setup right now (${st.scanned} scanned, ${st.withTrend} in a trend, ${st.ready} ready before exclusions) - rescanning every ${this.config.setupScanSec}s`; this.sweepEdge.beginSweep(`omni:${this.config.metaStrategyId}`); return }
     const nowMs = Date.now()
@@ -573,7 +597,7 @@ export class OmniTraderService {
       if (Date.now() - sweepStart > SWEEP_BUDGET_MS && processed > 0) { budgetHit = true; break }
       processed++
       const bar = this.liveBar(asset)
-      if (!bar) continue // market closed / no forming candle right now - nothing live to feed
+      if (!bar) { dg.noLive++; continue } // market closed / no forming candle right now - nothing live to feed
       const ticks = this.liveTicks(asset)
       const firstLook = !this.seen.has(asset) // an asset's first evaluation, qualifying or not, is its baseline look
       this.seen.add(asset)
@@ -582,9 +606,14 @@ export class OmniTraderService {
         result = metaStrategy.evaluateLive(this.config.metaStrategyId, asset, this.config.tf, { bar, ticks, nowMs }, { slot: 'omni' })
       } catch (err) {
         this.ctx.log('omni-trader', `evaluateLive(${asset}) threw: ${err instanceof Error ? err.message : String(err)}`)
+        dg.thrown++
+        if (!dg.firstError) dg.firstError = `${asset}: ${err instanceof Error ? err.message : String(err)}`
         continue // a throw is not an observation: the pair stays out of `evaluated`, so its held mark survives
       }
       const { direction, confidence, notes } = result.result
+      dg.evaluated++
+      if (String(notes ?? '').startsWith('script error')) { dg.scriptErrors++; if (!dg.firstError) dg.firstError = `${asset}: ${notes}` }
+      if (direction !== 'none') dg.signals++
       // a script ERROR (no ticks / no sentiment yet, thin history) is not an observation that the signal lapsed either - otherwise its held mark is erased and the same standing signal trades as "fresh" once the error clears
       if (!String(notes ?? '').startsWith('script error')) evaluated.add(asset)
       if (direction === 'none' || !Number.isFinite(confidence) || confidence < this.config.minConfidence) continue

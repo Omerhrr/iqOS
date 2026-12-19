@@ -987,7 +987,7 @@ export class MarketDataService {
   /** the next few pairs of the Auto/Meta Trader scan universe (their warmAssets(), freshness not applied) to refresh, round-robin, skipping pairs already polled this cycle */
   private universeRotation(already: string[]): string[] {
     const pool: string[] = []
-    for (const name of ['mode', 'metaTrader']) {
+    for (const name of ['mode', 'metaTrader', 'omniTrader']) {
       try {
         for (const a of this.ctx.use<{ warmAssets?: () => string[] }>(name)?.warmAssets?.() ?? []) {
           const t = String(a).trim().toUpperCase()

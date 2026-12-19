@@ -38,6 +38,60 @@ export const RANGE_MIN_CROSSINGS = 4
 export const RANGE_MIN_TOUCHES = 2
 const ZONE = 0.2
 
+/** every threshold of the classifier, tunable from Settings > Regime. The defaults ARE the original constants above, so nothing changes until someone edits them. */
+export interface RegimeParams {
+  /** trend: efficiency ratio at least this (0-1) */
+  trendErMin: number
+  /** trend: |slope t-stat| at least this */
+  trendTMin: number
+  /** trend: ADX at least this */
+  trendAdxMin: number
+  /** range: efficiency ratio at most this */
+  rangeErMax: number
+  /** range: ADX below this */
+  rangeAdxMax: number
+  /** range: closes crossing the window mean at least this many times */
+  rangeMinCrossings: number
+  /** range: tags of the window top AND of the bottom, each at least this many times */
+  rangeMinTouches: number
+  /** range: how deep (share of the window range, 0.05-0.45) counts as 'tagging' the top / bottom */
+  zone: number
+  /** reversing: the earlier leg's efficiency at least this */
+  revLegEr: number
+  /** reversing: the last 12 bars' efficiency at least this */
+  revRecEr: number
+  /** reversing: the last 12 bars must undo at least this share of the leg (0-1) */
+  revRetrace: number
+}
+export const DEFAULT_REGIME_PARAMS: Readonly<RegimeParams> = Object.freeze({
+  trendErMin: TREND_ER_MIN, trendTMin: TREND_T_MIN, trendAdxMin: TREND_ADX_MIN,
+  rangeErMax: RANGE_ER_MAX, rangeAdxMax: RANGE_ADX_MAX, rangeMinCrossings: RANGE_MIN_CROSSINGS, rangeMinTouches: RANGE_MIN_TOUCHES, zone: ZONE,
+  revLegEr: 0.35, revRecEr: 0.4, revRetrace: 0.4,
+})
+const PARAM_LIMITS: Record<keyof RegimeParams, [number, number]> = {
+  trendErMin: [0.05, 0.95], trendTMin: [0.5, 15], trendAdxMin: [5, 60],
+  rangeErMax: [0.05, 0.8], rangeAdxMax: [10, 70], rangeMinCrossings: [1, 20], rangeMinTouches: [1, 10], zone: [0.05, 0.45],
+  revLegEr: [0.05, 0.95], revRecEr: [0.05, 0.95], revRetrace: [0.1, 1],
+}
+const INT_PARAMS: ReadonlySet<string> = new Set(['rangeMinCrossings', 'rangeMinTouches'])
+let activeParams: RegimeParams = { ...DEFAULT_REGIME_PARAMS }
+export function getRegimeParams(): RegimeParams { return { ...activeParams } }
+/** merge a partial edit over the active params; a value that is not a finite number is ignored, the rest is clamped to its allowed range. `null` for a key puts it back to the default. Returns what is now active. */
+export function setRegimeParams(patch: Partial<Record<keyof RegimeParams, number | null>>): RegimeParams {
+  const next: RegimeParams = { ...activeParams }
+  for (const k of Object.keys(DEFAULT_REGIME_PARAMS) as (keyof RegimeParams)[]) {
+    const v = (patch as Record<string, unknown>)[k]
+    if (v === null) { next[k] = DEFAULT_REGIME_PARAMS[k]; continue }
+    if (typeof v !== 'number' || !Number.isFinite(v)) continue
+    const [lo, hi] = PARAM_LIMITS[k]
+    const c = Math.max(lo, Math.min(hi, v))
+    next[k] = INT_PARAMS.has(k) ? Math.round(c) : c
+  }
+  activeParams = next
+  return getRegimeParams()
+}
+export function resetRegimeParams(): RegimeParams { activeParams = { ...DEFAULT_REGIME_PARAMS }; return getRegimeParams() }
+
 export interface RegimeRow {
   regime: RegimeKind
   /** 0-100, ranks pairs within the same regime only - not a probability. */
@@ -75,8 +129,9 @@ function lastFinite(a: number[]): number {
   return NaN
 }
 
-export function classifyRegimeRow(candles: Candle[]): RegimeRow | null {
+export function classifyRegimeRow(candles: Candle[], params: RegimeParams = activeParams): RegimeRow | null {
   if (candles.length < MIN_BARS) return null
+  const P = params
   const closes = candles.map((c) => c.close)
   const highs = candles.map((c) => c.high)
   const lows = candles.map((c) => c.low)
@@ -135,8 +190,8 @@ export function classifyRegimeRow(candles: Candle[]): RegimeRow | null {
   // box structure: mean crossings + boundary touches (entries into each zone)
   let crossings = 0
   for (let i = 1; i < W; i++) if ((w[i - 1] - ym) * (w[i] - ym) < 0) crossings++
-  const topEdge = wHigh - ZONE * range
-  const botEdge = wLow + ZONE * range
+  const topEdge = wHigh - P.zone * range
+  const botEdge = wLow + P.zone * range
   let touchesTop = 0
   let touchesBottom = 0
   let inTop = false
@@ -167,23 +222,23 @@ export function classifyRegimeRow(candles: Candle[]): RegimeRow | null {
   let regime: RegimeKind = 'noise'
   let score = 0
   let reason = ''
-  if (er >= TREND_ER_MIN && Math.abs(tStat) >= TREND_T_MIN && adxN >= TREND_ADX_MIN && diAgrees) {
+  if (er >= P.trendErMin && Math.abs(tStat) >= P.trendTMin && adxN >= P.trendAdxMin && diAgrees) {
     regime = up ? 'trend-up' : 'trend-down'
     score = Math.round(100 * (0.4 * clamp01(er / 0.6) + 0.3 * clamp01(adxN / 40) + 0.3 * r2))
     reason = `efficiency ${(er * 100).toFixed(0)}%, ADX ${adxN.toFixed(0)} with ${up ? '+DI over -DI' : '-DI over +DI'}, slope t=${tStat.toFixed(1)}, R² ${(r2 * 100).toFixed(0)}%.`
-  } else if (er <= RANGE_ER_MAX && adxN < RANGE_ADX_MAX && crossings >= RANGE_MIN_CROSSINGS && touchesTop >= RANGE_MIN_TOUCHES && touchesBottom >= RANGE_MIN_TOUCHES) {
+  } else if (er <= P.rangeErMax && adxN < P.rangeAdxMax && crossings >= P.rangeMinCrossings && touchesTop >= P.rangeMinTouches && touchesBottom >= P.rangeMinTouches) {
     regime = 'ranging'
-    score = Math.round(100 * (0.4 * clamp01(crossings / 10) + 0.3 * clamp01(rangeAtr / 8) + 0.3 * clamp01(1 - er / RANGE_ER_MAX)))
+    score = Math.round(100 * (0.4 * clamp01(crossings / 10) + 0.3 * clamp01(rangeAtr / 8) + 0.3 * clamp01(1 - er / P.rangeErMax)))
     reason = `crossed its mean ${crossings}x, tagged the top ${touchesTop}x and bottom ${touchesBottom}x, efficiency ${(er * 100).toFixed(0)}%, ADX ${adxN.toFixed(0)}.`
   } else {
     regime = 'noise'
     score = Math.round(100 * (0.5 * clamp01(1 - er / 0.3) + 0.5 * clamp01(flipRate / 0.6)))
     const why: string[] = []
-    if (er >= TREND_ER_MIN) why.push(`some direction (efficiency ${(er * 100).toFixed(0)}%) but ${adxN < TREND_ADX_MIN ? `ADX only ${adxN.toFixed(0)}` : !diAgrees ? 'DI disagrees' : `slope t=${tStat.toFixed(1)} too weak`}`)
+    if (er >= P.trendErMin) why.push(`some direction (efficiency ${(er * 100).toFixed(0)}%) but ${adxN < P.trendAdxMin ? `ADX only ${adxN.toFixed(0)}` : !diAgrees ? 'DI disagrees' : `slope t=${tStat.toFixed(1)} too weak`}`)
     else why.push(`no direction (efficiency ${(er * 100).toFixed(0)}%)`)
-    if (touchesTop < RANGE_MIN_TOUCHES || touchesBottom < RANGE_MIN_TOUCHES) why.push('no tested two-sided box')
-    else if (crossings < RANGE_MIN_CROSSINGS) why.push(`only ${crossings} mean crossings`)
-    else if (adxN >= RANGE_ADX_MAX) why.push(`ADX ${adxN.toFixed(0)} too high for a range`)
+    if (touchesTop < P.rangeMinTouches || touchesBottom < P.rangeMinTouches) why.push('no tested two-sided box')
+    else if (crossings < P.rangeMinCrossings) why.push(`only ${crossings} mean crossings`)
+    else if (adxN >= P.rangeAdxMax) why.push(`ADX ${adxN.toFixed(0)} too high for a range`)
     why.push(`${(flipRate * 100).toFixed(0)}% of bars reversed the one before`)
     reason = why.join('; ') + '.'
   }
@@ -197,7 +252,7 @@ export function classifyRegimeRow(candles: Candle[]): RegimeRow | null {
 
 /** REVERSING: the pair had a clean directional leg (bars -40..-12) and the last 12 closed bars have moved against it in a straight-ish line, undoing at least 40% of it.
  *  Descriptive like the regime read: the turn has started, it does not say it will continue. Independent of classifyRegimeRow (a reversing pair is usually ranging / noise there). */
-export function isReversing(candles: Candle[]): boolean {
+export function isReversing(candles: Candle[], params: RegimeParams = activeParams): boolean {
   const n = candles.length
   if (n < MIN_BARS) return false
   const leg = candles.slice(n - REGIME_WINDOW, n - 11).map((x) => x.close)
@@ -211,5 +266,5 @@ export function isReversing(candles: Candle[]): boolean {
   if (leg.some((v) => !Number.isFinite(v)) || rec.some((v) => !Number.isFinite(v))) return false
   const L = stats(leg)
   const R = stats(rec)
-  return L.er >= 0.35 && R.er >= 0.4 && L.net * R.net < 0 && Math.abs(R.net) >= 0.4 * Math.abs(L.net)
+  return L.er >= params.revLegEr && R.er >= params.revRecEr && L.net * R.net < 0 && Math.abs(R.net) >= params.revRetrace * Math.abs(L.net)
 }

@@ -5911,8 +5911,12 @@ export interface MetaTraderRuntime {
 /** pairs a trader may trade right now (after feed family / regime filter / watchlist / pool mode) and how many it checks per tick */
 export interface TraderPoolInfo { size: number; batch: number; mode: string }
 
+/** what a trader's last sweep did: shown as the "sweep ·" line under the Auto / Meta / Omni trader strips */
+export interface SweepDiag { ts: number; pool: number; evaluated: number; thrown: number; scriptErrors: number; signals: number; firstError: string; note: string; noLive?: number }
+
 export interface MetaTraderStatus {
   pool?: TraderPoolInfo
+  diag?: SweepDiag | null
   enabled: boolean
   mode: OsMode
   active: boolean
@@ -5995,6 +5999,7 @@ export interface OmniTraderRuntime {
 
 export interface OmniTraderStatus {
   pool?: TraderPoolInfo
+  diag?: SweepDiag | null
   enabled: boolean
   mode: OsMode
   active: boolean
