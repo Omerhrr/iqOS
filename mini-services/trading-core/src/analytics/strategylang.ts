@@ -189,6 +189,7 @@
 // would otherwise shadow nothing here, but the alias makes "this came from
 // indicators.ts, unmodified" unmistakable at every call site below).
 import { classifyRegimeRow, MIN_BARS, REGIME_WINDOW, type RegimeRow } from './regimescan'
+import { QUOTE_METHODS, quoteMetric, type QuoteTick } from './quotes'
 import {
   rsi as rsiInd,
   ema as emaInd,
@@ -517,7 +518,7 @@ export interface EvalEnv {
    * normal case for every evaluator except the omni-trader) - `tick.*`
    * calls then fail closed with a clear error, same convention as
    * `series`/`liveBar` being absent. */
-  liveTicks?: readonly { ts: number; price: number }[]
+  liveTicks?: readonly { ts: number; price: number; bid?: number; ask?: number }[]
   /** Wall-clock "now" (ms) that `tick.*` windows are measured back FROM.
    * AUDIT FIX: measuring back from the LAST TICK'S OWN timestamp instead
    * (the first version of this) can never detect a real stall - if ticks
@@ -2117,7 +2118,7 @@ function crossAny(a: MslValue, b: MslValue): boolean {
 // floorTs (a genuine stall) correctly yields an EMPTY window here, not the
 // stale ticks from before the stall started. Shared by tickMethod()'s
 // scalar reads and tickBucketedSeries()'s per-bucket reads below.
-function sliceTickWindow(ticks: readonly { ts: number; price: number }[], endTs: number, windowSec: number): readonly { ts: number; price: number }[] {
+function sliceTickWindow<T extends { ts: number }>(ticks: readonly T[], endTs: number, windowSec: number): readonly T[] {
   const floorTs = endTs - windowSec * 1000
   let i = ticks.length
   while (i > 0 && ticks[i - 1].ts >= floorTs) i--
@@ -2211,7 +2212,16 @@ function tickBucketedSeries(name: 'count' | 'delta' | 'velocity' | 'ratio', args
   return seriesValue(out)
 }
 
-function tickMethod(name: string, args: MslValue[], ticks: readonly { ts: number; price: number }[], nowTs: number): MslValue {
+function tickMethod(name: string, args: MslValue[], ticks: readonly { ts: number; price: number; bid?: number; ask?: number }[], nowTs: number): MslValue {
+  if (QUOTE_METHODS.has(name)) {
+    // tick.bid() tick.ask() tick.mid() tick.spread() tick.spreadPct() take no window; tick.pos/askPrints/bidPrints/midPrints/aggression/spreadAvg/spreadRatio/blink... take (windowSec = 10 [, zone = 0.25])
+    const noWindow = name === 'bid' || name === 'ask' || name === 'mid' || name === 'spread' || name === 'spreadPct'
+    const windowSec = noWindow ? 10 : args.length ? asNum(args[0]) : 10
+    if (!Number.isFinite(windowSec) || windowSec <= 0) throw new MslRuntimeError(`tick.${name}(windowSec) - windowSec must be a positive number`)
+    const zone = args.length > 1 ? asNum(args[1]) : 0.25
+    if (!Number.isFinite(zone) || zone <= 0 || zone >= 0.5) throw new MslRuntimeError(`tick.${name}(windowSec, zone) - zone is the share of the spread that counts as 'at the ask' / 'at the bid' (0.01-0.49, default 0.25)`)
+    return quoteMetric(name, ticks, noWindow ? [] : sliceTickWindow(ticks, nowTs, windowSec) as readonly QuoteTick[], zone)
+  }
   if (name === 'countSeries') return tickBucketedSeries('count', args, ticks, nowTs)
   if (name === 'deltaSeries') return tickBucketedSeries('delta', args, ticks, nowTs)
   if (name === 'velocitySeries') return tickBucketedSeries('velocity', args, ticks, nowTs)
@@ -2232,7 +2242,7 @@ function tickMethod(name: string, args: MslValue[], ticks: readonly { ts: number
     return now - prev
   }
   if (name !== 'count' && name !== 'delta' && name !== 'velocity' && name !== 'ratio')
-    throw new MslRuntimeError(`unknown tick method "tick.${name}(...)" - use delta/velocity/ratio/count/acceleration, or deltaSeries/velocitySeries/ratioSeries/countSeries for a historical series`)
+    throw new MslRuntimeError(`unknown tick method "tick.${name}(...)" - use delta/velocity/ratio/count/acceleration, or deltaSeries/velocitySeries/ratioSeries/countSeries for a historical series, or the bid/ask reads: quotesOk/bid/ask/mid/spread/spreadPct/spreadAvg/spreadRatio/pos/askPrints/bidPrints/midPrints/aggression/buyerBlinks/sellerBlinks/blink`)
   const windowSec = args.length ? asNum(args[0]) : 5
   if (!Number.isFinite(windowSec) || windowSec <= 0) throw new MslRuntimeError(`tick.${name}(windowSec) - windowSec must be a positive number`)
   if (!ticks.length) return 0
@@ -2243,7 +2253,7 @@ function tickMethod(name: string, args: MslValue[], ticks: readonly { ts: number
 /** `tick.*` needs the raw live tick buffer; fails closed with a message
  * that distinguishes "no live tick feed wired in" from the equivalent
  * `requireSeries()` messages for `ind.*`/`ohlc()`. */
-function requireTicks(ctx: EvalEnv): readonly { ts: number; price: number }[] {
+function requireTicks(ctx: EvalEnv): readonly { ts: number; price: number; bid?: number; ask?: number }[] {
   if (!ctx.liveTicks) throw new MslRuntimeError('tick.*() needs live ticks for this pair, and none are buffered yet: live traders and panels read the tick collector, which only keeps ~16 pairs warm (the charted pair, trader watchlists, pairs pinned by a tick strategy) - chart the pair or add it to a trader watchlist and give it a minute. Backtests and replays have no tick feed')
   return ctx.liveTicks
 }

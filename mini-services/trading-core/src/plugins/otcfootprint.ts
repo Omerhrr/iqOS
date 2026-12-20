@@ -135,8 +135,13 @@ export class OtcFootprintService {
     for (const t of ticks) {
       if (!Number.isFinite(t.ts) || !Number.isFinite(t.price)) continue
       if (last && t.ts <= last.ts) continue // monotonic guard (double events, clock jitter)
-      if (last && t.price === last.price) continue // no direction -> not a tick
-      buf.push({ ts: t.ts, price: t.price })
+      if (last && t.price === last.price) {
+        // no direction -> not a tick, but the broker's QUOTE may have moved behind the same price: keep the newest bid/ask on the last tick (tick.bid / tick.ask / blink read it)
+        const tail = buf[buf.length - 1]
+        if (tail && t.price === tail.price && Number.isFinite(t.bid) && Number.isFinite(t.ask)) { tail.bid = t.bid; tail.ask = t.ask }
+        continue
+      }
+      buf.push(Number.isFinite(t.bid) && Number.isFinite(t.ask) ? { ts: t.ts, price: t.price, bid: t.bid, ask: t.ask } : { ts: t.ts, price: t.price })
       if (this.store && archive) this.archiveQueue.push({ asset, ts: t.ts, price: t.price })
     }
     if (buf.length > OTF_MAX_TICKS) buf.splice(0, buf.length - OTF_MAX_TICKS)
@@ -251,7 +256,7 @@ export class OtcFootprintService {
         this.losses.set(asset, l)
       }
       const fresh = points
-        .map((p) => ({ ts: Math.round(p.time * 1000), price: p.price }))
+        .map((p) => ({ ts: Math.round(p.time * 1000), price: p.price, ...(Number.isFinite(p.bid) && Number.isFinite(p.ask) ? { bid: p.bid, ask: p.ask } : {}) }))
         .filter((p) => p.ts > wm)
       if (fresh.length) {
         this.record(asset, fresh)

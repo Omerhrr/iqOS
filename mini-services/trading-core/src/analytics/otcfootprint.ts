@@ -25,6 +25,9 @@ import type { Candle } from '../types'
 export interface TickPoint {
   ts: number // epoch MILLISECONDS
   price: number
+  /** the broker's quote at this tick (LIVE IQ pairs only; absent for archived / sim / sampled ticks) - read by MSL tick.bid() / tick.ask() / tick.aggression() ... */
+  bid?: number
+  ask?: number
 }
 
 // ---------- tick provider (kernel plugin registers itself here) ----------
