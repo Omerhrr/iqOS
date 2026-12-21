@@ -1,0 +1,16 @@
+# BID/ASK 4 - SPREAD SQUEEZE BREAKOUT: the spread has gone unusually tight (calm, makers confident), then the FIRST blink appears. Trade the side that moved first.
+# LIVE ONLY (Omni / Meta / Auto Trader): needs IQ bid/ask quotes. Check tick.quotesOk(10) == 1 on the pair first. Demo account first.
+input windowSec = 20 min 5 max 120 "Look-back seconds"
+input shortSec = 4 min 2 max 20 "Recent window for the first blink"
+input squeeze = 0.85 min 0.3 max 1 "Spread must be below this x its window average"
+input minBlinks = 2 min 1 max 20 "Blinks needed in the recent window"
+input expiryMin = 1 min 1 max 5 "Expiry (minutes)"
+
+let ok = tick.quotesOk(windowSec) == 1
+let tight = tick.spread() <= squeeze * tick.spreadAvg(windowSec)
+let up = tick.buyerBlinks(shortSec)
+let dn = tick.sellerBlinks(shortSec)
+call when ok and tight and up >= minBlinks and up > dn
+put when ok and tight and dn >= minBlinks and dn > up
+confidence = 62
+expiry = expiryMin

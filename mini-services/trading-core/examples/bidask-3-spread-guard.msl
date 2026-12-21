@@ -1,0 +1,16 @@
+# BID/ASK 3 - SPREAD STAND-ASIDE: a candle setup (RSI extreme) that refuses to trade while market makers have widened the spread (news / thin liquidity = a worse entry).
+# Copy the 'calm' line into any strategy you have: it is the filter, the RSI setup is only a placeholder.
+# LIVE ONLY (Omni / Meta / Auto Trader): needs IQ bid/ask quotes. Check tick.quotesOk(10) == 1 on the pair first. Demo account first.
+input rsiLen = 14 min 5 max 30 "RSI length"
+input lo = 30 min 10 max 45 "RSI below = call setup"
+input hi = 70 min 55 max 90 "RSI above = put setup"
+input windowSec = 30 min 5 max 120 "Spread averaging window (seconds)"
+input maxSpreadRatio = 1.3 min 1 max 5 "Stand aside while spread > this x its window average"
+input expiryMin = 1 min 1 max 5 "Expiry (minutes)"
+
+let r = ind.rsi(rsiLen)[-1]
+let calm = tick.quotesOk(windowSec) == 1 and tick.spreadRatio(windowSec) <= maxSpreadRatio
+call when calm and r < lo
+put when calm and r > hi
+confidence = 60
+expiry = expiryMin

@@ -80,3 +80,28 @@ describe('MSL tick.* bid / ask', () => {
     expect(run(src, bought.slice(0, 3)).direction).toBe('none') // too few ticks
   })
 })
+
+describe('bid/ask starter scripts', () => {
+  const files = ['bidask-1-absorption', 'bidask-2-blink-confirm', 'bidask-3-spread-guard', 'bidask-4-spread-squeeze', 'bidask-5-aggression-flip', 'bidask-6-divergence']
+  for (const f of files) {
+    it(f + ' parses and runs on quoted ticks without error', () => {
+      const src = readFileSync(join(import.meta.dir, '..', 'examples', f + '.msl'), 'utf8')
+      const P: any = parseStrategyScript(src); expect(P.ok).toBe(true)
+      const close = Array.from({ length: 80 }, (_, i) => 1.2 + Math.sin(i / 5) * 0.01)
+      const ser: any = { asset: 'EURUSD', open: close, high: close, low: close, close, volume: close.map(() => 1), time: close.map((_, i) => 1_700_000_000 + i * 60) }
+      for (const ticks of [bought, sold]) {
+        const r: any = evaluateStrategyScript(P.ast, {}, undefined, ser, undefined, { ticks, nowMs: NOW } as any, { keyPrefix: 't' }, undefined, {})
+        expect(r.error).toBeUndefined()
+      }
+    })
+  }
+  it('absorption: buyers hit the ask but price is flat -> put', () => {
+    const flat = mkTicks(Array.from({ length: 12 }, (_, i) => ({ pos: 0.9, bid: i % 2 ? 1.1 : 1.1001 })))
+    const src = readFileSync(join(import.meta.dir, '..', 'examples', 'bidask-1-absorption.msl'), 'utf8')
+    const P: any = parseStrategyScript(src)
+    const close = Array.from({ length: 80 }, () => 1.1)
+    const ser: any = { asset: 'EURUSD', open: close, high: close, low: close, close, volume: close.map(() => 1), time: close.map((_, i) => 1_700_000_000 + i * 60) }
+    const r: any = evaluateStrategyScript(P.ast, {}, undefined, ser, undefined, { ticks: flat, nowMs: NOW } as any, { keyPrefix: 't' }, undefined, {})
+    expect(r.direction).toBe('put')
+  })
+})

@@ -1,0 +1,18 @@
+# BID/ASK 2 - BLINK CONFIRMATION on a candle setup: a plain RSI-extreme setup, taken only when the quote side agrees (the buyer / seller has just blinked).
+# Swap the two 'setup' lines for any strategy you already trust - the blink filter is the point.
+# LIVE ONLY (Omni / Meta / Auto Trader): needs IQ bid/ask quotes. Check tick.quotesOk(10) == 1 on the pair first. Demo account first.
+input rsiLen = 14 min 5 max 30 "RSI length"
+input lo = 35 min 10 max 45 "RSI below = oversold setup"
+input hi = 65 min 55 max 90 "RSI above = overbought setup"
+input windowSec = 10 min 3 max 60 "Blink look-back seconds"
+input minBlink = 0.3 min 0.05 max 1 "How one-sided the blinks must be"
+input maxSpreadRatio = 1.5 min 1 max 5 "Stand aside above this spread ratio"
+input expiryMin = 1 min 1 max 5 "Expiry (minutes)"
+
+let r = ind.rsi(rsiLen)[-1]
+let ok = tick.quotesOk(windowSec) == 1 and tick.spreadRatio(windowSec) <= maxSpreadRatio
+let blink = tick.blink(windowSec)
+call when ok and r < lo and blink >= minBlink
+put when ok and r > hi and blink <= -minBlink
+confidence = clamp(55 + 35 * abs(blink), 0, 90)
+expiry = expiryMin
