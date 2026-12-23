@@ -2341,6 +2341,15 @@ const httpServer = createServer(async (req, res) => {
             else if (pos >= 0.75) atAsk++
             else if (pos <= 0.25) atBid++
           }
+          // do bid and ask move INDEPENDENTLY? (only the bid changed = a buyer raised it, only the ask changed = a seller lowered it) - the blink reads need this
+          let bothMove = 0, bidOnly = 0, askOnly = 0
+          for (let i = 1; i < quoted.length; i++) {
+            const db = quoted[i].bid !== quoted[i - 1].bid, da = quoted[i].ask !== quoted[i - 1].ask
+            if (db && da) bothMove++
+            else if (db) bidOnly++
+            else if (da) askOnly++
+          }
+          const moves = bothMove + bidOnly + askOnly
           const verdict = cov.length < 10 ? 'not enough overlapping minutes yet - wait for the tick buffer to fill' : (corr(cov.map((r) => r.vol), cov.map((r) => r.ticks)) ?? 0) >= 0.8 ? 'volume tracks the quote-change count closely: it is most likely a TICK COUNT' : (corr(cov.map((r) => r.vol), cov.map((r) => r.ticks)) ?? 0) >= 0.5 ? 'volume partly follows the quote-change count (our buffer drops same-price quotes, so a tick-count source can look like this)' : 'volume does NOT follow the quote count: it may be a different measure (real size or another feed)'
           return json(200, {
             ok: true, asset, minutes: rows.length, overlapMinutes: cov.length, verdict,
@@ -2349,6 +2358,7 @@ const httpServer = createServer(async (req, res) => {
             corrTicksVsRange: corr(rows.map((r) => r.ticks), rows.map((r) => r.range)),
             medianVolPerTick: ratios.length ? Math.round(ratios[Math.floor(ratios.length / 2)] * 100) / 100 : null,
             quotes: { sample: recent.length, withBidAsk: quoted.length, meanSpread: quoted.length ? spreadSum / quoted.length : null, shareAtMid: quoted.length ? Math.round((atMid / quoted.length) * 1000) / 1000 : null, shareAtAsk: quoted.length ? Math.round((atAsk / quoted.length) * 1000) / 1000 : null, shareAtBid: quoted.length ? Math.round((atBid / quoted.length) * 1000) / 1000 : null },
+            quoteMoves: { changes: moves, bothMove, bidOnly, askOnly, shareIndependent: moves ? Math.round(((bidOnly + askOnly) / moves) * 1000) / 1000 : null },
             rows: rows.slice(-30),
           })
         } catch (err) {
