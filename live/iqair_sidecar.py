@@ -725,6 +725,9 @@ MOOD_VALUE_IS = os.environ.get("MOOD_VALUE_IS", "call").lower()
 # instrument name, which can leave a flat 50%. We subscribe all of these, keep the raw message per (active_id, instrument) and prefer in this order
 # (MOOD_INSTRUMENT=<name> forces one; see /mood_raw to compare with the website).
 MOOD_INSTRUMENTS = ["binary-option", "turbo-option", "blitz-option", "digital-option"]
+# The forex / CFD / crypto chart has its own BUY/SELL bar (a different crowd from the binary HIGHER/LOWER one). The instrument names IQ uses for it are not confirmed, so several candidates are subscribed;
+# whichever answers shows up in /mood_raw and as "margin" in /mood. It never feeds the binary reading (_mood_pick) - ind.mood() is unchanged.
+MOOD_MARGIN_INSTRUMENTS = ["marginal-forex", "marginal-cfd", "marginal-crypto", "forex", "cfd", "crypto"]
 MOOD_INSTRUMENT = os.environ.get("MOOD_INSTRUMENT", "auto").lower()
 _mood_hist = {}     # normalized ticker -> [(ts_sec, call_share 0..1)]
 _mood_subbed = set()  # (id(client), active_id, instrument)
@@ -765,7 +768,7 @@ def _mood_subscribe(aid):
     cl = _client
     if cl is None:
         return
-    for ins in MOOD_INSTRUMENTS:
+    for ins in MOOD_INSTRUMENTS + MOOD_MARGIN_INSTRUMENTS:
         k = (id(cl), aid, ins)
         if k in _mood_subbed:
             continue
@@ -795,6 +798,23 @@ def _mood_pick(aid):
         if v > 1.0:
             v = v / 100.0
         return min(1.0, max(0.0, v)), ins
+    return None, None
+
+
+def _mood_margin(aid):
+    """(call share 0..100, instrument) of the forex / CFD / crypto BUY-SELL bar when IQ has pushed one for this active id, else (None, None). Display / MSL-future only: never mixed into the binary reading."""
+    with _mood_lock:
+        got = {ins: _mood_raw[(aid, ins)] for ins in MOOD_MARGIN_INSTRUMENTS if (aid, ins) in _mood_raw}
+    for ins in MOOD_MARGIN_INSTRUMENTS:
+        if ins in got:
+            try:
+                v = float(got[ins][0])
+            except Exception:  # noqa: BLE001
+                continue
+            if v <= 1.0:
+                v = v * 100.0
+            v = min(100.0, max(0.0, v))
+            return round(100.0 - v if MOOD_VALUE_IS == "put" else v, 2), ins
     return None, None
 
 
@@ -2104,8 +2124,8 @@ class Handler(BaseHTTPRequestHandler):
             _touch_watch(canon)
             _mood_subscribe(aid)
             with _mood_lock:
-                raw = {ins: {"value": _mood_raw[(aid, ins)][0], "ageSec": round(time.time() - _mood_raw[(aid, ins)][1], 1), "msg": _mood_raw[(aid, ins)][2]} for ins in MOOD_INSTRUMENTS if (aid, ins) in _mood_raw}
-            return self._send(_ok({"asset": asset, "activeId": aid, "raw": raw, "subscribed": [i for i in MOOD_INSTRUMENTS if (id(_client), aid, i) in _mood_subbed], "valueIs": MOOD_VALUE_IS, "forced": MOOD_INSTRUMENT}))
+                raw = {ins: {"value": _mood_raw[(aid, ins)][0], "ageSec": round(time.time() - _mood_raw[(aid, ins)][1], 1), "msg": _mood_raw[(aid, ins)][2]} for ins in MOOD_INSTRUMENTS + MOOD_MARGIN_INSTRUMENTS if (aid, ins) in _mood_raw}
+            return self._send(_ok({"asset": asset, "activeId": aid, "raw": raw, "subscribed": [i for i in MOOD_INSTRUMENTS + MOOD_MARGIN_INSTRUMENTS if (id(_client), aid, i) in _mood_subbed], "valueIs": MOOD_VALUE_IS, "forced": MOOD_INSTRUMENT}))
 
         if path == "/mood_batch":
             # many pairs in ONE call (the kernel's sweep): subscribes each pair once, returns its latest reading + a short history. Does not arm price streaming (cheap).
@@ -2142,6 +2162,7 @@ class Handler(BaseHTTPRequestHandler):
                 "history": [[round(ts, 1), round(x * 100, 2)] for ts, x in hist],
                 "valueIs": MOOD_VALUE_IS,
                 "instrument": _mood_pick(_mood_active_id(canon))[1] if _mood_active_id(canon) is not None else None,
+                "margin": (lambda m: {"buy": m[0], "sell": None if m[0] is None else round(100 - m[0], 2), "instrument": m[1]})(_mood_margin(_mood_active_id(canon)) if _mood_active_id(canon) is not None else (None, None)),
             }))
 
         if path == "/balance":

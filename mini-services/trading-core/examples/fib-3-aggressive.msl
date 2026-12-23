@@ -1,0 +1,102 @@
+# FIBONACCI CYCLE 3 - AGGRESSIVE: a fresh Fibonacci for every SHORT price cycle (ZigZag 2,1,1 -> a small reversal), trading the breakouts as well as the end.
+#   Per cycle (down-trend shown, mirror for up): leg 1->2, retracement candle touches the 50-88.6 zone, then:
+#     STAGE 1  the next candle closes bearish AND below the retracement candle's open, without yet touching Value Chart -6 or the inner regression band  -> PUT (with the trend)
+#     STAGE 2  the FIRST candle that closes below point 2 (the 100 level) but does NOT touch 127.2                                                                    -> PUT (with the trend)
+#     STAGE 3  a candle touches 161.8 with the Value Chart at -8 or beyond and reaches the outer (red) band                                               -> CALL (the reversal)
+#   You can switch each stage off. The original takes the trade 10 seconds before the candle closes; this script reads the closed candle and trades the next one.
+input zzK = 1 min 0.3 max 4 "ZigZag reversal in ATRs (1 = short-term cycles)"
+input retrMin = 0.5 min 0.2 max 0.9 "Smallest retracement that counts"
+input retrMax = 0.886 min 0.5 max 1 "Largest retracement that counts"
+input vcLevel = 8 min 4 max 12 "Value Chart extreme (stage 3)"
+input vcStop = 6 min 3 max 8 "Stage 1: the Value Chart must NOT have reached this level"
+input redN = 100 min 30 max 300 "Regression channel length (bars)"
+input redK = 2 min 1 max 4 "Outer (red) band width (sigma)"
+input innerK = 1 min 0.3 max 2 "Inner band width (sigma)"
+input useStage1 = 1 min 0 max 1 "Take the first breakout candle"
+input useStage2 = 1 min 0 max 1 "Take the close beyond point 2"
+input useStage3 = 1 min 0 max 1 "Take the 161.8 reversal"
+input expiryMin = 2 min 1 max 5 "Expiry (minutes)"
+# ---- shared: ZigZag points -> Fibonacci -> Value Chart (all closed bars) ----
+# ZigZag = the swing engine (sw.*): "reversal" is in ATRs. The LAST 3 confirmed points are used as: 1 = start of the trend leg, 2 = its end, R = the retracement high/low.
+# trend = -1 (down: point 1 high -> point 2 low) or +1 (up). The Fibonacci runs 1 -> 2; 100% = point 2, 127.2% and 161.8% are PROJECTIONS beyond point 2.
+let K = zzK
+let trend = 0
+let p1 = 0
+let p2 = 0
+let rv = 0
+if sw.count(K) >= 4
+  let t1 = sw.pivotType(1, K)
+  let t2 = sw.pivotType(2, K)
+  let t3 = sw.pivotType(3, K)
+  if t1 == 1 and t2 == -1 and t3 == 1
+    trend = -1
+    p1 = sw.pivot(3, K)
+    p2 = sw.pivot(2, K)
+    rv = sw.pivot(1, K)
+  end
+  if trend == 0 and t1 == -1 and t2 == 1 and t3 == -1
+    trend = 1
+    p1 = sw.pivot(3, K)
+    p2 = sw.pivot(2, K)
+    rv = sw.pivot(1, K)
+  end
+end
+let leg = abs(p1 - p2)
+let retr = 0
+if trend != 0 and leg > 0
+  retr = abs(rv - p2) / leg
+end
+let k0 = ohlc(-1)
+let k1 = ohlc(-2)
+# Value Chart (Helweg): floating axis = 5-bar mean of the bar midpoints, unit = 0.2 x the 5-bar mean range; bar high / low / close are measured in units
+let vAxis = 0
+let vRng = 0
+for j = 1 to 5
+  vAxis = vAxis + (px.high[-j] + px.low[-j]) / 2
+  vRng = vRng + (px.high[-j] - px.low[-j])
+end
+vAxis = vAxis / 5
+let vUnit = 0.2 * vRng / 5
+let vcH = 0
+let vcL = 0
+if vUnit > 0
+  vcH = (k0.h - vAxis) / vUnit
+  vcL = (k0.l - vAxis) / vUnit
+end
+# projections: lv(x) = the price at x x leg beyond point 1 in the trend direction (1.0 = point 2)
+let lv127 = p1 + trend * 1.272 * leg
+let lv162 = p1 + trend * 1.618 * leg
+let hit127 = trend == -1 and k0.l <= lv127 or trend == 1 and k0.h >= lv127
+let hit162 = trend == -1 and k0.l <= lv162 or trend == 1 and k0.h >= lv162
+let vcExt = trend == -1 and vcL <= -vcLevel or trend == 1 and vcH >= vcLevel
+let redUp = stat.regUpper(redN, redK)
+let redLo = stat.regLower(redN, redK)
+let inRed = k0.c <= redUp and k0.c >= redLo
+let retrOk = trend != 0 and retr >= retrMin and retr <= retrMax
+let strength = clamp((retr - retrMin) / max(retrMax - retrMin, 0.01), 0, 1)
+let inUp = stat.regUpper(redN, innerK)
+let inLo = stat.regLower(redN, innerK)
+let sc = trend
+# retracement candle = the bar before the last one: its extreme must have reached the zone
+let rExt = 0
+let kRet = 0
+if trend != 0 and leg > 0
+  rExt = if(trend == -1, (k1.h - p2) / leg, (p2 - k1.l) / leg)
+  kRet = if(rExt >= retrMin and rExt <= retrMax, 1, 0)
+end
+let withTrendCandle = trend == -1 and k0.c < k0.o and k0.c < k1.o or trend == 1 and k0.c > k0.o and k0.c > k1.o
+let noVc = trend == -1 and vcL > -vcStop or trend == 1 and vcH < vcStop
+let noInner = trend == -1 and k0.l > inLo or trend == 1 and k0.h < inUp
+let st1 = useStage1 == 1 and kRet == 1 and withTrendCandle and noVc and noInner
+let pastP2 = trend == -1 and k0.c < p2 or trend == 1 and k0.c > p2
+let wasPast = trend == -1 and k1.c < p2 or trend == 1 and k1.c > p2
+let st2 = useStage2 == 1 and trend != 0 and pastP2 and not wasPast and not hit127
+let outer = trend == -1 and k0.l <= redLo or trend == 1 and k0.h >= redUp
+let st3 = useStage3 == 1 and retrOk and hit162 and vcExt and outer
+# stage 3 wins (it is the exhaustion); stages 1 and 2 follow the trend
+call when st3 and trend == -1
+put when st3 and trend == 1
+call when not st3 and (st1 or st2) and trend == 1
+put when not st3 and (st1 or st2) and trend == -1
+confidence = if(st3, 72, if(st2, 62, 60))
+expiry = expiryMin

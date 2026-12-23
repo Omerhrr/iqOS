@@ -1,0 +1,121 @@
+# HEIKIN ASHI DIVERGENCE: price (on Heikin Ashi candles) makes a lower low / higher high, but an RSI measured on the Heikin Ashi close does NOT confirm it. The move is running out of momentum.
+#   Bullish: the newer HA pivot LOW is lower than the older one, while the HA-RSI at the newer pivot is HIGHER  -> CALL once the last HA candle is green.
+#   Bearish: the newer HA pivot HIGH is higher than the older one, while the HA-RSI at the newer pivot is LOWER -> PUT  once the last HA candle is red.
+#   Heikin Ashi smooths the swings, so the pivots are cleaner than on raw candles; a pivot needs `pivBars` HA candles on each side to be confirmed (so the signal is a few bars after the extreme).
+# Works on closed candles: backtests, replays, every trader. Closed bars only, so the trade opens on the NEXT candle.
+input pivBars = 2 min 1 max 6 "HA candles each side that confirm a pivot"
+input lookback = 60 min 20 max 200 "How many bars back to search for the two pivots"
+input rsiLen = 14 min 5 max 30 "RSI length (on the HA close)"
+input minGap = 4 min 2 max 30 "Least bars between the two pivots"
+input maxAge = 1 min 0 max 10 "The newer pivot may be at most this many bars older than the earliest confirmable one"
+input minRsiDiff = 2 min 0 max 20 "RSI must differ by at least this much between the pivots"
+input rsiZone = 50 min 30 max 70 "Bullish needs the newer pivot's RSI below this (bearish: above 100 minus this)"
+input needColor = 1 min 0 max 1 "1 = the last HA candle must have turned the right way"
+input expiryMin = 3 min 1 max 10 "Expiry (minutes)"
+
+let total = len(px.close)
+let n = if(total < lookback + rsiLen + 30, total, lookback + rsiLen + 30)
+let hO = []
+let hH = []
+let hL = []
+let hC = []
+for j = 0 to n - 1
+  let k = n - j
+  let o = px.open[-k]
+  let h = px.high[-k]
+  let l = px.low[-k]
+  let c = px.close[-k]
+  let c2 = (o + h + l + c) / 4
+  let o2 = (o + c) / 2
+  if j > 0
+    o2 = (hO[j - 1] + hC[j - 1]) / 2
+  end
+  hO.push(o2)
+  hC.push(c2)
+  hH.push(max(h, max(o2, c2)))
+  hL.push(min(l, min(o2, c2)))
+end
+# Wilder RSI of the HA close
+let rs = []
+let avgG = 0
+let avgL = 0
+for j = 0 to n - 1
+  let r = 50
+  if j > 0
+    let d = hC[j] - hC[j - 1]
+    let g = if(d > 0, d, 0)
+    let ls = if(d < 0, -d, 0)
+    if j <= rsiLen
+      avgG = avgG + g / rsiLen
+      avgL = avgL + ls / rsiLen
+    else
+      avgG = (avgG * (rsiLen - 1) + g) / rsiLen
+      avgL = (avgL * (rsiLen - 1) + ls) / rsiLen
+    end
+    if j >= rsiLen
+      if avgL == 0
+        r = 100
+      else
+        r = 100 - 100 / (1 + avgG / avgL)
+      end
+    end
+  end
+  rs.push(r)
+end
+# newest two pivot lows (a = newer, b = older) and pivot highs, scanning from the newest confirmable bar backwards
+let la = -1
+let lb = -1
+let ha = -1
+let hb = -1
+let first = n - 1 - pivBars
+let lowest = if(first - lookback > pivBars, first - lookback, pivBars)
+for i = lowest to first
+  let p = first - (i - lowest)
+  let isLo = true
+  let isHi = true
+  for q = 1 to pivBars
+    if hL[p - q] < hL[p] or hL[p + q] <= hL[p]
+      isLo = false
+    end
+    if hH[p - q] > hH[p] or hH[p + q] >= hH[p]
+      isHi = false
+    end
+  end
+  if isLo
+    if la < 0
+      la = p
+    end
+    if la >= 0 and lb < 0 and la - p >= minGap
+      lb = p
+    end
+  end
+  if isHi
+    if ha < 0
+      ha = p
+    end
+    if ha >= 0 and hb < 0 and ha - p >= minGap
+      hb = p
+    end
+  end
+end
+let fresh = n - 1 - pivBars - maxAge
+let lastGreen = hC[n - 1] > hO[n - 1]
+let lastRed = hC[n - 1] < hO[n - 1]
+let bull = false
+let bear = false
+let dRsi = 0
+if la >= 0 and lb >= 0 and la >= fresh
+  dRsi = rs[la] - rs[lb]
+  bull = hL[la] < hL[lb] and dRsi >= minRsiDiff and rs[la] <= rsiZone
+end
+if ha >= 0 and hb >= 0 and ha >= fresh
+  let dR2 = rs[hb] - rs[ha]
+  bear = hH[ha] > hH[hb] and dR2 >= minRsiDiff and rs[ha] >= 100 - rsiZone
+  if bear
+    dRsi = dR2
+  end
+end
+call when bull and (needColor == 0 or lastGreen)
+put when bear and (needColor == 0 or lastRed)
+confidence = clamp(58 + 1.5 * dRsi, 58, 90)
+expiry = expiryMin

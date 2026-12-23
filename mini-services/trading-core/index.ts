@@ -2305,6 +2305,57 @@ const httpServer = createServer(async (req, res) => {
         })
       }
 
+      // Volume / quote probe: what IQ's candle `volume` actually is, and whether the live quotes carry a usable bid/ask. Per 1m candle it sets the candle volume against the number of quote
+      // changes our tick buffer holds for that minute (correlation + ratio), against the candle's range, and reports bid/ask coverage, the mean spread and how often price sits at the mid.
+      // Run it on a live pair a few minutes after the buffer filled:  GET /vol_probe?asset=EURUSD&minutes=60
+      if (path === '/vol_probe') {
+        try {
+          const fp = kernel.context().use<OtcFootprintService>('otcFootprint')
+          const asset = String(q.get('asset') ?? market.activeAsset)
+          const minutes = Math.max(10, Math.min(240, Number(q.get('minutes') ?? 60)))
+          const candles = market.getCandlesDeep(asset, '1m' as Timeframe, minutes + 2, true).slice(-minutes - 1, -1)
+          const ticks = fp.historyFor(asset)
+          const rows: { t: number; vol: number; ticks: number; quoted: number; range: number }[] = []
+          for (const c of candles) {
+            const a = c.time * 1000, e = a + 60_000
+            let n = 0, qn = 0
+            for (const t of ticks) { if (t.ts >= a && t.ts < e) { n++; if (Number.isFinite((t as { bid?: number }).bid)) qn++ } }
+            rows.push({ t: c.time, vol: Number(c.volume ?? 0), ticks: n, quoted: qn, range: c.high - c.low })
+          }
+          const corr = (xs: number[], ys: number[]): number | null => {
+            const n = xs.length; if (n < 5) return null
+            const mx = xs.reduce((s, v) => s + v, 0) / n, my = ys.reduce((s, v) => s + v, 0) / n
+            let sxy = 0, sxx = 0, syy = 0
+            for (let i = 0; i < n; i++) { sxy += (xs[i] - mx) * (ys[i] - my); sxx += (xs[i] - mx) ** 2; syy += (ys[i] - my) ** 2 }
+            return sxx > 0 && syy > 0 ? Math.round((sxy / Math.sqrt(sxx * syy)) * 1000) / 1000 : null
+          }
+          const cov = rows.filter((r) => r.ticks > 0)
+          const ratios = cov.filter((r) => r.vol > 0).map((r) => r.vol / r.ticks).sort((a, b) => a - b)
+          const recent = ticks.slice(-3000)
+          const quoted = recent.filter((t) => Number.isFinite((t as { bid?: number }).bid) && Number.isFinite((t as { ask?: number }).ask)) as { price: number; bid: number; ask: number }[]
+          let atMid = 0, atAsk = 0, atBid = 0, spreadSum = 0
+          for (const t of quoted) {
+            const sp = t.ask - t.bid; spreadSum += sp
+            const pos = sp > 0 ? (t.price - t.bid) / sp : 0.5
+            if (Math.abs(pos - 0.5) <= 0.05) atMid++
+            else if (pos >= 0.75) atAsk++
+            else if (pos <= 0.25) atBid++
+          }
+          const verdict = cov.length < 10 ? 'not enough overlapping minutes yet - wait for the tick buffer to fill' : (corr(cov.map((r) => r.vol), cov.map((r) => r.ticks)) ?? 0) >= 0.8 ? 'volume tracks the quote-change count closely: it is most likely a TICK COUNT' : (corr(cov.map((r) => r.vol), cov.map((r) => r.ticks)) ?? 0) >= 0.5 ? 'volume partly follows the quote-change count (our buffer drops same-price quotes, so a tick-count source can look like this)' : 'volume does NOT follow the quote count: it may be a different measure (real size or another feed)'
+          return json(200, {
+            ok: true, asset, minutes: rows.length, overlapMinutes: cov.length, verdict,
+            corrVolumeVsTicks: corr(cov.map((r) => r.vol), cov.map((r) => r.ticks)),
+            corrVolumeVsRange: corr(rows.map((r) => r.vol), rows.map((r) => r.range)),
+            corrTicksVsRange: corr(rows.map((r) => r.ticks), rows.map((r) => r.range)),
+            medianVolPerTick: ratios.length ? Math.round(ratios[Math.floor(ratios.length / 2)] * 100) / 100 : null,
+            quotes: { sample: recent.length, withBidAsk: quoted.length, meanSpread: quoted.length ? spreadSum / quoted.length : null, shareAtMid: quoted.length ? Math.round((atMid / quoted.length) * 1000) / 1000 : null, shareAtAsk: quoted.length ? Math.round((atAsk / quoted.length) * 1000) / 1000 : null, shareAtBid: quoted.length ? Math.round((atBid / quoted.length) * 1000) / 1000 : null },
+            rows: rows.slice(-30),
+          })
+        } catch (err) {
+          return json(500, { ok: false, error: String(err instanceof Error ? err.message : err) })
+        }
+      }
+
       // OTC Micro-Tick Velocity Footprint: per-minute price-row matrix of
       // up/down tick speeds, velocity delta, speed ratio, POC cluster
       // stagnation and the divergence/exhaustion reads. GET for the chart,
