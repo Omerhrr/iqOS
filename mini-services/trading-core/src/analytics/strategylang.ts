@@ -7121,6 +7121,17 @@ export function setBuiltinIndicatorResolver(fn: BuiltinIndicatorResolver | undef
 export type MoodResolver = (asset: string | undefined, s: MslSeriesCtx) => { call: number[]; put: number[]; ageSec: number; samples: number } | undefined
 let moodResolver: MoodResolver | undefined
 export function setMoodResolver(fn: MoodResolver | undefined): void { moodResolver = fn }
+/** `ind.moodFx(["ASSET"])`: the forex / CFD / crypto BUY-SELL bar (IQ's marginal-forex crowd, a 2-hour window) - a different crowd from the binary HIGHER/LOWER one that ind.mood() reads. Same fields: .buy .sell .bias, plus .call / .put as aliases of buy / sell so a crowd script can swap one for the other. */
+let moodFxResolver: MoodResolver | undefined
+export function setMoodFxResolver(fn: MoodResolver | undefined): void { moodFxResolver = fn }
+function moodFxCall(args: MslValue[], s: MslSeriesCtx): MslValue {
+  if (args.length && typeof args[0] !== 'string') throw new MslRuntimeError('ind.moodFx("ASSET") takes an optional quoted asset name; leave it out for the pair the script runs on')
+  if (!moodFxResolver) throw new MslRuntimeError('ind.moodFx() is not available in this context (the sentiment feed is not loaded)')
+  const r = moodFxResolver(args[0] as string | undefined, s)
+  if (!r) throw new MslRuntimeError('ind.moodFx(): no forex BUY/SELL sentiment recorded for this pair yet (IQ publishes it for its forex / CFD pairs; the sidecar must be live, give it ~10 seconds)')
+  const bias = r.call.map((c, i) => c - r.put[i])
+  return bundleValue({ buy: seriesValue(r.call), sell: seriesValue(r.put), call: seriesValue(r.call), put: seriesValue(r.put), bias: seriesValue(bias), age: r.ageSec, n: r.samples })
+}
 function moodCall(args: MslValue[], s: MslSeriesCtx): MslValue {
   if (args.length && typeof args[0] !== 'string') throw new MslRuntimeError('ind.mood("ASSET") takes an optional quoted asset name; leave it out for the pair the script runs on')
   if (!moodResolver) throw new MslRuntimeError('ind.mood() is not available in this context (the sentiment feed is not loaded)')
@@ -7203,6 +7214,8 @@ function indicatorCall(name: string, args: MslValue[], s: MslSeriesCtx): MslValu
       return chartCall(args, s)
     case 'mood':
       return moodCall(args, s)
+    case 'moodFx':
+      return moodFxCall(args, s)
     case 'drawing':
     case 'drawn':
       return drawingCall(name, args, s)
@@ -7384,7 +7397,7 @@ function evalExpr(e: Expr, env: Record<string, MslValue>, ctx: EvalEnv): MslValu
         // trading the 1m. Every ind.* param is otherwise numeric, so a
         // trailing string argument is unambiguous.
         // ind.ma("type", len[, v][, "tf"]): the FIRST string is the MA type, so only a string in position 3+ is a timeframe
-        const tf = args.length && typeof args[args.length - 1] === 'string' && (e.name === 'pmax' || e.name === 'lux' || e.name === 'hull' || e.name === 'builtin' || e.name === 'chart' || e.name === 'mood' || e.name === 'drawing' || e.name === 'drawn' || e.name === 'maon' ? /^\d+[smhd]$/.test(String(args[args.length - 1])) : e.name !== 'ma' || args.length >= 3) ? (args.pop() as string) : undefined
+        const tf = args.length && typeof args[args.length - 1] === 'string' && (e.name === 'pmax' || e.name === 'lux' || e.name === 'hull' || e.name === 'builtin' || e.name === 'chart' || e.name === 'mood' || e.name === 'moodFx' || e.name === 'drawing' || e.name === 'drawn' || e.name === 'maon' ? /^\d+[smhd]$/.test(String(args[args.length - 1])) : e.name !== 'ma' || args.length >= 3) ? (args.pop() as string) : undefined
         return indicatorCall(e.name, args, requireSeries(ctx, tf))
       }
       // `tick.delta(5)` etc - same namespace-marker special case as "ind",

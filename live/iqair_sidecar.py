@@ -785,7 +785,8 @@ def _mood_subscribe(aid):
 def _mood_pick(aid):
     """(value 0..1, instrument) preferred reading for an active id, or (None, None)."""
     with _mood_lock:
-        got = {ins: _mood_raw[(aid, ins)] for ins in MOOD_INSTRUMENTS if (aid, ins) in _mood_raw}
+        # IQ marks a reading "is_valid": false when it has no crowd data for that pair / instrument and sends a flat 0.5: that is NOT a real 50/50, so it is skipped (no reading at all)
+        got = {ins: _mood_raw[(aid, ins)] for ins in MOOD_INSTRUMENTS if (aid, ins) in _mood_raw and not (isinstance(_mood_raw[(aid, ins)][2], dict) and _mood_raw[(aid, ins)][2].get("is_valid") is False)}
     if MOOD_INSTRUMENT != "auto" and MOOD_INSTRUMENT in got:
         order = [MOOD_INSTRUMENT]
     else:
@@ -804,7 +805,7 @@ def _mood_pick(aid):
 def _mood_margin(aid):
     """(call share 0..100, instrument) of the forex / CFD / crypto BUY-SELL bar when IQ has pushed one for this active id, else (None, None). Display / MSL-future only: never mixed into the binary reading."""
     with _mood_lock:
-        got = {ins: _mood_raw[(aid, ins)] for ins in MOOD_MARGIN_INSTRUMENTS if (aid, ins) in _mood_raw}
+        got = {ins: _mood_raw[(aid, ins)] for ins in MOOD_MARGIN_INSTRUMENTS if (aid, ins) in _mood_raw and not (isinstance(_mood_raw[(aid, ins)][2], dict) and _mood_raw[(aid, ins)][2].get("is_valid") is False)}
     for ins in MOOD_MARGIN_INSTRUMENTS:
         if ins in got:
             try:
@@ -2139,7 +2140,9 @@ class Handler(BaseHTTPRequestHandler):
                     hist = list(_mood_hist.get(_norm_key(canon), []))[-20:]
                 if v is None and hist:
                     v = hist[-1][1]
-                out[asset] = {"call": None if v is None else round(v * 100, 2), "ts": hist[-1][0] if hist else None, "history": [[round(ts, 1), round(x * 100, 2)] for ts, x in hist]}
+                _aid = _mood_active_id(canon)
+                _fx = _mood_margin(_aid)[0] if _aid is not None else None
+                out[asset] = {"call": None if v is None else round(v * 100, 2), "margin": _fx, "ts": hist[-1][0] if hist else None, "history": [[round(ts, 1), round(x * 100, 2)] for ts, x in hist]}
             return self._send(_ok({"moods": out, "valueIs": MOOD_VALUE_IS}))
 
         if path == "/mood":

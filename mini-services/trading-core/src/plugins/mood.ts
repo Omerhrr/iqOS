@@ -4,7 +4,7 @@
 import { mkdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import type { KernelContext, Plugin } from '../kernel'
-import { setMoodResolver, type MslSeriesCtx } from '../analytics/strategylang'
+import { setMoodResolver, setMoodFxResolver, type MslSeriesCtx } from '../analytics/strategylang'
 import { activeFullCandles } from '../analytics/mslindicator'
 
 const SWEEP_MS = 10_000
@@ -32,6 +32,8 @@ export function moodSeries(hist: MoodPoint[], times: number[], barSec: number): 
 export class MoodService {
   private ctx!: KernelContext
   private hist = new Map<string, MoodPoint[]>()
+  /** the forex / CFD BUY-SELL bar (IQ's marginal-forex crowd): same shape, kept apart from the binary one so ind.mood() never changes */
+  private fxHist = new Map<string, MoodPoint[]>()
   private watch = new Map<string, number>()
   private timer: ReturnType<typeof setInterval> | null = null
   private saveTimer: ReturnType<typeof setInterval> | null = null
@@ -39,6 +41,7 @@ export class MoodService {
   private lastPull = new Map<string, number>()
   private serCache = new Map<string, { call: number[]; put: number[] }>()
   private path = join(process.cwd(), 'data', 'mood_history.json')
+  private fxPath = join(process.cwd(), 'data', 'mood_fx_history.json')
   private market!: { mode: string; liveUrl: string; activeAsset: string }
 
   async start(ctx: KernelContext): Promise<void> {
@@ -48,7 +51,12 @@ export class MoodService {
       const raw = JSON.parse(readFileSync(this.path, 'utf8')) as Record<string, MoodPoint[]>
       for (const [a, h] of Object.entries(raw)) if (Array.isArray(h)) this.hist.set(a, h.filter((x) => x && Number.isFinite(x.t) && Number.isFinite(x.call)).slice(-HIST_MAX))
     } catch { /* first run */ }
+    try {
+      const raw = JSON.parse(readFileSync(this.fxPath, 'utf8')) as Record<string, MoodPoint[]>
+      for (const [a, h] of Object.entries(raw)) if (Array.isArray(h)) this.fxHist.set(a, h.filter((x) => x && Number.isFinite(x.t) && Number.isFinite(x.call)).slice(-HIST_MAX))
+    } catch { /* first run */ }
     setMoodResolver((asset, s) => this.resolve(asset, s))
+    setMoodFxResolver((asset, s) => this.resolve(asset, s, true))
     this.timer = setInterval(() => void this.sweep(), SWEEP_MS)
     this.saveTimer = setInterval(() => this.save(), SAVE_MS)
     ;(this.timer as { unref?: () => void }).unref?.()
@@ -67,6 +75,7 @@ export class MoodService {
     try {
       mkdirSync(join(process.cwd(), 'data'), { recursive: true })
       writeFileSync(this.path, JSON.stringify(Object.fromEntries(this.hist)))
+      writeFileSync(this.fxPath, JSON.stringify(Object.fromEntries(this.fxHist)))
       this.dirty = false
     } catch { /* never break the kernel */ }
   }
@@ -74,14 +83,15 @@ export class MoodService {
   /** keep this pair sampled for the next 10 minutes (scripts / the chart ask for it) */
   ensure(asset: string): void { if (asset) this.watch.set(asset.toUpperCase(), Date.now() + WATCH_MS) }
 
-  history(asset: string): MoodPoint[] { return this.hist.get(asset.toUpperCase()) ?? [] }
+  history(asset: string, fx = false): MoodPoint[] { return (fx ? this.fxHist : this.hist).get(asset.toUpperCase()) ?? [] }
 
   latest(asset: string): MoodPoint | undefined { const h = this.history(asset); return h[h.length - 1] }
 
-  private record(asset: string, call: number, t: number): void {
+  private record(asset: string, call: number, t: number, fx = false): void {
     const key = asset.toUpperCase()
-    let h = this.hist.get(key)
-    if (!h) { h = []; this.hist.set(key, h) }
+    const map = fx ? this.fxHist : this.hist
+    let h = map.get(key)
+    if (!h) { h = []; map.set(key, h) }
     const last = h[h.length - 1]
     if (last && last.call === call && t - last.t < MIN_GAP_S) return
     if (last && t - last.t < 2) return
@@ -124,10 +134,11 @@ export class MoodService {
     try {
       const res = await fetch(`${this.market.liveUrl.replace(/\/$/, '')}/mood_batch?assets=${encodeURIComponent(list.join(','))}`, { signal: AbortSignal.timeout(6_000) })
       if (!res.ok) return false
-      const d = (await res.json()) as { ok?: boolean; data?: { moods?: Record<string, { call?: number | null; ts?: number | null; history?: [number, number][] }> }; moods?: Record<string, { call?: number | null; ts?: number | null; history?: [number, number][] }> }
+      const d = (await res.json()) as { ok?: boolean; data?: { moods?: Record<string, { margin?: number | null; call?: number | null; ts?: number | null; history?: [number, number][] }> }; moods?: Record<string, { call?: number | null; ts?: number | null; history?: [number, number][] }> }
       const moods = d?.data?.moods ?? d?.moods
       if (!moods) return false
       for (const [asset, m] of Object.entries(moods)) {
+        if (m.margin != null && Number.isFinite(m.margin)) this.record(asset, m.margin, Date.now() / 1000, true)
         for (const [t, v] of m.history ?? []) if (Number.isFinite(t) && Number.isFinite(v)) this.record(asset, v, t)
         if (m.call != null && Number.isFinite(m.call)) this.record(asset, m.call, m.ts ?? Date.now() / 1000)
       }
@@ -135,19 +146,19 @@ export class MoodService {
     } catch { return false }
   }
 
-  private resolve(asset: string | undefined, s: MslSeriesCtx): { call: number[]; put: number[]; ageSec: number; samples: number } | undefined {
+  private resolve(asset: string | undefined, s: MslSeriesCtx, fx = false): { call: number[]; put: number[]; ageSec: number; samples: number } | undefined {
     const a = (asset ?? s.asset ?? '').toUpperCase()
     if (!a || !s.time) return undefined
     this.ensure(a)
-    if (this.market.mode === 'live' && !this.history(a).length && Date.now() - (this.lastPull.get(a) ?? 0) > 4000) { this.lastPull.set(a, Date.now()); void this.pull(a) }
-    const h = this.history(a)
+    if (this.market.mode === 'live' && !this.history(a, fx).length && Date.now() - (this.lastPull.get(a) ?? 0) > 4000) { this.lastPull.set(a, Date.now()); void (fx ? this.pullBatch([a]) : this.pull(a)) }
+    const h = this.history(a, fx)
     if (!h.length) return undefined
     const L = s.time.length
     const barSec = L > 1 ? s.time[1] - s.time[0] : 60
     // a script is evaluated bar by bar over growing prefixes: compute the series ONCE over the whole run and hand each bar its prefix (O(n), not O(n^2))
     const full = activeFullCandles()
     const times = full && full.length >= L && full[L - 1].time === s.time[L - 1] ? full.map((c) => c.time) : s.time
-    const key = `${a}|${h.length}|${h[h.length - 1].t}|${times.length}|${times[times.length - 1]}|${barSec}`
+    const key = `${fx ? 'fx|' : ''}${a}|${h.length}|${h[h.length - 1].t}|${times.length}|${times[times.length - 1]}|${barSec}`
     let ser = this.serCache.get(key)
     if (!ser) { ser = moodSeries(h, times, barSec); this.serCache.set(key, ser); if (this.serCache.size > 8) this.serCache.delete(this.serCache.keys().next().value as string) }
     const call = ser.call.slice(0, L), put = ser.put.slice(0, L)

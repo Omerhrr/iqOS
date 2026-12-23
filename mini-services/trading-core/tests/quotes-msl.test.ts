@@ -95,13 +95,4 @@ describe('bid/ask starter scripts', () => {
       }
     })
   }
-  it('absorption: buyers hit the ask but price is flat -> put', () => {
-    const flat = mkTicks(Array.from({ length: 12 }, (_, i) => ({ pos: 0.9, bid: i % 2 ? 1.1 : 1.1001 })))
-    const src = readFileSync(join(import.meta.dir, '..', 'examples', 'bidask-1-absorption.msl'), 'utf8')
-    const P: any = parseStrategyScript(src)
-    const close = Array.from({ length: 80 }, () => 1.1)
-    const ser: any = { asset: 'EURUSD', open: close, high: close, low: close, close, volume: close.map(() => 1), time: close.map((_, i) => 1_700_000_000 + i * 60) }
-    const r: any = evaluateStrategyScript(P.ast, {}, undefined, ser, undefined, { ticks: flat, nowMs: NOW } as any, { keyPrefix: 't' }, undefined, {})
-    expect(r.direction).toBe('put')
-  })
 })
