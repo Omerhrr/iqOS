@@ -1,19 +1,22 @@
-# BID/ASK 6 - PRINT/BLINK DIVERGENCE: prints hit the ask but the buyer is NOT raising the bid (pushing without commitment = weak) -> fade it. Same mirrored for sellers.
-# When print side AND blink agree it is strength, not divergence: bidask-pressure.msl trades that case.
-# LIVE ONLY (Omni / Meta / Auto Trader): needs IQ bid/ask quotes. Check tick.quotesOk(10) == 1 on the pair first. Demo account first.
-input windowSec = 10 min 3 max 60 "Look-back seconds"
-input zone = 0.25 min 0.05 max 0.45 "Share of the spread counted as at the ask / bid"
-input minPrints = 6 min 2 max 100 "Ask+bid prints needed"
-input minPush = 0.4 min 0.1 max 1 "How one-sided the prints must be"
+# BID/ASK 6 - EXHAUSTION: one side chased steadily over the long window, but the tick rate has now dried up. The push has no fuel left: fade it.
+# LIVE ONLY (Omni / Meta / Auto Trader): needs IQ bid/ask quotes, so no backtest. Check tick.quotesOk(10) == 1 first. Demo first: the thresholds are starting guesses.
+# IQ's price is the exact mid, so each tick is read by WHICH SIDE of the quote carried it:
+#   up: bid rose more = bought, ask rose more = offers pulled.   down: ask fell more = sold, bid fell more = bids pulled.   tick.chase(sec) = (bought - sold) / (bought + sold), -1..+1
+input longSec = 30 min 10 max 120 "Window that shows the push"
+input shortSec = 6 min 2 max 30 "Recent window for the tick rate"
+input minPush = 0.5 min 0.2 max 1 "How one-sided the chasing must be"
+input minTicks = 6 min 2 max 60 "Bought + sold ticks needed in the long window"
+input fade = 0.5 min 0.1 max 0.9 "Recent tick rate at or below this x the long-window rate = dried up"
 input maxSpreadRatio = 1.5 min 1 max 5 "Stand aside above this spread ratio"
 input expiryMin = 1 min 1 max 5 "Expiry (minutes)"
 
-let ok = tick.quotesOk(windowSec) == 1 and tick.spreadRatio(windowSec) <= maxSpreadRatio
-let n = tick.askPrints(windowSec, zone) + tick.bidPrints(windowSec, zone)
-let agg = tick.aggression(windowSec, zone)
-let blink = tick.blink(windowSec)
-# bought prints but sellers are the ones moving first -> PUT ; sold prints but buyers moving first -> CALL
-put when ok and n >= minPrints and agg >= minPush and blink < 0
-call when ok and n >= minPrints and agg <= -minPush and blink > 0
-confidence = clamp(55 + 25 * abs(agg - blink) / 2, 0, 85)
+let ok = tick.quotesOk(longSec) == 1 and tick.spreadRatio(longSec) <= maxSpreadRatio
+let n = tick.bought(longSec) + tick.sold(longSec)
+let side = tick.chase(longSec)
+# plain ticks per second of the clock: a silent feed counts as dried up
+let longRate = tick.count(longSec) / longSec
+let dried = longRate > 0 and tick.count(shortSec) / shortSec <= fade * longRate
+put when ok and dried and n >= minTicks and side >= minPush
+call when ok and dried and n >= minTicks and side <= -minPush
+confidence = clamp(55 + 25 * abs(side), 0, 85)
 expiry = expiryMin

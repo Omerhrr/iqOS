@@ -1,37 +1,18 @@
-# WHO IS PUSHING THE PRICE? - bid / ask pressure on IQ's live quotes (Omni Trader or Meta Trader; live only, no backtest: candles have no bid/ask).
-#   Every IQ quote carries a bid (what buyers offer) and an ask (what sellers want). Where a print sits INSIDE that spread says who gave way:
-#     near the ASK  -> the buyer chased the seller's price: the print was BOUGHT (buyer aggressive)
-#     near the BID  -> the seller gave way to the buyer's price: the print was SOLD (seller aggressive)
-#     in the middle -> a fair-price exchange, nobody is pushing: ignored
-#   tick.aggression(sec, zone) = (ask-side prints - bid-side prints) / (both), -1..+1.   zone 0.25 = the top / bottom quarter of the spread.
-#   BLINK: a bid that RISES = the buyer blinked, an ask that FALLS = the seller blinked. tick.blink(sec) = (buyer blinks - seller blinks) / (both), -1..+1.
-#   If the broker prices every tick at the exact mid there are no ask-side / bid-side prints: the script then trades on BLINK alone (see `side`).
-#   A spread that suddenly widens (tick.spreadRatio) means market makers are stepping back: no trade while it is wider than maxSpreadRatio x its window average.
-# Check the feed first: GET /tick_quotes?asset=EURUSD on the kernel shows the latest bid / ask and what the reads say right now.
-
+# WHO IS PUSHING THE PRICE? - trade with the side that is chasing.
+# LIVE ONLY (Omni / Meta / Auto Trader): needs IQ bid/ask quotes, so no backtest. Check tick.quotesOk(10) == 1 first. Demo first: the thresholds are starting guesses.
+# IQ's price is the exact mid, so each tick is read by WHICH SIDE of the quote carried it:
+#   up: bid rose more = bought, ask rose more = offers pulled.   down: ask fell more = sold, bid fell more = bids pulled.   tick.chase(sec) = (bought - sold) / (bought + sold), -1..+1
 input windowSec = 10 min 3 max 60 "Look-back in seconds"
-input zone = 0.25 min 0.05 max 0.45 "Share of the spread that counts as 'at the ask' / 'at the bid'"
-input minTicks = 6 min 2 max 100 "Quoted ticks needed in the window"
-input minSide = 0.4 min 0.1 max 1 "How lopsided the push must be (0.4 = 70% one way)"
-input needBlink = 1 min 0 max 1 "1 = the blink side must agree with the print side"
+input minTicks = 6 min 2 max 100 "Bought + sold ticks needed in the window"
+input minSide = 0.4 min 0.1 max 1 "How lopsided the chasing must be (0.4 = 70% one way)"
 input maxSpreadRatio = 1.5 min 1 max 5 "Stand aside while the spread is wider than this x its average"
 input expiryMin = 1 min 1 max 5 "Expiry (minutes)"
 
-let ok = tick.quotesOk(windowSec) == 1
-let askN = tick.askPrints(windowSec, zone)
-let bidN = tick.bidPrints(windowSec, zone)
-let n = askN + bidN + tick.midPrints(windowSec, zone)
-let agg = tick.aggression(windowSec, zone)
-let blink = tick.blink(windowSec)
-let printsOk = askN + bidN > 0
-let side = if(printsOk, agg, blink)
-let calm = tick.spreadRatio(windowSec) <= maxSpreadRatio
-let agrees = needBlink == 0 or not printsOk or (agg > 0 and blink > 0) or (agg < 0 and blink < 0)
-
-let buy = ok and n >= minTicks and calm and agrees and side >= minSide
-let sell = ok and n >= minTicks and calm and agrees and side <= -minSide
-
-call when buy
-put when sell
-confidence = clamp(55 + 40 * abs(side), 0, 95)
+let ok = tick.quotesOk(windowSec) == 1 and tick.spreadRatio(windowSec) <= maxSpreadRatio
+let n = tick.bought(windowSec) + tick.sold(windowSec)
+let side = tick.chase(windowSec)
+let move = tick.move(windowSec)
+call when ok and n >= minTicks and side >= minSide and move > 0
+put when ok and n >= minTicks and side <= -minSide and move < 0
+confidence = clamp(55 + 35 * abs(side), 0, 90)
 expiry = expiryMin

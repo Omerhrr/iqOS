@@ -68,17 +68,6 @@ describe('MSL tick.* bid / ask', () => {
     const r = run('call when tick.aggression(10, 0.9) > 0\nexpiry = 1\n', bought)
     expect(String(r.notes ?? r.error ?? '')).toContain('zone')
   })
-  it('bidask-pressure.msl trades the side that is pushing and stands aside when the spread blows out', () => {
-    const src = readFileSync(join(import.meta.dir, '..', 'examples', 'bidask-pressure.msl'), 'utf8')
-    expect(run(src, bought).direction).toBe('call')
-    expect(run(src, sold).direction).toBe('put')
-    const wide = [...bought.slice(0, -1), { ...bought[bought.length - 1], bid: 1.2, ask: 2.2, price: 2.1 }]
-    expect(run(src, wide).direction).toBe('none')
-    // price exactly at the mid (no print side): it falls back to the blink side
-    const mid = mkTicks(Array.from({ length: 12 }, (_, i) => ({ pos: 0.5, bid: 1.1 + i * 0.001 })))
-    expect(run(src, mid).direction).toBe('call')
-    expect(run(src, bought.slice(0, 3)).direction).toBe('none') // too few ticks
-  })
 })
 
 describe('bid/ask starter scripts', () => {

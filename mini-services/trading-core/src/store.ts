@@ -180,6 +180,10 @@ export class Store {
         asset TEXT NOT NULL,
         ts INTEGER NOT NULL,
         price REAL NOT NULL,
+        bid REAL,
+        ask REAL,
+        qb REAL,
+        qa REAL,
         PRIMARY KEY (asset, ts)
       );
     `)
@@ -187,6 +191,10 @@ export class Store {
     // CREATE TABLE IF NOT EXISTS is a no-op on an existing table, so the
     // account source column must be added explicitly (guarded - it throws
     // when the column is already there).
+    // broker quote behind each archived tick (bid / ask when it printed, qb / qa = the last quote at that same price)
+    for (const col of ['bid', 'ask', 'qb', 'qa']) {
+      try { this.db.run(`ALTER TABLE ticks_archive ADD COLUMN ${col} REAL`) } catch { /* already there */ }
+    }
     try {
       this.db.run(`ALTER TABLE account ADD COLUMN source TEXT NOT NULL DEFAULT 'paper'`)
     } catch {
@@ -1529,28 +1537,28 @@ export class Store {
   /** Batched UPSERT of raw (asset, ts, price) ticks. Rows may overlap
    * existing keys - PK (asset, ts) dedupes, same convention as
    * saveCandles(). */
-  saveTicks(rows: { asset: string; ts: number; price: number }[]): void {
+  saveTicks(rows: { asset: string; ts: number; price: number; bid?: number; ask?: number; qb?: number; qa?: number }[]): void {
     if (!rows.length) return
     const stmt = this.db.prepare(
-      'INSERT INTO ticks_archive (asset, ts, price) VALUES (?, ?, ?) ON CONFLICT(asset, ts) DO UPDATE SET price = excluded.price'
+      'INSERT INTO ticks_archive (asset, ts, price, bid, ask, qb, qa) VALUES (?, ?, ?, ?, ?, ?, ?) ON CONFLICT(asset, ts) DO UPDATE SET price = excluded.price, bid = excluded.bid, ask = excluded.ask, qb = excluded.qb, qa = excluded.qa'
     )
     const tx = this.db.transaction((batch: typeof rows) => {
-      for (const r of batch) stmt.run(r.asset, r.ts, r.price)
+      for (const r of batch) stmt.run(r.asset, r.ts, r.price, r.bid ?? null, r.ask ?? null, r.qb ?? null, r.qa ?? null)
     })
     for (let i = 0; i < rows.length; i += 500) tx(rows.slice(i, i + 500))
   }
 
   /** Archived ticks for one asset, ascending by ts (ms epoch). `sinceTs`
    * (ms) is optional - omit for the newest `limit` ticks. */
-  getTicksArchive(asset: string, limit: number, sinceTs?: number): { ts: number; price: number }[] {
+  getTicksArchive(asset: string, limit: number, sinceTs?: number): { ts: number; price: number; bid?: number | null; ask?: number | null; qb?: number | null; qa?: number | null }[] {
     const cap = Math.max(1, Math.min(limit, 50_000))
     const rows =
       sinceTs === undefined
         ? (this.db
-            .query('SELECT ts, price FROM ticks_archive WHERE asset = ? ORDER BY ts DESC LIMIT ?')
+            .query('SELECT ts, price, bid, ask, qb, qa FROM ticks_archive WHERE asset = ? ORDER BY ts DESC LIMIT ?')
             .all(asset, cap) as { ts: number; price: number }[])
         : (this.db
-            .query('SELECT ts, price FROM ticks_archive WHERE asset = ? AND ts >= ? ORDER BY ts ASC LIMIT ?')
+            .query('SELECT ts, price, bid, ask, qb, qa FROM ticks_archive WHERE asset = ? AND ts >= ? ORDER BY ts ASC LIMIT ?')
             .all(asset, sinceTs, cap) as { ts: number; price: number }[])
     return sinceTs === undefined ? rows.reverse() : rows
   }

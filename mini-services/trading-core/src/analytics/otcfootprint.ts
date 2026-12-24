@@ -28,6 +28,9 @@ export interface TickPoint {
   /** the broker's quote at this tick (LIVE IQ pairs only; absent for archived / sim / sampled ticks) - read by MSL tick.bid() / tick.ask() / tick.aggression() ... */
   bid?: number
   ask?: number
+  /** the LAST quote seen at this same price, when it changed after the tick printed (a symmetric spread change keeps the mid): the next tick's move is measured from here */
+  qb?: number
+  qa?: number
 }
 
 // ---------- tick provider (kernel plugin registers itself here) ----------

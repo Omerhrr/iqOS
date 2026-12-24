@@ -10,7 +10,7 @@
 //                bid up vs ask down, counted quote to quote. More buyer blinks = the buyers are in a hurry, more seller blinks = the sellers are conceding.
 //
 // If the broker's price is always the exact mid, every print reads 0.5 (no print side): the quotes and BLINK reads still work. quotesOk() says whether a window has bid/ask at all.
-export interface QuoteTick { ts: number; price: number; bid?: number; ask?: number }
+export interface QuoteTick { ts: number; price: number; bid?: number; ask?: number; qb?: number; qa?: number }
 
 const has = (t: QuoteTick): t is QuoteTick & { bid: number; ask: number } =>
   Number.isFinite(t.bid) && Number.isFinite(t.ask) && (t.ask as number) >= (t.bid as number) && (t.bid as number) > 0
@@ -21,6 +21,11 @@ export const QUOTE_METHODS: ReadonlySet<string> = new Set([
   'buyerBlinks', 'sellerBlinks', 'blink',
 ])
 
+/** the tick with its LATEST quote as bid / ask */
+function latestQuote(t: QuoteTick & { bid: number; ask: number }): QuoteTick & { bid: number; ask: number } {
+  return Number.isFinite(t.qb) && Number.isFinite(t.qa) ? { ts: t.ts, price: t.price, bid: t.qb as number, ask: t.qa as number } : t
+}
+
 /** position of a price inside its spread, 0 (bid) .. 1 (ask); 0.5 when there is no spread */
 export function spreadPos(t: QuoteTick & { bid: number; ask: number }): number {
   const sp = t.ask - t.bid
@@ -30,7 +35,7 @@ export function spreadPos(t: QuoteTick & { bid: number; ask: number }): number {
 
 /** ticks of the window (newest last) that carry a bid and an ask */
 export function quoted(window: readonly QuoteTick[]): (QuoteTick & { bid: number; ask: number })[] {
-  return window.filter(has) as (QuoteTick & { bid: number; ask: number })[]
+  return window.filter(has).map(latestQuote)
 }
 
 /**
@@ -39,7 +44,7 @@ export function quoted(window: readonly QuoteTick[]): (QuoteTick & { bid: number
  */
 export function quoteMetric(name: string, all: readonly QuoteTick[], window: readonly QuoteTick[], zone = 0.25): number {
   const q = quoted(window)
-  const latestAll = (() => { for (let i = all.length - 1; i >= 0; i--) if (has(all[i])) return all[i] as QuoteTick & { bid: number; ask: number }; return null })()
+  const latestAll = (() => { for (let i = all.length - 1; i >= 0; i--) { const t = all[i]; if (has(t)) return latestQuote(t) } return null })()
   switch (name) {
     case 'quotesOk': return q.length >= 2 ? 1 : 0
     case 'bid': return latestAll ? latestAll.bid : 0
@@ -82,4 +87,94 @@ export function quoteMetric(name: string, all: readonly QuoteTick[], window: rea
     }
     default: return 0
   }
+}
+
+// ---------------- WHO MOVED THE PRICE (the four-way read) ----------------
+//
+// IQ's price is the exact mid, so a print never sits at the bid or the ask. What a tick DOES show is which side of the quote carried it:
+//
+//   price UP,   the bid rose more   -> BOUGHT          buyers chased
+//   price UP,   the ask rose more   -> OFFERS PULLED   sellers stepped back, nobody had to chase
+//   price DOWN, the ask fell more   -> SOLD            sellers chased
+//   price DOWN, the bid fell more   -> BIDS PULLED     buyers stepped back
+//   both moved the same             -> NEUTRAL         the broker repriced both sides
+//
+// It is an INFERENCE from the broker's own quotes, not traded volume. Unlike blink it counts all four moves, so a bid that flickers up and down reads as bought + bids pulled, not as buying only.
+export type QuoteSide = 'bought' | 'offersPulled' | 'sold' | 'bidsPulled' | 'neutral'
+const MAX_GAP_MS = 15_000 // a longer silence is a feed gap: the move across it says nothing about one tick
+
+export const FLOW_METHODS: ReadonlySet<string> = new Set([
+  'bought', 'sold', 'offersPulled', 'bidsPulled', 'chase',
+  'boughtAbove', 'offersPulledAbove', 'soldBelow', 'bidsPulledBelow',
+  'boughtPoc', 'soldPoc', 'vah', 'val', 'high', 'low', 'move', 'price',
+])
+
+/** which side carried the move from `prev` to `t`; null when either has no quote, price did not move, or there is a feed gap */
+export function moveSide(prev: QuoteTick | undefined, t: QuoteTick): QuoteSide | null {
+  if (!prev || !has(prev) || !has(t) || t.price === prev.price || t.ts - prev.ts > MAX_GAP_MS) return null
+  const p = latestQuote(prev)
+  const db = t.bid - p.bid, da = t.ask - p.ask
+  const eps = t.price * 1e-9
+  if (t.price > p.price) return db > da + eps ? 'bought' : da > db + eps ? 'offersPulled' : 'neutral'
+  return -da > -db + eps ? 'sold' : -db > -da + eps ? 'bidsPulled' : 'neutral'
+}
+
+/** price level with the most weight; ties go to the level nearest the newest tick */
+function pocOf(items: { price: number; w: number }[], row: number, near: number): number {
+  const m = new Map<number, number>()
+  for (const x of items) { const k = Math.round(x.price / row); m.set(k, (m.get(k) ?? 0) + x.w) }
+  let best = NaN, n = 0
+  for (const [k, w] of m) if (w > n || (w === n && Math.abs(k * row - near) < Math.abs(best * row - near))) { best = k; n = w }
+  return best * row
+}
+
+/** 70% value area of the tick count per price level (row = the window's average spread) */
+function valueArea(window: readonly QuoteTick[], row: number): { vah: number; val: number } {
+  const m = new Map<number, number>()
+  for (const t of window) { const k = Math.round(t.price / row); m.set(k, (m.get(k) ?? 0) + 1) }
+  const ks = [...m.keys()]
+  let lo = ks[0]
+  for (const k of ks) if ((m.get(k) as number) > (m.get(lo) as number)) lo = k
+  let hi = lo, sum = m.get(lo) as number
+  const min = Math.min(...ks), max = Math.max(...ks)
+  while (sum < 0.7 * window.length && (lo > min || hi < max)) {
+    const up = hi < max ? m.get(hi + 1) ?? 0 : -1, dn = lo > min ? m.get(lo - 1) ?? 0 : -1
+    if (up >= dn) { hi++; sum += up } else { lo--; sum += dn }
+  }
+  return { vah: hi * row, val: lo * row }
+}
+
+/** counts are 0 and prices are NaN when the window has nothing to read (a comparison with NaN is false, so a script does not fire) */
+export function flowMetric(name: string, window: readonly QuoteTick[], level = NaN): number {
+  if (!window.length) return name === 'chase' || name === 'move' || /^(bought|sold|offersPulled|bidsPulled)(Above|Below)?$/.test(name) ? 0 : NaN
+  const lastPx = window[window.length - 1].price
+  switch (name) {
+    case 'price': return lastPx
+    case 'move': return lastPx - window[0].price
+    case 'high': return window.reduce((s, t) => Math.max(s, t.price), -Infinity)
+    case 'low': return window.reduce((s, t) => Math.min(s, t.price), Infinity)
+  }
+  if (name === 'vah' || name === 'val' || name === 'boughtPoc' || name === 'soldPoc') {
+    const row = quoteMetric('spreadAvg', window, window)
+    if (!(row > 0)) return NaN
+    if (name === 'vah' || name === 'val') return valueArea(window, row)[name]
+    const want: QuoteSide = name === 'boughtPoc' ? 'bought' : 'sold'
+    const items: { price: number; w: number }[] = []
+    for (let i = 1; i < window.length; i++) if (moveSide(window[i - 1], window[i]) === want) items.push({ price: window[i].price, w: 1 })
+    return items.length ? pocOf(items, row, lastPx) : NaN
+  }
+  const above = name.endsWith('Above'), below = name.endsWith('Below')
+  const side = name.replace(/(Above|Below)$/, '')
+  let b = 0, s = 0, n = 0
+  for (let i = 1; i < window.length; i++) {
+    const t = window[i]
+    if (above && !(t.price >= level)) continue
+    if (below && !(t.price <= level)) continue
+    const k = moveSide(window[i - 1], t)
+    if (k === 'bought') b++
+    else if (k === 'sold') s++
+    if (k === side) n++
+  }
+  if (name === 'chase') return b + s > 0 ? (b - s) / (b + s) : 0
+  return n
 }

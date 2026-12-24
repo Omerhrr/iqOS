@@ -1,0 +1,51 @@
+# BID/ASK 7 - TRAPPED TRADERS (bid / ask + spread + footprint): traders chased the price at an extreme, it failed, and they are now on the wrong side. Fade them.
+#   PUT (CALL is the mirror):
+#     1 LOCATION  the busiest BOUGHT level of the last trapSec sits at or above the value area high of the last locSec, and that push made the high of the whole window
+#     2 TRAP      that level holds a cluster of bought ticks. If the top was mostly "offers pulled" nobody chased, so nobody is trapped: no trade
+#     3 TRIGGER   price is back below the cluster by at least exitSpreads (and not more than lateSpreads: too late), and sellers are now the ones chasing
+#     4 SPREAD    normal, not blown out
+# LIVE ONLY (Omni / Meta / Auto Trader): needs IQ bid/ask quotes, so no backtest. Check tick.quotesOk(10) == 1 first. Demo first: the thresholds are starting guesses.
+# IQ's price is the exact mid, so each tick is read by WHICH SIDE of the quote carried it:
+#   up: bid rose more = bought, ask rose more = offers pulled.   down: ask fell more = sold, bid fell more = bids pulled.   tick.chase(sec) = (bought - sold) / (bought + sold), -1..+1
+input locSec = 300 min 60 max 900 "Footprint window (seconds)"
+input trapSec = 60 min 15 max 180 "The chase must have happened inside this many seconds"
+input trigSec = 8 min 3 max 30 "Trigger window (seconds)"
+input minTrapped = 5 min 2 max 50 "Chasing ticks needed at the extreme"
+input minShare = 0.6 min 0 max 1 "Chasing share at the extreme (the rest = the other side stepping back)"
+input exitSpreads = 1 min 0.25 max 5 "Price must be this many spreads off the cluster"
+input lateSpreads = 5 min 1 max 20 "...but not more than this many"
+input minRange = 5 min 2 max 50 "The window's range must be at least this many spreads"
+input minTrig = 2 min 1 max 20 "Opposite chasing ticks needed in the trigger window"
+input minChase = 0.4 min 0.1 max 1 "How one-sided the trigger must be"
+input maxSpreadRatio = 1.5 min 1 max 5 "Stand aside above this spread ratio"
+input expiryMin = 2 min 1 max 5 "Expiry (minutes)"
+
+let sp = tick.spreadAvg(locSec)
+let px = tick.price(locSec)
+let hi = tick.high(locSec)
+let lo = tick.low(locSec)
+let ok = tick.quotesOk(trigSec) == 1 and sp > 0 and tick.spreadRatio(locSec) <= maxSpreadRatio and hi - lo >= minRange * sp
+let side = tick.chase(trigSec)
+
+# trapped buyers at the top
+let bp = tick.boughtPoc(trapSec)
+let bN = tick.boughtAbove(trapSec, bp - sp / 2)
+let bPulled = tick.offersPulledAbove(trapSec, bp - sp / 2)
+let bShare = if(bN + bPulled > 0, bN / (bN + bPulled), 0)
+let topTrap = bp >= tick.vah(locSec) - sp / 2 and tick.high(trapSec) >= hi and bN >= minTrapped and bShare >= minShare
+let offTop = (bp - px) / sp
+let sellNow = tick.sold(trigSec) >= minTrig and side <= -minChase
+
+# trapped sellers at the bottom
+let sL = tick.soldPoc(trapSec)
+let sN = tick.soldBelow(trapSec, sL + sp / 2)
+let sPulled = tick.bidsPulledBelow(trapSec, sL + sp / 2)
+let sShare = if(sN + sPulled > 0, sN / (sN + sPulled), 0)
+let botTrap = sL <= tick.val(locSec) + sp / 2 and tick.low(trapSec) <= lo and sN >= minTrapped and sShare >= minShare
+let offBot = (px - sL) / sp
+let buyNow = tick.bought(trigSec) >= minTrig and side >= minChase
+
+put when ok and topTrap and sellNow and offTop >= exitSpreads and offTop <= lateSpreads
+call when ok and botTrap and buyNow and offBot >= exitSpreads and offBot <= lateSpreads
+confidence = clamp(55 + 15 * abs(side) + 15 * max(if(topTrap, bShare, 0), if(botTrap, sShare, 0)), 0, 85)
+expiry = expiryMin

@@ -70,7 +70,7 @@ export class OtcFootprintService {
   private unsub: (() => void) | null = null
   private timer: ReturnType<typeof setInterval> | null = null
   private archiveTimer: ReturnType<typeof setInterval> | null = null
-  private archiveQueue: { asset: string; ts: number; price: number }[] = []
+  private archiveQueue: { asset: string; tick: TickPoint }[] = []
   private archiveFlushCount = 0
   private lastWarn = new Map<string, number>()
   // IQ Option tab support: from when each asset's ticks are trustworthy, where samples were lost, and which assets the tab is watching right now
@@ -113,7 +113,7 @@ export class OtcFootprintService {
     if (this.archiveTimer) clearInterval(this.archiveTimer)
     this.archiveTimer = null
     this.saveCollect()
-    this.flushTickArchive() // final write-back, same reasoning market-data.ts's stop() states for candles
+    this.flushTickArchive(true) // final write-back, same reasoning market-data.ts's stop() states for candles
     this.dbw?.drain(2000).catch(() => {})
   }
 
@@ -135,14 +135,21 @@ export class OtcFootprintService {
     for (const t of ticks) {
       if (!Number.isFinite(t.ts) || !Number.isFinite(t.price)) continue
       if (last && t.ts <= last.ts) continue // monotonic guard (double events, clock jitter)
-      if (last && t.price === last.price) {
-        // no direction -> not a tick, but the broker's QUOTE may have moved behind the same price: keep the newest bid/ask on the last tick (tick.bid / tick.ask / blink read it)
-        const tail = buf[buf.length - 1]
-        if (tail && t.price === tail.price && Number.isFinite(t.bid) && Number.isFinite(t.ask)) { tail.bid = t.bid; tail.ask = t.ask }
+      const tail = buf.length ? buf[buf.length - 1] : null
+      if (tail && t.ts < tail.ts) continue
+      const hasQ = Number.isFinite(t.bid) && Number.isFinite(t.ask)
+      // compare with the RUNNING tail, not the tail from before this batch: otherwise a price that left and came back inside one pull was dropped
+      if (tail && t.price === tail.price) {
+        // no direction -> not a tick, but the broker's QUOTE may have moved behind the same price: remember the latest one beside the original
+        if (hasQ) {
+          if (!Number.isFinite(tail.bid)) { tail.bid = t.bid; tail.ask = t.ask }
+          else { tail.qb = t.bid; tail.qa = t.ask }
+        }
         continue
       }
-      buf.push(Number.isFinite(t.bid) && Number.isFinite(t.ask) ? { ts: t.ts, price: t.price, bid: t.bid, ask: t.ask } : { ts: t.ts, price: t.price })
-      if (this.store && archive) this.archiveQueue.push({ asset, ts: t.ts, price: t.price })
+      const tick: TickPoint = hasQ ? { ts: t.ts, price: t.price, bid: t.bid, ask: t.ask } : { ts: t.ts, price: t.price }
+      buf.push(tick)
+      if (this.store && archive) this.archiveQueue.push({ asset, tick })
     }
     if (buf.length > OTF_MAX_TICKS) buf.splice(0, buf.length - OTF_MAX_TICKS)
   }
@@ -156,18 +163,31 @@ export class OtcFootprintService {
   }
 
   /** merge archived rows UNDER whatever live ticks are already buffered */
-  private mergeArchive(asset: string, rows: { ts: number; price: number }[]): void {
+  private mergeArchive(asset: string, rows: { ts: number; price: number; bid?: number | null; ask?: number | null; qb?: number | null; qa?: number | null }[]): void {
     if (!rows.length) return
     const cur = this.buffers.get(asset) ?? []
     const firstCur = cur.length ? cur[0].ts : Infinity
-    const older = rows.filter((r) => Number.isFinite(r.ts) && Number.isFinite(r.price) && r.ts < firstCur).map((r) => ({ ts: r.ts, price: r.price }))
+    const older = rows.filter((r) => Number.isFinite(r.ts) && Number.isFinite(r.price) && r.ts < firstCur).map((r): TickPoint => {
+      const t: TickPoint = { ts: r.ts, price: r.price }
+      if (r.bid != null && r.ask != null) { t.bid = r.bid; t.ask = r.ask }
+      if (r.qb != null && r.qa != null) { t.qb = r.qb; t.qa = r.qa }
+      return t
+    })
     if (older.length) this.buffers.set(asset, older.concat(cur))
     this.watermark.set(asset, Math.max(this.watermark.get(asset) ?? 0, rows[rows.length - 1].ts))
   }
 
-  private flushTickArchive(): void {
+  private flushTickArchive(final = false): void {
     if (!this.store || !this.archiveQueue.length) return
-    const batch = this.archiveQueue.splice(0, this.archiveQueue.length)
+    const queued = this.archiveQueue.splice(0, this.archiveQueue.length)
+    const batch: ({ asset: string } & TickPoint)[] = []
+    for (const q of queued) {
+      const buf = this.buffers.get(q.asset)
+      // the newest tick of a pair can still get a later quote at the same price: write it once the next tick has arrived
+      if (!final && buf && buf[buf.length - 1] === q.tick) this.archiveQueue.push(q)
+      else batch.push({ asset: q.asset, ...q.tick })
+    }
+    if (!batch.length) return
     try {
       if (!this.dbwOf()?.saveTicks(batch)) this.store.saveTicks(batch)
     } catch {

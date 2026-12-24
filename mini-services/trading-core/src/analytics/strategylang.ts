@@ -189,7 +189,7 @@
 // would otherwise shadow nothing here, but the alias makes "this came from
 // indicators.ts, unmodified" unmistakable at every call site below).
 import { classifyRegimeRow, MIN_BARS, REGIME_WINDOW, type RegimeRow } from './regimescan'
-import { QUOTE_METHODS, quoteMetric, type QuoteTick } from './quotes'
+import { QUOTE_METHODS, quoteMetric, FLOW_METHODS, flowMetric, type QuoteTick } from './quotes'
 import {
   rsi as rsiInd,
   ema as emaInd,
@@ -2213,6 +2213,15 @@ function tickBucketedSeries(name: 'count' | 'delta' | 'velocity' | 'ratio', args
 }
 
 function tickMethod(name: string, args: MslValue[], ticks: readonly { ts: number; price: number; bid?: number; ask?: number }[], nowTs: number): MslValue {
+  if (FLOW_METHODS.has(name)) {
+    // who moved the price (analytics/quotes.ts): tick.bought/sold/offersPulled/bidsPulled/chase/boughtPoc/soldPoc/vah/val/high/low/move/price (windowSec = 10);
+    // tick.boughtAbove/offersPulledAbove/soldBelow/bidsPulledBelow (windowSec, price) count only the ticks at or beyond that price
+    const windowSec = args.length ? asNum(args[0]) : 10
+    if (!Number.isFinite(windowSec) || windowSec <= 0) throw new MslRuntimeError(`tick.${name}(windowSec) - windowSec must be a positive number`)
+    const byLevel = name.endsWith('Above') || name.endsWith('Below')
+    if (byLevel && args.length < 2) throw new MslRuntimeError(`tick.${name}(windowSec, price) needs the price level as its second argument`)
+    return flowMetric(name, sliceTickWindow(ticks, nowTs, windowSec) as readonly QuoteTick[], byLevel ? asNum(args[1]) : NaN)
+  }
   if (QUOTE_METHODS.has(name)) {
     // tick.bid() tick.ask() tick.mid() tick.spread() tick.spreadPct() take no window; tick.pos/askPrints/bidPrints/midPrints/aggression/spreadAvg/spreadRatio/blink... take (windowSec = 10 [, zone = 0.25])
     const noWindow = name === 'bid' || name === 'ask' || name === 'mid' || name === 'spread' || name === 'spreadPct'
@@ -2242,7 +2251,7 @@ function tickMethod(name: string, args: MslValue[], ticks: readonly { ts: number
     return now - prev
   }
   if (name !== 'count' && name !== 'delta' && name !== 'velocity' && name !== 'ratio')
-    throw new MslRuntimeError(`unknown tick method "tick.${name}(...)" - use delta/velocity/ratio/count/acceleration, or deltaSeries/velocitySeries/ratioSeries/countSeries for a historical series, or the bid/ask reads: quotesOk/bid/ask/mid/spread/spreadPct/spreadAvg/spreadRatio/pos/askPrints/bidPrints/midPrints/aggression/buyerBlinks/sellerBlinks/blink`)
+    throw new MslRuntimeError(`unknown tick method "tick.${name}(...)" - use delta/velocity/ratio/count/acceleration, or deltaSeries/velocitySeries/ratioSeries/countSeries for a historical series, or the bid/ask reads: quotesOk/bid/ask/mid/spread/spreadPct/spreadAvg/spreadRatio/pos/askPrints/bidPrints/midPrints/aggression/buyerBlinks/sellerBlinks/blink, or who moved the price: bought/sold/offersPulled/bidsPulled/chase/boughtAbove/offersPulledAbove/soldBelow/bidsPulledBelow/boughtPoc/soldPoc/vah/val/high/low/move/price`)
   const windowSec = args.length ? asNum(args[0]) : 5
   if (!Number.isFinite(windowSec) || windowSec <= 0) throw new MslRuntimeError(`tick.${name}(windowSec) - windowSec must be a positive number`)
   if (!ticks.length) return 0

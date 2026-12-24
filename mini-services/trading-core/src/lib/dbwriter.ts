@@ -59,7 +59,7 @@ export class DbWriter {
   pruneCandles(cap: number): boolean { return this.post('pruneCandles', { cap }) }
   pruneTicks(cap: number): boolean { return this.post('pruneTicks', { cap }) }
   /** newest `limit` archived ticks of an asset (ascending); rejects if the worker is down - callers fall back to the store */
-  getTicks(asset: string, limit: number, since?: number): Promise<{ ts: number; price: number }[]> { return this.call('getTicks', { asset, limit, since }) }
+  getTicks(asset: string, limit: number, since?: number): Promise<{ ts: number; price: number; bid?: number | null; ask?: number | null; qb?: number | null; qa?: number | null }[]> { return this.call('getTicks', { asset, limit, since }) }
   /** resolves once every job posted before this call has been written (shutdown / tests) */
   drain(timeoutMs = 5000): Promise<void> { return this.call<void>('ping', {}, timeoutMs).then(() => undefined) }
   close(): void { this.die('db worker closed') }

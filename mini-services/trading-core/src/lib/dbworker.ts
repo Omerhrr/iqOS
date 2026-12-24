@@ -26,8 +26,8 @@ ctx.onmessage = (e: MessageEvent) => {
       const rows = m.rows ?? []
       for (let i = 0; i < rows.length; i += CHUNK) tx(rows.slice(i, i + CHUNK))
     } else if (m.op === 'saveTicks') {
-      const stmt = db.prepare('INSERT INTO ticks_archive (asset, ts, price) VALUES (?, ?, ?) ON CONFLICT(asset, ts) DO UPDATE SET price = excluded.price')
-      const tx = db.transaction((batch: Row[]) => { for (const r of batch) stmt.run(r.asset as string, r.ts as number, r.price as number) })
+      const stmt = db.prepare('INSERT INTO ticks_archive (asset, ts, price, bid, ask, qb, qa) VALUES (?, ?, ?, ?, ?, ?, ?) ON CONFLICT(asset, ts) DO UPDATE SET price = excluded.price, bid = excluded.bid, ask = excluded.ask, qb = excluded.qb, qa = excluded.qa')
+      const tx = db.transaction((batch: Row[]) => { for (const r of batch) stmt.run(r.asset as string, r.ts as number, r.price as number, (r.bid ?? null) as number | null, (r.ask ?? null) as number | null, (r.qb ?? null) as number | null, (r.qa ?? null) as number | null) })
       const rows = m.rows ?? []
       for (let i = 0; i < rows.length; i += CHUNK) tx(rows.slice(i, i + CHUNK))
     } else if (m.op === 'pruneCandles') {
@@ -47,8 +47,8 @@ ctx.onmessage = (e: MessageEvent) => {
     } else if (m.op === 'getTicks') {
       const cap = Math.max(1, Math.min(Number(m.limit) || 1000, 60_000))
       result = m.since === undefined
-        ? (db.query('SELECT ts, price FROM ticks_archive WHERE asset = ? ORDER BY ts DESC LIMIT ?').all(String(m.asset), cap) as { ts: number; price: number }[]).reverse()
-        : db.query('SELECT ts, price FROM ticks_archive WHERE asset = ? AND ts >= ? ORDER BY ts ASC LIMIT ?').all(String(m.asset), Number(m.since), cap)
+        ? (db.query('SELECT ts, price, bid, ask, qb, qa FROM ticks_archive WHERE asset = ? ORDER BY ts DESC LIMIT ?').all(String(m.asset), cap) as { ts: number; price: number }[]).reverse()
+        : db.query('SELECT ts, price, bid, ask, qb, qa FROM ticks_archive WHERE asset = ? AND ts >= ? ORDER BY ts ASC LIMIT ?').all(String(m.asset), Number(m.since), cap)
     } else if (m.op !== 'ping') throw new Error('unknown database job ' + m.op)
     if (m.id !== undefined) ctx.postMessage({ id: m.id, ok: true, result })
   } catch (err) {

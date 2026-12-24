@@ -1,18 +1,20 @@
-# BID/ASK 5 - AGGRESSION FLIP: the long window said one side was in control, the short window says it just lost control. Trade the new side.
-# LIVE ONLY (Omni / Meta / Auto Trader): needs IQ bid/ask quotes. Check tick.quotesOk(10) == 1 on the pair first. Demo account first.
+# BID/ASK 5 - CHASE FLIP: one side was chasing over the long window, and in the last few seconds the OTHER side has taken over. Trade the new side.
+# LIVE ONLY (Omni / Meta / Auto Trader): needs IQ bid/ask quotes, so no backtest. Check tick.quotesOk(10) == 1 first. Demo first: the thresholds are starting guesses.
+# IQ's price is the exact mid, so each tick is read by WHICH SIDE of the quote carried it:
+#   up: bid rose more = bought, ask rose more = offers pulled.   down: ask fell more = sold, bid fell more = bids pulled.   tick.chase(sec) = (bought - sold) / (bought + sold), -1..+1
 input longSec = 30 min 10 max 120 "Long window seconds"
 input shortSec = 5 min 2 max 30 "Short window seconds"
-input zone = 0.25 min 0.05 max 0.45 "Share of the spread counted as at the ask / bid"
-input oldSide = 0.3 min 0.1 max 1 "How strongly the old side held the long window"
-input newSide = 0.4 min 0.1 max 1 "How strongly the new side holds the short window"
-input minPrints = 4 min 2 max 50 "Prints needed in the short window"
+input oldSide = 0.3 min 0.1 max 1 "How strongly the old side led the long window"
+input newSide = 0.5 min 0.1 max 1 "How strongly the new side leads the short window"
+input minTicks = 3 min 1 max 30 "Bought + sold ticks needed in the short window"
+input maxSpreadRatio = 1.5 min 1 max 5 "Stand aside above this spread ratio"
 input expiryMin = 1 min 1 max 5 "Expiry (minutes)"
 
-let ok = tick.quotesOk(longSec) == 1
-let longAgg = tick.aggression(longSec, zone)
-let shortAgg = tick.aggression(shortSec, zone)
-let n = tick.askPrints(shortSec, zone) + tick.bidPrints(shortSec, zone)
-call when ok and n >= minPrints and longAgg <= -oldSide and shortAgg >= newSide
-put when ok and n >= minPrints and longAgg >= oldSide and shortAgg <= -newSide
-confidence = clamp(55 + 30 * abs(shortAgg), 0, 90)
+let ok = tick.quotesOk(longSec) == 1 and tick.spreadRatio(longSec) <= maxSpreadRatio
+let old = tick.chase(longSec)
+let new = tick.chase(shortSec)
+let n = tick.bought(shortSec) + tick.sold(shortSec)
+call when ok and n >= minTicks and old <= -oldSide and new >= newSide
+put when ok and n >= minTicks and old >= oldSide and new <= -newSide
+confidence = clamp(55 + 30 * abs(new), 0, 88)
 expiry = expiryMin

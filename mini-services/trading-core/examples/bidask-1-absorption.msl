@@ -1,23 +1,24 @@
-# BID/ASK 1 - ABSORPTION REVERSAL: someone is hitting the ask hard but the price is not rising = a big seller is absorbing it. Fade the push.
-# LIVE ONLY (Omni / Meta / Auto Trader): needs IQ bid/ask quotes. Check tick.quotesOk(10) == 1 on the pair first. Demo account first.
+# BID/ASK 1 - ABSORPTION: a burst of quotes where one side keeps chasing but the price does NOT follow. The push is being absorbed: fade it.
+# LIVE ONLY (Omni / Meta / Auto Trader): needs IQ bid/ask quotes, so no backtest. Check tick.quotesOk(10) == 1 first. Demo first: the thresholds are starting guesses.
+# IQ's price is the exact mid, so each tick is read by WHICH SIDE of the quote carried it:
+#   up: bid rose more = bought, ask rose more = offers pulled.   down: ask fell more = sold, bid fell more = bids pulled.   tick.chase(sec) = (bought - sold) / (bought + sold), -1..+1
 input windowSec = 10 min 3 max 60 "Look-back seconds"
-input zone = 0.25 min 0.05 max 0.45 "Share of the spread counted as at the ask / bid"
-input minPrints = 6 min 2 max 100 "Ask+bid prints needed"
-input minPush = 0.5 min 0.2 max 1 "How one-sided the prints must be"
-input maxMoveTicks = 1 min 0 max 20 "Up-ticks minus down-ticks allowed in the push direction (0-1 = price is not following)"
+input longSec = 60 min 15 max 300 "Baseline window for the normal tick rate"
+input surge = 1.3 min 1 max 5 "Tick rate must be at least this x the baseline (effort)"
+input minTicks = 4 min 2 max 50 "Bought + sold ticks needed"
+input minPush = 0.6 min 0.2 max 1 "How one-sided the chasing must be"
+input maxFollow = 0.5 min 0 max 5 "Price may have moved at most this many spreads in the push direction (result)"
 input maxSpreadRatio = 1.5 min 1 max 5 "Stand aside above this spread ratio"
 input expiryMin = 1 min 1 max 5 "Expiry (minutes)"
 
-let ok = tick.quotesOk(windowSec) == 1
-let n = tick.askPrints(windowSec, zone) + tick.bidPrints(windowSec, zone)
-let agg = tick.aggression(windowSec, zone)
-let move = tick.delta(windowSec)
-let calm = tick.spreadRatio(windowSec) <= maxSpreadRatio
-# buyers pushing (prints at the ask) but price flat/down -> sellers absorbed it -> PUT
-let absorbedBuy = ok and calm and n >= minPrints and agg >= minPush and move <= maxMoveTicks
-# sellers pushing (prints at the bid) but price flat/up -> buyers absorbed it -> CALL
-let absorbedSell = ok and calm and n >= minPrints and agg <= -minPush and move >= -maxMoveTicks
-call when absorbedSell
-put when absorbedBuy
-confidence = clamp(55 + 30 * abs(agg), 0, 90)
+let ok = tick.quotesOk(windowSec) == 1 and tick.spreadRatio(windowSec) <= maxSpreadRatio
+let n = tick.bought(windowSec) + tick.sold(windowSec)
+let side = tick.chase(windowSec)
+let base = tick.velocity(longSec)
+let busy = base > 0 and tick.velocity(windowSec) >= surge * base
+let room = maxFollow * tick.spreadAvg(windowSec)
+let move = tick.move(windowSec)
+put when ok and busy and n >= minTicks and side >= minPush and move <= room
+call when ok and busy and n >= minTicks and side <= -minPush and move >= -room
+confidence = clamp(55 + 30 * abs(side), 0, 88)
 expiry = expiryMin
