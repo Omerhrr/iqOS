@@ -150,7 +150,7 @@ import { chartPropertyRegistryForVocab } from './src/analytics/chartpropertyregi
 import { setMslAiChat, setMslAiEnabled, aiAnalyze, aiVet, mslAiAvailable } from './src/analytics/mslai'
 import { chatComplete, providerStatus as llmProviderStatus } from './src/lib/llm'
 import { wilsonLowerBound as aiWilson } from './src/analytics/mslai-stats'
-import { setBacktestTickFeed, setBacktestFastFeed, getBacktestTickCoverage, backtestMslScript, backtestMslScriptWalkForward, backtestMslScriptCrossAsset, replayMslScript, backtestMslManaged } from './src/analytics/mslbacktest'
+import { setBacktestTickFeed, setBacktestFastFeed, getBacktestTickCoverage, backtestMslScript, backtestMslScriptWalkForward, backtestMslScriptCrossAsset, replayMslScript, backtestMslManaged, type MslTick } from './src/analytics/mslbacktest'
 import { cleanTimeFilter } from './src/strategies/timeslice'
 import { cleanRegimeSlice, regimeMask } from './src/strategies/regimeslice'
 import { hvSeries, ivFromPayout, realizedUpProb } from './src/analytics/ivhv'
@@ -169,6 +169,8 @@ import { listExtraOtc, setExtraOtc, setOtcMarks, getOtcMark, nameLooksOtc, asset
 // LAB FEEDS: scripts that read ticks (tick.* / story.pm / story.of("ticks")) get the asset's archived ticks; scripts that read the fast chart (snr./fibs./zone./trend.) get its 5s candles. Both are
 // shown to each evaluated bar only up to that bar's close (analytics/mslbacktest.ts). Always reset first so a feed can never leak from one request into the next.
 const LAB_TICK_RE = /\btick\s*\.|story\s*\.\s*pm|story\s*\.\s*of\s*\(\s*["']ticks["']/
+// the bid / ask reads (analytics/quotes.ts): only recorded quotes can answer them
+const LAB_QUOTE_RE = /\btick\s*\.\s*(?:quotesOk|bid|ask|mid|spread\w*|pos|askPrints|bidPrints|midPrints|aggression|buyerBlinks|sellerBlinks|blink|bought\w*|sold\w*|offersPulled\w*|bidsPulled\w*|chase)\s*\(/
 const LAB_FAST_RE = /\b(snr|fibs|zone|trend)\s*\./
 // reads that need things only the main thread has (the indicator-library resolver, chart-type / drawing resolvers): never offload these to the worker
 const LAB_MAIN_THREAD_RE = /\bind\s*\.\s*builtin\b|\bchart\s*\.\s*[a-z]|\bdraw\s*\.\s*[a-z]|\bshape\s*\./
@@ -179,7 +181,7 @@ function labFeedsFor(asset: string, script: string): { ticks?: { ts: number; pri
   const k = `${asset}|${wantT}|${wantF}`, hit = labCache.get(k)
   if (hit && Date.now() - hit.at < 60_000) return { ...(wantT ? { ticks: hit.ticks } : {}), ...(wantF ? { fast: { '5s': hit.fast } } : {}) }
   let ticks: { ts: number; price: number }[] = [], fast: Candle[] = []
-  if (wantT) { try { ticks = kernel.context().use<{ getTicksArchive: (a: string, l: number) => { ts: number; price: number }[] }>('storeRaw').getTicksArchive(asset, 50_000) } catch { ticks = [] } }
+  if (wantT) { try { ticks = kernel.context().use<{ getTicksArchive: (a: string, l: number) => { ts: number; price: number }[] }>('storeRaw').getTicksArchive(asset, 200_000) } catch { ticks = [] } }
   if (wantF) { try { fast = (kernel.context().use<MarketDataService>('market').getCandlesDeep(asset, '5s' as Timeframe, 20_000, true) ?? []).filter((c) => c && [c.time, c.open, c.high, c.low, c.close].every((v) => Number.isFinite(v))) } catch { fast = [] } }
   labCache.set(k, { at: Date.now(), ticks, fast })
   if (labCache.size > 24) labCache.delete(labCache.keys().next().value as string)
@@ -6953,6 +6955,28 @@ const httpServer = createServer(async (req, res) => {
             const nat = runNativeReplay(candles, fine, asset, tfv, rs.native, explicitMin ?? fallbackMin, pay, warm)
             if (!nat.ok) return json(200, { ok: false, error: nat.error })
             return done({ ok: true, trades: nat.trades, barsEvaluated: nat.barsEvaluated }, '# native replay - this source runs on its own engine, not an MSL script')
+          }
+          // BID / ASK SCRIPTS (tick.bought / sold / chase / spread ...): they decide inside the bar from the broker's quotes, so they are replayed on the RECORDED ticks every 5 s, the way a live trader polls them.
+          if (LAB_QUOTE_RE.test(script)) {
+            const all = kernel.context().use<{ getTicksArchive: (a: string, l: number, since?: number) => MslTick[] }>('storeRaw').getTicksArchive(asset, 2_000_000, candles.length ? candles[0].time * 1000 : undefined)
+            const firstQ = all.findIndex((t) => t.bid != null && t.ask != null)
+            const ticks = firstQ < 0 ? [] : all.slice(firstQ)
+            const hours = ticks.length ? (ticks[ticks.length - 1].ts - ticks[0].ts) / 3_600_000 : 0
+            if (hours < 0.5) return json(200, { ok: false, error: `this script reads bid / ask, which can only be replayed on recorded quotes: ${ticks.length ? `only ${Math.round(hours * 60)} minutes` : 'none'} recorded for ${asset} in this window. Recording runs while the pair is charted or traded - come back once at least half an hour is saved (a useful test needs days).` })
+            const expMin = explicitMin ?? fallbackMin
+            const ropts = { fastTf: '5s', expirySec: Math.round(expMin * 60), scriptExpiry: useScriptExpiry, stepSec: 5, payout: pay, warmupBars: warm, maxEvals: 80000, ticks, inputs: body.inputs && typeof body.inputs === 'object' && !Array.isArray(body.inputs) ? (body.inputs as Record<string, number | boolean | string>) : undefined }
+            // crowd / Binance / library reads live on the main thread only
+            const pure = !/\bind\s*\.\s*(?:mood|moodFx|chart|drawing|drawn)\b|\b(?:binance|otc|ai|ff|mfb)\s*\./.test(script) && !LAB_MAIN_THREAD_RE.test(script)
+            const rr = await runHeavy<ReturnType<typeof replayMslScript>>({ label: 'msl-tick-replay', fn: 'mslReplay', args: [candles, [], script, ropts], offload: pure, inline: () => replayMslScript(candles, [], script, ropts) })
+            if (!rr.ok) return json(200, { ok: false, error: rr.error ?? 'replay failed' })
+            if (!rr.trades.length && rr.scriptError) return json(200, { ok: false, error: `the script raised an error in the replay: ${rr.scriptError}` })
+            const idxByTime = new Map<number, number>(); candles.forEach((c, i) => idxByTime.set(c.time, i))
+            const trades3 = rr.trades.map((t) => {
+              const open = Math.floor(t.time / barSec) * barSec - barSec
+              const index = idxByTime.get(open), ex = t.expirySec ?? Math.round(expMin * 60)
+              return index === undefined ? null : { index, time: open, direction: t.direction, confidence: t.confidence, entry: t.entry, exit: t.exit, win: t.win, expiryBars: Math.max(1, Math.round(ex / barSec)), expirySec: ex, exitTime: Math.round(t.time + ex) }
+            }).filter((t) => t !== null)
+            return done({ ok: true, trades: trades3 as never, barsEvaluated: rr.evals }, script)
           }
           // timing.hold / sage / limit watch price in the seconds AFTER a signal - candles cannot say what happened there, so such a script is replayed on the archived 5s bars with a real clock
           // (the same engine as /msl_replay). Entries happen mid-bar, at the moment the wait is confirmed; the trade is drawn on the chart bar it entered in, settled exactly `expiry` later.

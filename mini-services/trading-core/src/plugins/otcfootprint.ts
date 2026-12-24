@@ -54,7 +54,10 @@ const COLLECT_KEEP_MS = 14 * 86_400_000 // a pair stays on the always-collect li
 const COLLECT_MAX = 16
 const TICK_ARCHIVE_FLUSH_MS = 5_000 // batched write cadence (matches market-data.ts's ARCHIVE_FLUSH_MS)
 const TICK_ARCHIVE_PRUNE_FLUSHES = 60 // ~every 5 minutes, same cadence market-data.ts prunes candles at
-const TICK_ARCHIVE_CAP = 50_000 // per-asset trim cap (bun:sqlite getTicksArchive's own hard ceiling)
+// per-asset trim cap: ~2-3 days of a busy pair, about 40 MB per 500,000 ticks. TICK_ARCHIVE_CAP in the environment changes it.
+const TICK_ARCHIVE_CAP = Math.max(20_000, Math.min(2_000_000, Math.round(Number(process.env.TICK_ARCHIVE_CAP) || 500_000)))
+const FAST_PULL_MS = 1_000 // pairs a live tick-reading script is trading: their newest quotes are merged every second (a 5-10 s tick window is useless on an 8 s old buffer)
+const FAST_PULL_CAP = 8
 
 export class OtcFootprintService {
   private ctx!: KernelContext
@@ -69,6 +72,7 @@ export class OtcFootprintService {
   private pulling = new Set<string>()
   private unsub: (() => void) | null = null
   private timer: ReturnType<typeof setInterval> | null = null
+  private fastTimer: ReturnType<typeof setInterval> | null = null
   private archiveTimer: ReturnType<typeof setInterval> | null = null
   private archiveQueue: { asset: string; tick: TickPoint }[] = []
   private archiveFlushCount = 0
@@ -101,6 +105,7 @@ export class OtcFootprintService {
     })
     // live sidecar capture merge
     this.timer = setInterval(() => void this.sweepLive(), LIVE_PULL_MS)
+    this.fastTimer = setInterval(() => void this.sweepFast(), FAST_PULL_MS)
     if (this.store) this.archiveTimer = setInterval(() => this.flushTickArchive(), TICK_ARCHIVE_FLUSH_MS)
     ctx.log('otc-footprint', `micro-tick velocity collector online (sim bus + sidecar 100ms capture${this.store ? ', tick archive on' : ', tick archive off - no store'})`)
   }
@@ -110,6 +115,8 @@ export class OtcFootprintService {
     this.unsub = null
     if (this.timer) clearInterval(this.timer)
     this.timer = null
+    if (this.fastTimer) clearInterval(this.fastTimer)
+    this.fastTimer = null
     if (this.archiveTimer) clearInterval(this.archiveTimer)
     this.archiveTimer = null
     this.saveCollect()
@@ -221,6 +228,8 @@ export class OtcFootprintService {
         try { this.mergeArchive(asset, this.store.getTicksArchive(asset, ARCHIVE_LOAD)) } catch { /* archive unreadable - start from live data */ }
       }
     }
+    // live: that ring only holds the price polls (no bid / ask) stamped up to now, and merging them would shut out the sidecar's real quotes for the same seconds
+    if (this.market.mode === 'live') return
     try {
       const raw = this.market.recentTicks(asset, OTF_MAX_TICKS)
       const now = Date.now()
@@ -288,6 +297,34 @@ export class OtcFootprintService {
     } finally {
       this.pulling.delete(asset)
     }
+  }
+
+  /** the pairs live tick-reading scripts are trading right now (Omni / Meta / Auto Trader and Autopilot pins) */
+  private fastAssets(): string[] {
+    const out = new Set<string>()
+    for (const name of ['omniTrader', 'metaTrader', 'autopilot', 'mode']) {
+      try { for (const a of this.ctx.use<{ pinnedAssets?: () => string[] }>(name)?.pinnedAssets?.() ?? []) out.add(a) } catch { /* engine not loaded */ }
+    }
+    return [...out].slice(0, FAST_PULL_CAP)
+  }
+
+  /** merge just the newest quotes of those pairs, every second. A pair must have been through a full pullLive() first (that sets its watermark). */
+  private async sweepFast(): Promise<void> {
+    if (this.market.mode !== 'live') return
+    await Promise.all(this.fastAssets().map(async (asset) => {
+      const wm = this.watermark.get(asset) ?? 0
+      if (!this.lastPull.has(asset) || Date.now() - wm > 60_000) return this.pullLive(asset)
+      if (this.pulling.has(asset)) return
+      this.pulling.add(asset)
+      try {
+        const points = await this.market.getQuotesSince(asset, wm)
+        const fresh = (points ?? []).map((p) => ({ ts: Math.round(p.time * 1000), price: p.price, bid: p.bid, ask: p.ask })).filter((p) => p.ts > wm)
+        if (fresh.length) {
+          this.record(asset, fresh)
+          this.watermark.set(asset, fresh[fresh.length - 1].ts)
+        }
+      } finally { this.pulling.delete(asset) }
+    }))
   }
 
   private warn(asset: string, msg: string): void {

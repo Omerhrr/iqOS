@@ -1400,6 +1400,20 @@ export class MarketDataService {
     } catch { return null }
   }
 
+  /** only the sidecar's quote ticks newer than `sinceMs` (a small, cheap read for the one-second lane of the tick collector); [] when nothing new, null when the sidecar has no true quotes for this pair */
+  async getQuotesSince(asset: string, sinceMs: number): Promise<{ time: number; price: number; bid?: number; ask?: number }[] | null> {
+    if (this.mode !== 'live') return null
+    try {
+      const url = `${this.liveUrl.replace(/\/$/, '')}/tick_stats?asset=${encodeURIComponent(asset)}&since=${sinceMs / 1000}`
+      const res = await fetch(url, { signal: AbortSignal.timeout(3_000) })
+      const data = (await res.json()) as { ok?: boolean; source?: string; points?: { time: number; price: number; bid?: number; ask?: number }[] }
+      // with nothing newer the sidecar answers from its sampled fallback (no bid / ask): not quotes, ignore it
+      return data?.ok && data.source === 'quotes' && Array.isArray(data.points) ? data.points : null
+    } catch {
+      return null
+    }
+  }
+
   async getTickSeries(asset: string): Promise<{ points: { time: number; price: number; bid?: number; ask?: number }[]; dataSource: 'tick' | 'candle' }> {
     if (this.mode === 'live') {
       try {

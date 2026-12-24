@@ -804,10 +804,32 @@ export function backtestMslScriptCrossAsset(
 //   * `holdBypass: true` makes every hold act at ARM time instead of waiting - run the same script both ways to measure whether the wait helps.
 // Needs fast candles for the period; data gaps (> 3 fast bars) split it into segments that are never evaluated across. Honest limits: a signal fills at the last closed fast close (no slippage
 // model), the 10 s cadence is a simulation of the live poll, and `signal.*`/`smc.*` sources still read as unavailable exactly as in the candle backtester.
-export interface MslReplayOpts { fastTf?: string; stepSec?: number; expirySec?: number; warmupBars?: number; payout?: number; holdBypass?: boolean; runId?: string; maxEvals?: number; minConfidence?: number }
-export interface MslReplayTrade { time: number; direction: 'call' | 'put'; confidence: number; entry: number; exit: number; win: boolean; pnl: number }
+export interface MslReplayOpts { fastTf?: string; stepSec?: number; expirySec?: number; warmupBars?: number; payout?: number; holdBypass?: boolean; runId?: string; maxEvals?: number; minConfidence?: number
+  /** RECORDED TICKS (ascending, with the broker's bid / ask): the replay then runs on them instead of on `fast` - the script sees every tick printed up to the evaluated moment (last 15 minutes), so tick.* and foot.* read what they
+   *  read live, and a trade enters and settles at the last recorded price. Pauses longer than 60 s split the run and are never evaluated or settled across. */
+  ticks?: MslTick[]
+  /** use the script's own `expiry =` (minutes) for each trade; expirySec is the fallback */
+  scriptExpiry?: boolean
+  inputs?: Record<string, MslInputValue> }
+export interface MslTick { ts: number; price: number; bid?: number | null; ask?: number | null; qb?: number | null; qa?: number | null }
+const TICK_WINDOW_MS = 900_000
+/** flat-filled bars of `sec` seconds from ticks; a pause longer than 60 s leaves a hole */
+export function barsFromTicks(ticks: MslTick[], sec: number): Candle[] {
+  const out: Candle[] = []
+  for (const t of ticks) {
+    const b = Math.floor(t.ts / 1000 / sec) * sec
+    const last = out[out.length - 1]
+    if (last && last.time === b) { last.high = Math.max(last.high, t.price); last.low = Math.min(last.low, t.price); last.close = t.price; last.volume = (last.volume ?? 0) + 1; continue }
+    if (last && b - last.time <= 60) for (let x = last.time + sec; x < b; x += sec) out.push({ time: x, open: last.close, high: last.close, low: last.close, close: last.close, volume: 0 } as Candle)
+    out.push({ time: b, open: t.price, high: t.price, low: t.price, close: t.price, volume: 1 } as Candle)
+  }
+  return out
+}
+export interface MslReplayTrade { expirySec?: number; time: number; direction: 'call' | 'put'; confidence: number; entry: number; exit: number; win: boolean; pnl: number }
 export interface MslReplayResult {
   ok: boolean
+  /** the first error the script raised while it was evaluated (those moments count as no signal) */
+  scriptError?: string
   error?: string
   evals: number
   segments: number
@@ -826,6 +848,8 @@ export interface MslReplayResult {
 export function replayMslScript(base: Candle[], fast: Candle[], script: string, opts: MslReplayOpts = {}): MslReplayResult {
   const fastTf = opts.fastTf ?? '5s'
   const fs = TF_SEC[fastTf]
+  const ticks = opts.ticks?.length ? opts.ticks : null
+  if (ticks && fs) fast = barsFromTicks(ticks, fs)
   const stepSec = Math.max(fs ?? 5, Math.round(opts.stepSec ?? 10))
   const expirySec = Math.max(5, Math.round(opts.expirySec ?? 60))
   const warmupBars = Math.max(20, Math.round(opts.warmupBars ?? 40))
@@ -855,6 +879,7 @@ export function replayMslScript(base: Candle[], fast: Candle[], script: string, 
   let evals = 0
   let truncated = false
   let usedSegs = 0
+  let firstError: string | undefined
   beginMslBacktest()
   setReplayMode(true, !!opts.holdBypass)
   setRiskSource(() => outcomes)
@@ -862,16 +887,19 @@ export function replayMslScript(base: Candle[], fast: Candle[], script: string, 
     for (const seg of segs) {
       if (seg.length < 100) continue
       const t0 = seg[0].time, t1 = seg[seg.length - 1].time + fs
-      const bseg = base.filter((c) => c.time >= t0 - bs && c.time + bs <= t1)
+      // on recorded ticks the chart bars before the run are known history, so the warm-up may use them
+      const bseg = base.filter((c) => (ticks !== null || c.time >= t0 - bs) && c.time + bs <= t1)
       if (bseg.length < warmupBars + 2) continue
       usedSegs++
       const crossTf = makeCrossTf(bseg)
       let bi = 0 // number of closed base bars
       let busyUntil = -Infinity
       let prevDir: string = 'none'
+      let tLo = 0, tHi = 0
       const stepBars = Math.max(1, Math.round(stepSec / fs))
       for (let k = 100; k < seg.length; k += stepBars) {
         if (evals >= maxEvals) { truncated = true; break }
+        if ((evals & 63) === 0) checkBudget('MSL replay')
         const T = seg[k].time + fs
         while (bi < bseg.length && bseg[bi].time + bs <= T) bi++
         if (bi < warmupBars) continue
@@ -886,20 +914,29 @@ export function replayMslScript(base: Candle[], fast: Candle[], script: string, 
         const seriesFor = (tf: string): MslSeriesCtx | undefined => (tf === fastTf ? fastSeries : cross(tf))
         const nowMs = T * 1000
         evals++
-        const out = evaluateStrategyScript(parsed.ast, reads, undefined, series, seriesFor, { nowMs, ticks: [{ ts: nowMs, price: seg[k].close }] }, { keyPrefix: runId, barTimeSec: bseg[iLast].time })
+        let seen: MslTick[] = [{ ts: nowMs, price: seg[k].close }]
+        if (ticks) {
+          while (tHi < ticks.length && ticks[tHi].ts < nowMs) tHi++
+          while (tLo < tHi && ticks[tLo].ts < nowMs - TICK_WINDOW_MS) tLo++
+          seen = ticks.slice(tLo, tHi)
+        }
+        const out = evaluateStrategyScript(parsed.ast, reads, undefined, series, seriesFor, { nowMs, ticks: seen as { ts: number; price: number }[] }, { keyPrefix: runId, barTimeSec: bseg[iLast].time }, undefined, opts.inputs)
+        if (out.error && !firstError) firstError = out.error
         const dir = out.error ? 'none' : out.direction
         const fresh = dir !== 'none' && dir !== prevDir
         prevDir = dir
         if (!fresh || out.confidence < minConf || T < busyUntil) continue
         // settle at the first fast close at or after T + expiry
+        const outMin = opts.scriptExpiry ? Number((out as { expiryMin?: number }).expiryMin) : NaN
+        const exSec = Number.isFinite(outMin) && outMin > 0 ? Math.max(5, Math.round(outMin * 60)) : expirySec
         let j = k
-        while (j < seg.length && seg[j].time + fs < T + expirySec) j++
+        while (j < seg.length && seg[j].time + fs < T + exSec) j++
         if (j >= seg.length) break
         const entry = seg[k].close, exit = seg[j].close
         const win = dir === 'call' ? exit > entry : exit < entry
         const settledAt = seg[j].time + fs
         busyUntil = settledAt
-        trades.push({ time: T, direction: dir as 'call' | 'put', confidence: out.confidence, entry, exit, win, pnl: win ? payout : -1 })
+        trades.push({ time: T, direction: dir as 'call' | 'put', confidence: out.confidence, entry, exit, win, pnl: win ? payout : -1, expirySec: exSec })
         outcomes.push({ ts: settledAt * 1000, win, units: win ? payout : -1 })
       }
       clearMslState(runId)
@@ -915,7 +952,7 @@ export function replayMslScript(base: Candle[], fast: Candle[], script: string, 
   const mid = trades.length ? trades[Math.floor(trades.length / 2)].time : 0
   const h1 = trades.filter((t) => t.time < mid), h2 = trades.filter((t) => t.time >= mid)
   return {
-    ok: true, evals, segments: usedSegs, truncated, trades, wins, losses: trades.length - wins,
+    ok: true, ...(firstError ? { scriptError: firstError } : {}), evals, segments: usedSegs, truncated, trades, wins, losses: trades.length - wins,
     winRate: trades.length ? wins / trades.length : null,
     wilsonLow: wilsonLowerBound(wins, trades.length), breakEven: be,
     netPnl: trades.reduce((a, t) => a + t.pnl, 0),

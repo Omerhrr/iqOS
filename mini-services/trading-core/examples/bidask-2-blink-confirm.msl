@@ -1,5 +1,5 @@
 # BID/ASK 2 - CHASE CONFIRMATION on a candle setup: an RSI extreme, taken only when the right side is already chasing. Swap the RSI lines for any setup you trust.
-# LIVE ONLY (Omni / Meta / Auto Trader): needs IQ bid/ask quotes, so no backtest. Check tick.quotesOk(10) == 1 first. Demo first: the thresholds are starting guesses.
+# Needs IQ bid/ask quotes: runs live (Omni / Meta / Auto Trader, Autopilot live mode) and in the Replay Lab on RECORDED quotes (candle-only backtests can not see inside the bar). Check tick.quotesOk(10) == 1 first. Demo first: the thresholds are starting guesses.
 # IQ's price is the exact mid, so each tick is read by WHICH SIDE of the quote carried it:
 #   up: bid rose more = bought, ask rose more = offers pulled.   down: ask fell more = sold, bid fell more = bids pulled.   tick.chase(sec) = (bought - sold) / (bought + sold), -1..+1
 input rsiLen = 14 min 5 max 30 "RSI length"

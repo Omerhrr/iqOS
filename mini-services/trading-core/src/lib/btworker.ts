@@ -2,7 +2,7 @@
 import { gridSearch, walkForward, sweepAssets } from '../strategies/optimize'
 import { backtest } from '../strategies/backtest'
 import { scanSnapshot, confluenceSignalOnly } from '../analytics/engine'
-import { backtestMslScript } from '../analytics/mslbacktest'
+import { backtestMslScript, replayMslScript } from '../analytics/mslbacktest'
 import { setBudget, clearBudget, BudgetError } from './budget'
 
 const ctx = self as unknown as { onmessage: ((e: MessageEvent) => void) | null; postMessage: (m: unknown) => void }
@@ -16,6 +16,7 @@ ctx.onmessage = (e: MessageEvent) => {
     else if (fn === 'backtest') result = (backtest as any)(...args)
     else if (fn === 'walkForward') result = (walkForward as any)(...args)
     else if (fn === 'mslBacktest') result = (backtestMslScript as any)(...args)
+    else if (fn === 'mslReplay') result = (replayMslScript as any)(...args)
     else if (fn === 'scanSnapshots' || fn === 'confluenceBatch') {
       // screener batches: [{asset, tf, candles}] -> [{snap} | {error}] per item (one bad pair never fails the batch)
       const f = fn === 'scanSnapshots' ? scanSnapshot : confluenceSignalOnly

@@ -1,5 +1,5 @@
 # BID/ASK 4 - SPREAD SQUEEZE: the spread has gone unusually tight, then one side starts chasing. Trade the side that moved first.
-# LIVE ONLY (Omni / Meta / Auto Trader): needs IQ bid/ask quotes, so no backtest. Check tick.quotesOk(10) == 1 first. Demo first: the thresholds are starting guesses.
+# Needs IQ bid/ask quotes: runs live (Omni / Meta / Auto Trader, Autopilot live mode) and in the Replay Lab on RECORDED quotes (candle-only backtests can not see inside the bar). Check tick.quotesOk(10) == 1 first. Demo first: the thresholds are starting guesses.
 # IQ's price is the exact mid, so each tick is read by WHICH SIDE of the quote carried it:
 #   up: bid rose more = bought, ask rose more = offers pulled.   down: ask fell more = sold, bid fell more = bids pulled.   tick.chase(sec) = (bought - sold) / (bought + sold), -1..+1
 input windowSec = 20 min 5 max 120 "Look-back seconds"

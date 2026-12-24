@@ -4,7 +4,7 @@
 #     2 TRAP      that level holds a cluster of bought ticks. If the top was mostly "offers pulled" nobody chased, so nobody is trapped: no trade
 #     3 TRIGGER   price is back below the cluster by at least exitSpreads (and not more than lateSpreads: too late), and sellers are now the ones chasing
 #     4 SPREAD    normal, not blown out
-# LIVE ONLY (Omni / Meta / Auto Trader): needs IQ bid/ask quotes, so no backtest. Check tick.quotesOk(10) == 1 first. Demo first: the thresholds are starting guesses.
+# Needs IQ bid/ask quotes: runs live (Omni / Meta / Auto Trader, Autopilot live mode) and in the Replay Lab on RECORDED quotes (candle-only backtests can not see inside the bar). Check tick.quotesOk(10) == 1 first. Demo first: the thresholds are starting guesses.
 # IQ's price is the exact mid, so each tick is read by WHICH SIDE of the quote carried it:
 #   up: bid rose more = bought, ask rose more = offers pulled.   down: ask fell more = sold, bid fell more = bids pulled.   tick.chase(sec) = (bought - sold) / (bought + sold), -1..+1
 input locSec = 300 min 60 max 900 "Footprint window (seconds)"

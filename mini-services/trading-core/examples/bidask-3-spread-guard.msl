@@ -1,6 +1,6 @@
 # BID/ASK 3 - SPREAD STAND-ASIDE: a candle setup (RSI extreme) that refuses to trade while market makers have widened the spread (news / thin liquidity = a worse entry).
 # Copy the 'calm' line into any strategy you have: it is the filter, the RSI setup is only a placeholder.
-# LIVE ONLY (Omni / Meta / Auto Trader): needs IQ bid/ask quotes. Check tick.quotesOk(10) == 1 on the pair first. Demo account first.
+# Needs IQ bid/ask quotes: runs live (Omni / Meta / Auto Trader, Autopilot live mode) and in the Replay Lab on RECORDED quotes. Check tick.quotesOk(10) == 1 on the pair first. Demo account first.
 input rsiLen = 14 min 5 max 30 "RSI length"
 input lo = 30 min 10 max 45 "RSI below = call setup"
 input hi = 70 min 55 max 90 "RSI above = put setup"

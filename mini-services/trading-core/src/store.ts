@@ -1551,7 +1551,7 @@ export class Store {
   /** Archived ticks for one asset, ascending by ts (ms epoch). `sinceTs`
    * (ms) is optional - omit for the newest `limit` ticks. */
   getTicksArchive(asset: string, limit: number, sinceTs?: number): { ts: number; price: number; bid?: number | null; ask?: number | null; qb?: number | null; qa?: number | null }[] {
-    const cap = Math.max(1, Math.min(limit, 50_000))
+    const cap = Math.max(1, Math.min(limit, 2_000_000))
     const rows =
       sinceTs === undefined
         ? (this.db
