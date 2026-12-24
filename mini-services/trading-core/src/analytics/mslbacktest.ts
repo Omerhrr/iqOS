@@ -42,6 +42,7 @@ import { beginMslBacktest, endMslBacktest } from './mslai'
 import { wilsonLowerBound } from './mslai-stats'
 import { setReplayMode } from './timing'
 import { checkBudget } from '../lib/budget'
+import { backtestBars, setBacktestBars } from './btbars'
 import { passesTimeFilter, timeFilterActive, type TimeFilter } from '../strategies/timeslice'
 import { compoundSettle, compoundStakeFor, type CompoundCycle } from '../strategies/backtest'
 import type { StakePlan } from '../plugins/autopilot'
@@ -312,9 +313,12 @@ interface FiredSignal {
  * evaluator would see it, not an artificially chunked one. */
 function fireSignals(...a: Parameters<typeof fireSignalsInner>): ReturnType<typeof fireSignalsInner> {
   beginMslBacktest()
+  const outer = backtestBars()
+  setBacktestBars(a[0])
   try {
     return fireSignalsInner(...a)
   } finally {
+    setBacktestBars(outer)
     endMslBacktest()
   }
 }

@@ -134,7 +134,7 @@ import { readPmm, reportPmm } from './src/analytics/pmm'
 import { readFinderAsset, type FinderResult, type FinderFrame } from './src/analytics/finder'
 const pmGlobalCache = new Map<string, { ts: number; data: { rows: Array<Record<string, unknown>> } & Record<string, unknown> }>()
 import { searchInstruments, universeStats, getInstrument } from './src/universe'
-import { listRegistry, computeIndicator, registrySize, getIndicatorDef } from './src/analytics/registry'
+import { listRegistry, computeIndicator, registrySize, getIndicatorDef, listBuiltinDefs } from './src/analytics/registry'
 import { detectChartPatterns } from './src/analytics/chart-patterns'
 import { computeVolumeProfile, computeCandleDelta, computeCumulativeDelta } from './src/analytics/orderflow'
 import { findSmartBlends } from './src/analytics/candlemath'
@@ -173,7 +173,10 @@ const LAB_TICK_RE = /\btick\s*\.|story\s*\.\s*pm|story\s*\.\s*of\s*\(\s*["']tick
 const LAB_QUOTE_RE = /\btick\s*\.\s*(?:quotesOk|bid|ask|mid|spread\w*|pos|askPrints|bidPrints|midPrints|aggression|buyerBlinks|sellerBlinks|blink|bought\w*|sold\w*|offersPulled\w*|bidsPulled\w*|chase)\s*\(/
 const LAB_FAST_RE = /\b(snr|fibs|zone|trend)\s*\./
 // reads that need things only the main thread has (the indicator-library resolver, chart-type / drawing resolvers): never offload these to the worker
-const LAB_MAIN_THREAD_RE = /\bind\s*\.\s*builtin\b|\bchart\s*\.\s*[a-z]|\bdraw\s*\.\s*[a-z]|\bshape\s*\./
+const LAB_MAIN_THREAD_RE = /\bind\s*\.\s*(?:builtin|mood|moodFx|chart|drawing|drawn)\b|\bchart\s*\.\s*[a-z]|\bdraw\s*\.\s*[a-z]|\bshape\s*\./
+const LIB_IDS = new Set(listBuiltinDefs().map((d) => d.id))
+/** true when the script needs the main thread; ind.builtin("<id>") of the built-in library does not (the worker has the library), a saved Studio indicator does */
+const labNeedsMain = (script: string): boolean => LAB_MAIN_THREAD_RE.test(script.replace(/\bind\s*\.\s*builtin\s*\(\s*["']([\w+.-]+)["']/g, (m, id: string) => (LIB_IDS.has(id) ? '(' : m)))
 const labCache = new Map<string, { at: number; ticks: { ts: number; price: number }[]; fast: Candle[] }>()
 function labFeedsFor(asset: string, script: string): { ticks?: { ts: number; price: number }[]; fast?: Record<string, Candle[]> } {
   const wantT = LAB_TICK_RE.test(script), wantF = LAB_FAST_RE.test(script)
@@ -6966,7 +6969,7 @@ const httpServer = createServer(async (req, res) => {
             const expMin = explicitMin ?? fallbackMin
             const ropts = { fastTf: '5s', expirySec: Math.round(expMin * 60), scriptExpiry: useScriptExpiry, stepSec: 5, payout: pay, warmupBars: warm, maxEvals: 80000, ticks, inputs: body.inputs && typeof body.inputs === 'object' && !Array.isArray(body.inputs) ? (body.inputs as Record<string, number | boolean | string>) : undefined }
             // crowd / Binance / library reads live on the main thread only
-            const pure = !/\bind\s*\.\s*(?:mood|moodFx|chart|drawing|drawn)\b|\b(?:binance|otc|ai|ff|mfb)\s*\./.test(script) && !LAB_MAIN_THREAD_RE.test(script)
+            const pure = !/\bind\s*\.\s*(?:mood|moodFx|chart|drawing|drawn)\b|\b(?:binance|otc|ai|ff|mfb)\s*\./.test(script) && !labNeedsMain(script)
             const rr = await runHeavy<ReturnType<typeof replayMslScript>>({ label: 'msl-tick-replay', fn: 'mslReplay', args: [candles, [], script, ropts], offload: pure, inline: () => replayMslScript(candles, [], script, ropts) })
             if (!rr.ok) return json(200, { ok: false, error: rr.error ?? 'replay failed' })
             if (!rr.trades.length && rr.scriptError) return json(200, { ok: false, error: `the script raised an error in the replay: ${rr.scriptError}` })
@@ -6998,7 +7001,7 @@ const httpServer = createServer(async (req, res) => {
             warmupBars: warm, payout: pay,
             inputs: body.inputs && typeof body.inputs === 'object' && !Array.isArray(body.inputs) ? (body.inputs as Record<string, number | boolean | string>) : undefined,
           }
-          const feedless = !LAB_TICK_RE.test(script) && !LAB_FAST_RE.test(script) && !/\b(?:binance|otc|ai)\s*\./.test(script) && !LAB_MAIN_THREAD_RE.test(script)
+          const feedless = !LAB_TICK_RE.test(script) && !LAB_FAST_RE.test(script) && !/\b(?:binance|otc|ai)\s*\./.test(script) && !labNeedsMain(script)
           const result = await runHeavy<ReturnType<typeof backtestMslScript>>({ label: 'msl-backtest', fn: 'mslBacktest', args: [candles, script, mslOpts], offload: feedless, inline: () => { setLabFeeds(asset, script); try { return backtestMslScript(candles, script, mslOpts) } finally { clearLabFeeds() } } })
           // the backtester only found the SIGNALS (settled 1 bar ahead); settle them at the exact expiry
           const sigs = result.trades.map((t) => ({ index: t.index, direction: t.direction, confidence: t.confidence, expirySec: Math.round((explicitMin ?? (useScriptExpiry && t.expiryBars ? t.expiryBars : fallbackMin)) * 60) }))
@@ -7063,7 +7066,7 @@ const httpServer = createServer(async (req, res) => {
             inputs: body.inputs && typeof body.inputs === 'object' && !Array.isArray(body.inputs) ? (body.inputs as Record<string, number | boolean | string>) : undefined,
           }
           // worker thread when the script needs no live feeds (no tick / fast-bar / Binance / OTC reads): the kernel stays responsive; otherwise one at a time under the time budget
-          const feedless = !LAB_TICK_RE.test(script) && !LAB_FAST_RE.test(script) && !/\b(?:binance|otc|ai)\s*\./.test(script) && !LAB_MAIN_THREAD_RE.test(script)
+          const feedless = !LAB_TICK_RE.test(script) && !LAB_FAST_RE.test(script) && !/\b(?:binance|otc|ai)\s*\./.test(script) && !labNeedsMain(script)
           let wantsTicks = false
           const result = await runHeavy<ReturnType<typeof backtestMslScript>>({ label: 'msl-backtest', fn: 'mslBacktest', args: [candles, script, mslOpts], offload: feedless, inline: () => { wantsTicks = setLabFeeds(asset, script); try { return backtestMslScript(candles, script, mslOpts) } finally { clearLabFeeds() } } })
           return json(200, { ...result, asset, tf: tfv, candlesUsed: candles.length, ...(wantsTicks ? { tickCoverage: getBacktestTickCoverage() ?? null } : {}), ts: Date.now() })

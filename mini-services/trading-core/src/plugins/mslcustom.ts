@@ -11,6 +11,8 @@ import { STARTER_INDICATORS } from '../analytics/mslstarters'
 import { computeMslIndicator, computeMslChartType, readMslIndicatorMeta, stitchPlots, activeFullCandles, type MslIndCtx } from '../analytics/mslindicator'
 import { setBuiltinIndicatorResolver, setChartTypeResolver, setDrawingResolver, type MslShape } from '../analytics/strategylang'
 import { heikinAshiSeries } from '../analytics/chartsignals'
+import { backtestBars } from '../analytics/btbars'
+import { checkBudget } from '../lib/budget'
 import { getIndicatorDef, replacedOriginal, listBuiltinDefs } from '../analytics/registry'
 import { builtinMslSource, type BuiltinSource } from '../analytics/builtinmsl'
 import type { MslPlotOut, MslInputValue, MslSeriesCtx } from '../analytics/strategylang'
@@ -42,7 +44,36 @@ export function installBuiltinResolver(svc?: MslCustomService): void {
     const L = s.close.length
     const full = activeFullCandles()
     if (full && full.length >= L && s.time && full[L - 1].time === s.time[L - 1]) return full
+    return barsOfSeries(s)
+  }
+  function barsOfSeries(s: MslSeriesCtx): Candle[] {
     return s.close.map((c, i) => ({ time: s.time ? s.time[i] : i, open: s.open[i], high: s.high[i], low: s.low[i], close: c, volume: s.volume[i] }) as Candle)
+  }
+  // ---- backtests: ONE compute for the whole run, but only for an indicator that never changes the past ----
+  // A backtest shows the script a growing prefix of the candles. Recomputing the indicator on every prefix costs O(bars^2) (and far more for a saved Studio indicator, which is itself a script). An indicator whose past values
+  // never change gives the same numbers from one full compute. One that repaints (zigzag, pivots, SMC boxes ...) would leak the future, so it is checked first and, when anything differs, computed prefix by prefix as before.
+  const causal = new Map<string, boolean>()
+  const lastPrefix = new Map<string, { L: number; t0: number; t: number; c0: number; c: number; out: IndicatorOutput }>()
+  const same = (a: number, b: number): boolean => a === b || (!Number.isFinite(a) && !Number.isFinite(b)) || Math.abs(a - b) <= 1e-9 * Math.max(1, Math.abs(a), Math.abs(b))
+  const samePrefix = (full: IndicatorOutput, part: IndicatorOutput, L: number, lastTime: number): boolean => {
+    if (full.lines.length !== part.lines.length || !full.hist !== !part.hist) return false
+    const eq = (x: number[], y: number[]): boolean => { for (let i = 0; i < L; i++) if (!same(x[i], y[i])) return false; return true }
+    for (let k = 0; k < full.lines.length; k++) if (full.lines[k].key !== part.lines[k].key || !eq(full.lines[k].values, part.lines[k].values)) return false
+    if (full.hist && part.hist && !eq(full.hist.values, part.hist.values)) return false
+    const mk = (o: IndicatorOutput): string => (o.markers ?? []).filter((m) => m.time <= lastTime).map((m) => `${m.time}|${m.shape}|${m.position}`).sort().join(';')
+    return mk(full) === mk(part)
+  }
+  /** every single prefix over a 160-bar stretch (catches arrows / pivots drawn a few bars late) plus 24 spread over the whole run */
+  const isCausal = (def: IndicatorDef, p: Record<string, number>, full: Candle[], out: IndicatorOutput): boolean => {
+    const n = full.length, Ls = new Set<number>()
+    const hi = Math.min(n - 1, 420)
+    for (let L = Math.max(2, hi - 160); L <= hi; L++) Ls.add(L)
+    for (let k = 1; k <= 24; k++) Ls.add(Math.max(2, Math.floor((n * k) / 25)))
+    for (const L of Ls) {
+      checkBudget('MSL backtest')
+      if (!samePrefix(out, def.compute(full.slice(0, L), p), L, full[L - 1].time)) return false
+    }
+    return true
   }
   const dmemo = new Map<string, MslShape[]>()
   setDrawingResolver((name, anchors, s) => {
@@ -116,8 +147,33 @@ export function installBuiltinResolver(svc?: MslCustomService): void {
       if (!o) { o = def.compute(full, p); memo.set(key, o); if (memo.size > 24) memo.delete(memo.keys().next().value as string) }
       out = o
     } else {
-      const cs: Candle[] = s.close.map((c, i) => ({ time: s.time ? s.time[i] : i, open: s.open[i], high: s.high[i], low: s.low[i], close: c, volume: s.volume[i] }) as Candle)
-      out = def.compute(cs, p)
+      const pk = `${id}|${JSON.stringify(p)}`
+      const bt = backtestBars()
+      let whole: IndicatorOutput | undefined
+      // exactly this backtest's own candles (not another timeframe or a partner pair)
+      if (bt && s.time && L > 1 && L <= bt.length && bt[0].time === s.time[0] && bt[1].time === s.time[1] && bt[L - 1].time === s.time[L - 1] && bt[0].close === s.close[0] && bt[L - 1].close === s.close[L - 1]) {
+        const lb = bt[bt.length - 1]
+        const key = `bt|${pk}|${bt.length}|${bt[0].time}|${bt[0].close}|${lb.time}|${lb.close}`
+        let ok = causal.get(key)
+        whole = memo.get(key)
+        if (ok === undefined || (ok && !whole)) {
+          whole = def.compute(bt, p)
+          ok = ok ?? isCausal(def, p, bt, whole)
+          causal.set(key, ok); if (causal.size > 200) causal.delete(causal.keys().next().value as string)
+          if (ok) { memo.set(key, whole); if (memo.size > 24) memo.delete(memo.keys().next().value as string) }
+        }
+        if (!ok) whole = undefined
+      }
+      if (whole) out = whole
+      else {
+        // the same prefix asked again (a higher timeframe stays the same for several bars, or the script reads the indicator twice)
+        const t0 = s.time?.[0] ?? 0, t = s.time?.[L - 1] ?? 0, lp = s.time ? lastPrefix.get(pk) : undefined
+        if (lp && lp.L === L && lp.t0 === t0 && lp.t === t && lp.c0 === s.close[0] && lp.c === s.close[L - 1]) out = lp.out
+        else {
+          out = def.compute(barsOfSeries(s), p)
+          if (backtestBars() && s.time) { lastPrefix.set(pk, { L, t0, t, c0: s.close[0], c: s.close[L - 1], out }); if (lastPrefix.size > 24) lastPrefix.delete(lastPrefix.keys().next().value as string) }
+        }
+      }
     }
     // arrow markers -> per-bar 1/0 series (same up / down reading as the Fuzz Lab's marker rule)
     let markUp: number[] | undefined, markDown: number[] | undefined

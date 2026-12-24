@@ -4,6 +4,10 @@ import { backtest } from '../strategies/backtest'
 import { scanSnapshot, confluenceSignalOnly } from '../analytics/engine'
 import { backtestMslScript, replayMslScript } from '../analytics/mslbacktest'
 import { setBudget, clearBudget, BudgetError } from './budget'
+import { installBuiltinResolver } from '../plugins/mslcustom'
+
+// ind.builtin("<library id>") works here too; saved Studio indicators, chart types and drawings live on the main thread and are never sent to the worker (labNeedsMain in index.ts)
+installBuiltinResolver()
 
 const ctx = self as unknown as { onmessage: ((e: MessageEvent) => void) | null; postMessage: (m: unknown) => void }
 

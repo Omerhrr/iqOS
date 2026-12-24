@@ -1079,6 +1079,7 @@ export function trix(src: number[], period = 15): { trix: number[]; signal: numb
 export function vortex(high: number[], low: number[], close: number[], period = 14): { viPlus: number[]; viMinus: number[] } {
   const vp = new Array<number>(close.length).fill(NaN)
   const vm = new Array<number>(close.length).fill(NaN)
+  const tr = trueRange(high, low, close)
   for (let i = period; i < close.length; i++) {
     let sumVMp = 0
     let sumVMm = 0
@@ -1086,7 +1087,7 @@ export function vortex(high: number[], low: number[], close: number[], period = 
     for (let j = i - period + 1; j <= i; j++) {
       sumVMp += Math.abs(high[j] - low[j - 1])
       sumVMm += Math.abs(low[j] - high[j - 1])
-      sumTR += trueRange(high, low, close)[j]
+      sumTR += tr[j]
     }
     vp[i] = sumTR === 0 ? 1 : sumVMp / sumTR
     vm[i] = sumTR === 0 ? 1 : sumVMm / sumTR
