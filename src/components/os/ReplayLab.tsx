@@ -6,7 +6,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { CandlestickSeries, ColorType, createChart, createSeriesMarkers, type IChartApi, type IPriceLine, type ISeriesApi, type ISeriesMarkersPluginApi, type SeriesMarker, type Time, type UTCTimestamp } from 'lightweight-charts'
 import CodeAssistBar from './CodeAssistBar'
-import { simulateBalance } from '@/lib/replayBalance'
+import { isTie, simulateBalance } from '@/lib/replayBalance'
 import { gateTrades, thinOneAtATime } from '@/lib/replayFilter'
 import ReplayPortfolio from './ReplayPortfolio'
 import { SearchSelect, type Opt } from './FuzzLabPanel'
@@ -212,7 +212,7 @@ export default function ReplayLab({ asset, assets, onError }: { asset: string; a
       mk.push({ time: candles[t.index][0] as UTCTimestamp, position: t.direction === 'call' ? 'belowBar' : 'aboveBar', color: t.direction === 'call' ? UP : DOWN, shape: t.direction === 'call' ? 'arrowUp' : 'arrowDown', text: t.direction === 'call' ? 'CALL' : 'PUT' })
       const exTs = t.exitTime ?? t.time + bs + t.expiryBars * bs
       const exBar = barBefore(candles, exTs)
-      if (exTs <= nowTs && exBar >= 0) mk.push({ time: candles[exBar][0] as UTCTimestamp, position: 'inBar', color: t.win ? '#ffd54f' : '#9e9e9e', shape: 'circle', text: t.win ? 'WIN' : 'LOSS' })
+      if (exTs <= nowTs && exBar >= 0) mk.push({ time: candles[exBar][0] as UTCTimestamp, position: 'inBar', color: t.win ? '#ffd54f' : '#9e9e9e', shape: 'circle', text: t.win ? 'WIN' : isTie(t) ? 'TIE' : 'LOSS' })
     }
     mk.sort((a, b) => (a.time as number) - (b.time as number))
     markersRef.current?.setMarkers(mk)
@@ -326,10 +326,11 @@ export default function ReplayLab({ asset, assets, onError }: { asset: string; a
     const settled = placed.filter((t) => exOf(t) <= nowT).sort((a, b) => exOf(a) - exOf(b))
     const open = placed.filter((t) => t.index <= closedBars - 1 && exOf(t) > nowT)
     const base = useBal ? startBal : 0
-    let w = 0, eq = base, peak = base, low = base, dd = 0, streak = 0, bestW = 0, worstL = 0
+    let w = 0, ties = 0, eq = base, peak = base, low = base, dd = 0, streak = 0, bestW = 0, worstL = 0
     const curve: number[] = [base]
     for (const t of settled) {
       const st = sim.info.get(t)?.stake ?? stake
+      if (isTie(t)) { ties++; curve.push(eq); continue }
       const pnl = t.win ? st * (payout / 100) : -st
       eq += pnl; if (t.win) { w++; streak = streak > 0 ? streak + 1 : 1; bestW = Math.max(bestW, streak) } else { streak = streak < 0 ? streak - 1 : -1; worstL = Math.max(worstL, -streak) }
       peak = Math.max(peak, eq); low = Math.min(low, eq); dd = Math.max(dd, peak - eq); curve.push(eq)
@@ -337,7 +338,7 @@ export default function ReplayLab({ asset, assets, onError }: { asset: string; a
     const reserved = open.reduce((a, t) => a + (sim.info.get(t)?.stake ?? 0), 0)
     const skipped = baseTrades.filter((t) => sim.info.get(t)?.skipped && t.time + bsx <= nowT).length
     const wiped = useBal && sim.wipedAt !== null && nowT >= sim.wipedAt
-    return { settled, open, wins: w, losses: settled.length - w, wr: settled.length ? (w / settled.length) * 100 : null, pnl: eq - base, balance: eq, reserved, low, peak, dd, bestW, worstL, curve, skipped, wiped, be: (1 / (1 + payout / 100)) * 100 }
+    return { settled, open, wins: w, ties, losses: settled.length - w - ties, wr: settled.length > ties ? (w / (settled.length - ties)) * 100 : null, pnl: eq - base, balance: eq, reserved, low, peak, dd, bestW, worstL, curve, skipped, wiped, be: (1 / (1 + payout / 100)) * 100 }
   }, [baseTrades, closedBars, nowKey, stake, payout, sim, useBal, startBal, exOf, bsx])
 
   const total = candles?.length ?? 0
@@ -447,7 +448,7 @@ export default function ReplayLab({ asset, assets, onError }: { asset: string; a
           )}
           <div className="grid grid-cols-2 gap-x-3 gap-y-0.5">
             <span>trades</span><span className="text-right">{stats.settled.length}{stats.open.length ? ` (+${stats.open.length} open)` : ''}</span>
-            <span>wins / losses</span><span className="text-right"><b className="text-emerald-400">{stats.wins}</b> / <b className="text-rose-400">{stats.losses}</b></span>
+            <span>wins / losses</span><span className="text-right"><b className="text-emerald-400">{stats.wins}</b> / <b className="text-rose-400">{stats.losses}</b>{stats.ties ? <span className="text-[#4b5a72]"> (+{stats.ties} ties, refunded)</span> : null}</span>
             <span>win rate</span><span className="text-right">{stats.wr === null ? '-' : `${stats.wr.toFixed(1)}%`} <span className="text-[#4b5a72]">(break-even {stats.be.toFixed(1)}%)</span></span>
             <span>profit / loss</span><span className={`text-right ${stats.pnl >= 0 ? 'text-emerald-400' : 'text-rose-400'}`}>{stats.pnl >= 0 ? '+' : ''}{stats.pnl.toFixed(2)}</span>
             <span>max drawdown</span><span className="text-right">{stats.dd.toFixed(2)}</span>
@@ -469,7 +470,7 @@ export default function ReplayLab({ asset, assets, onError }: { asset: string; a
               {[...stats.open.map((t) => ({ t, open: true })), ...[...stats.settled].reverse().map((t) => ({ t, open: false }))].map(({ t, open }) => (
                 <tr key={t.index} className="cursor-pointer hover:bg-[#101a2b]" onClick={() => { setPlaying(false); seek(t.index + 1) }}>
                   <td>{baseTrades.indexOf(t) + 1}</td><td>{fmtT(t.time)}</td><td className={t.direction === 'call' ? 'text-emerald-400' : 'text-rose-400'}>{t.direction}</td><td>{fmtMin((t.expirySec ?? t.expiryBars * (data?.barSeconds ?? 60)) / 60)}</td><td>{t.entry}</td><td>{open ? '…' : t.exit}</td>
-                  <td className={open ? 'text-amber-300' : t.win ? 'text-emerald-400' : 'text-rose-400'}>{open ? `open · ${(sim.info.get(t)?.stake ?? stake).toFixed(2)}` : t.win ? `WIN +${(((sim.info.get(t)?.stake ?? stake) * payout) / 100).toFixed(2)}` : `LOSS -${(sim.info.get(t)?.stake ?? stake).toFixed(2)}`}</td>
+                  <td className={open ? 'text-amber-300' : t.win ? 'text-emerald-400' : isTie(t) ? 'text-[#7c8aa5]' : 'text-rose-400'}>{open ? `open · ${(sim.info.get(t)?.stake ?? stake).toFixed(2)}` : t.win ? `WIN +${(((sim.info.get(t)?.stake ?? stake) * payout) / 100).toFixed(2)}` : isTie(t) ? 'TIE · refunded' : `LOSS -${(sim.info.get(t)?.stake ?? stake).toFixed(2)}`}</td>
                 </tr>
               ))}
               {!baseTrades.length && <tr><td colSpan={7} className="py-2 text-[#4b5a72]">trades appear here as the replay plays</td></tr>}

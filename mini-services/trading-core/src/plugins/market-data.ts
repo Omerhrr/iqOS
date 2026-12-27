@@ -35,6 +35,7 @@ const ARCHIVE_CAP = 4000 // archive trim cap per asset|tf (auto-prune)
 /** 1m is what strategies are tested on: 4000 bars were under 3 trading days, 40,000 are 4-6 weeks (about 3 MB per pair) */
 export const ARCHIVE_CAPS: Record<string, number> = { '1m': 40_000 }
 const HISTORY_CHUNK = 1000 // the most candles IQ hands out per request
+const HISTORY_BUSY_MS = 600_000
 const HISTORY_PAUSE_MS = 1000 // between requests, so live prices and trades keep their turn on the one broker connection
 export interface HistoryFill {
   status: 'idle' | 'running' | 'done' | 'cancelled'; days: number; startedAt?: number; finishedAt?: number; current?: string
@@ -1374,14 +1375,28 @@ export class MarketDataService {
     return { ok: true }
   }
 
+  /** the 1000 archived 1m bars ending at `end`, when they are there without holes (a weekend is not a hole); null = fetch them */
+  private storedChunk(asset: string, end: number): Candle[] | null {
+    const rows = this.store?.getCandlesArchiveBefore?.(asset, '1m', end, HISTORY_CHUNK) ?? []
+    if (rows.length < HISTORY_CHUNK) return null
+    for (let i = 1; i <= rows.length; i++) {
+      const from = rows[i - 1].time, gap = (i < rows.length ? rows[i].time : end + 1) - from
+      const weekend = !isOtcTicker(asset) && gap >= 40 * 3600 && gap <= 75 * 3600 && [5, 6].includes(new Date((from + 60) * 1000).getUTCDay())
+      if (gap > 300 && !weekend) return null
+    }
+    return rows
+  }
+
   private async runHistory(job: HistoryFill, pauseMs = HISTORY_PAUSE_MS): Promise<void> {
     const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms))
     for (const p of job.pairs) {
       if (job.status !== 'running') return
       p.state = 'running'; job.current = p.asset
       const bucket = this.bucketNow(60), since = bucket - job.days * 86_400, cap = ARCHIVE_CAPS['1m']
-      let end = bucket - 1, oldest: Candle | null = null, fails = 0
+      let end = bucket - 1, oldest: Candle | null = null, fails = 0, busySince = 0
       while (job.status === 'running' && end > since && p.bars < cap) {
+        const have = this.storedChunk(p.asset, end)
+        if (have) { p.bars += have.length; oldest = have[0]; end = oldest.time - 1; p.from = new Date(oldest.time * 1000).toISOString(); await sleep(0); continue }
         let got: Candle[] | null = null, why = 'no answer'
         try {
           const url = `${this.liveUrl.replace(/\/$/, '')}/candles?asset=${encodeURIComponent(p.asset)}&tf=60&size=${HISTORY_CHUNK}&end=${end}`
@@ -1396,10 +1411,15 @@ export class MarketDataService {
           if (oldest && join && Math.abs(join.close / oldest.open - 1) > (oldest.time - join.time <= 600 ? 0.02 : 0.1)) { got = null; why = 'the prices did not join up with the newer candles' }
         }
         if (!got) {
+          // the one broker connection is shared with live prices and scans: "busy" means wait, not give up (up to 10 minutes)
+          if (/busy|timed? ?out|abort/i.test(why)) {
+            busySince ||= Date.now()
+            if (Date.now() - busySince < HISTORY_BUSY_MS) { p.note = 'waiting: the broker link is busy'; await sleep(pauseMs * 8); continue }
+          }
           if (++fails >= 4) { p.state = 'error'; p.note = `stopped after ${p.bars} candles: ${why}`; break }
           await sleep(pauseMs * 3); continue
         }
-        fails = 0
+        fails = 0; busySince = 0; p.note = undefined
         if (!got.length) { p.note = 'IQ has no older candles'; break }
         const rows = got.filter((c) => c.time >= since).map((c) => ({ asset: p.asset, tf: '1m', time: c.time, open: c.open, high: c.high, low: c.low, close: c.close, volume: Math.round(c.volume || 0) }))
         if (rows.length && !this.dbwOf()?.saveCandles(rows)) this.store?.saveCandles(rows)

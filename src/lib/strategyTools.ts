@@ -14,7 +14,25 @@ export function wilson(wins: number, n: number): [number, number] {
   const z = 1.96, p = wins / n, d = 1 + (z * z) / n, c = p + (z * z) / (2 * n), m = z * Math.sqrt((p * (1 - p)) / n + (z * z) / (4 * n * n))
   return [Math.max(0, (c - m) / d), Math.min(1, (c + m) / d)]
 }
-function side(t: ReplayTrade[]): Obj { const w = t.filter((x) => x.win).length; return { trades: t.length, wins: w, winRatePct: t.length ? pct(w / t.length) : null } }
+const isTie = (t: ReplayTrade): boolean => !t.win && t.entry !== undefined && t.entry === t.exit
+function side(all: ReplayTrade[]): Obj { const t = all.filter((x) => !isTie(x)), w = t.filter((x) => x.win).length; return { trades: t.length, wins: w, winRatePct: t.length ? pct(w / t.length) : null } }
+const PERIOD_SPLIT = 0.6
+
+/** one trade at a time, counted per UTC hour of entry, for the early 60% and the late 40% of the tested period: choose hours on `early`, believe them only if `late` agrees */
+export function hourTable(trades: ReplayTrade[], first: number, last: number, barSec: number): { early: number[][]; late: number[][] } {
+  const cut = first + (last - first) * PERIOD_SPLIT, blank = () => Array.from({ length: 24 }, () => [0, 0])
+  const out = { early: blank(), late: blank() }
+  for (const t of oneAtATime(trades)) {
+    if (isTie(t)) continue
+    const at = (t.time ?? 0) + barSec, row = out[(t.time ?? 0) < cut ? 'early' : 'late'][new Date(at * 1000).getUTCHours()]
+    row[0]++; if (t.win) row[1]++
+  }
+  return out
+}
+const hourView = (h: { early: number[][]; late: number[][] }): Obj => {
+  const sum = (r: number[][]) => { const n = r.reduce((s, x) => s + x[0], 0), w = r.reduce((s, x) => s + x[1], 0), [lo, hi] = wilson(w, n); return { trades: n, winRatePct: n ? pct(w / n) : null, likelyRangePct: n ? [pct(lo), pct(hi)] : null } }
+  return { early: sum(h.early), late: sum(h.late), columns: 'UTC hour, early trades, early win %, late trades, late win %', hours: h.early.map((e, i) => [i, e[0], e[0] ? pct(e[1] / e[0]) : null, h.late[i][0], h.late[i][0] ? pct(h.late[i][1] / h.late[i][0]) : null]) }
+}
 
 /** a signal that stays on fires again on the next candle: those trades share the same minutes, so they are not separate evidence. This keeps only trades that start after the previous one ended. */
 export function oneAtATime(trades: ReplayTrade[]): ReplayTrade[] {
@@ -24,9 +42,11 @@ export function oneAtATime(trades: ReplayTrade[]): ReplayTrade[] {
   return out
 }
 
-export function judge(trades: ReplayTrade[], payout: number): Obj {
+export function judge(all: ReplayTrade[], payout: number): Obj {
+  // exit = entry: the broker refunds the stake, so a tie is neither a win nor a loss
+  const trades = all.filter((t) => !isTie(t)), ties = all.length - trades.length
   const n = trades.length, wins = trades.filter((t) => t.win).length
-  const solo = oneAtATime(trades), sn = solo.length, sw = solo.filter((t) => t.win).length
+  const solo = oneAtATime(all).filter((t) => !isTie(t)), sn = solo.length, sw = solo.filter((t) => t.win).length
   const be = 1 / (1 + payout), [lo, hi] = wilson(sw, sn)
   let eq = 0, peak = 0, dd = 0, run = 0, worst = 0
   for (const t of trades) { eq += t.win ? payout : -1; peak = Math.max(peak, eq); dd = Math.max(dd, peak - eq); run = t.win ? 0 : run + 1; worst = Math.max(worst, run) }
@@ -36,7 +56,7 @@ export function judge(trades: ReplayTrade[], payout: number): Obj {
     : 'NOT PROVEN: the range includes break-even, so this can be luck'
   const mid = Math.floor(n / 2)
   return {
-    trades: n, wins, losses: n - wins, winRatePct: n ? pct(wins / n) : null, breakEvenPct: pct(be), oneTradeAtATime: { trades: sn, winRatePct: sn ? pct(sw / sn) : null, likelyRangePct: sn ? [pct(lo), pct(hi)] : null }, verdict,
+    trades: n, wins, losses: n - wins, ...(ties ? { tiesRefunded: ties } : {}), winRatePct: n ? pct(wins / n) : null, breakEvenPct: pct(be), oneTradeAtATime: { trades: sn, winRatePct: sn ? pct(sw / sn) : null, likelyRangePct: sn ? [pct(lo), pct(hi)] : null }, verdict,
     netPerDollarStake: Math.round(eq * 100) / 100, maxDrawdownStakes: Math.round(dd * 100) / 100, longestLosingStreak: worst,
     calls: side(trades.filter((t) => t.direction === 'call')), puts: side(trades.filter((t) => t.direction === 'put')),
     firstHalf: side(trades.slice(0, mid)), secondHalf: side(trades.slice(mid)),
@@ -44,7 +64,7 @@ export function judge(trades: ReplayTrade[], payout: number): Obj {
 }
 
 /** one /replay_run answer -> a short, judged summary (the raw answer carries every candle) */
-export function summariseReplay(r: unknown): Obj {
+export function summariseReplay(r: unknown, byHour = false): Obj {
   const d = (r ?? {}) as Obj
   if (d.ok !== true) return { ok: false, asset: d.asset, error: d.error ?? 'replay failed' }
   const trades = (d.trades as ReplayTrade[]) ?? [], candles = (d.candles as number[][]) ?? [], payout = Number(d.payout ?? 0.85)
@@ -53,7 +73,8 @@ export function summariseReplay(r: unknown): Obj {
     ok: true, asset: d.asset, tf: d.tf, strategy: d.label, from: day(candles[0]?.[0]), to: day(candles[candles.length - 1]?.[0]), candles: candles.length, payout, ...judge(trades, payout),
     lastTrades: trades.slice(-5).map((t) => ({ at: day(t.time), direction: t.direction, win: t.win, entry: t.entry, exit: t.exit })),
     ...(Array.isArray(d.unavailableSources) && d.unavailableSources.length ? { note: 'the script can only be judged on candle reads here; live-only sources read as none' } : {}),
-    _w: ((s) => [trades.length, trades.filter((t) => t.win).length, s.length, s.filter((t) => t.win).length])(oneAtATime(trades)),
+    ...(byHour && candles.length ? { _h: hourTable(trades, candles[0][0], candles[candles.length - 1][0], Number(d.barSeconds ?? 60)) } : {}),
+    _w: ((a, s) => [a.length, a.filter((t) => t.win).length, s.length, s.filter((t) => t.win).length])(trades.filter((t) => !isTie(t)), oneAtATime(trades).filter((t) => !isTie(t))),
   }
 }
 
@@ -84,8 +105,8 @@ export const STRATEGY_TOOLS: ToolSpec[] = [
   },
   {
     name: 'replay_strategy',
-    description: 'THE way to test a strategy: replays an MSL script (script) or a saved strategy (id) on real recorded candles, on one or several pairs, settling every trade at its exact expiry. Returns per pair: trades, win rate, the break-even rate for that payout, the result when only one trade is open at a time with the likely range of the true win rate (95%), drawdown, losing streak, calls vs puts, first vs second half, and a plain verdict, plus all pairs combined. Scripts that read bid/ask (tick.bought, tick.chase ...) are replayed on recorded quotes. Rules for honest use: judge on 100+ trades; tune on one set of pairs or dates and confirm on another; the more variants you try, the more likely one looks good by luck, so say how many you tried.',
-    args: '{"script": "call when ind.rsi(14)[-1] < 30\\nput when ind.rsi(14)[-1] > 70\\nconfidence = 60\\nexpiry = 3", "id": "", "assets": ["EURUSD", "GBPUSD"], "tf": "1m", "candles": 3000, "expiryMin": 3, "payout": 0.85, "inputs": {"rsiLen": 14}, "fade": false}',
+    description: 'THE way to test a strategy: replays an MSL script (script) or a saved strategy (id) on real recorded candles, on one or several pairs, settling every trade at its exact expiry. Returns per pair: trades, win rate, the break-even rate for that payout, the result when only one trade is open at a time with the likely range of the true win rate (95%), drawdown, losing streak, calls vs puts, first vs second half, and a plain verdict, plus all pairs combined. A tie (exit = entry) is refunded and left out of the win rate. byHour: true adds a table per UTC hour, split into the early 60% and late 40% of the period: pick hours on early, trust them only if late agrees. Scripts that read bid/ask (tick.bought, tick.chase ...) are replayed on recorded quotes. Rules for honest use: judge on 100+ trades; tune on one set of pairs or dates and confirm on another; the more variants you try, the more likely one looks good by luck, so say how many you tried.',
+    args: '{"script": "call when ind.rsi(14)[-1] < 30\\nput when ind.rsi(14)[-1] > 70\\nconfidence = 60\\nexpiry = 3", "id": "", "assets": ["EURUSD", "GBPUSD"], "tf": "1m", "candles": 3000, "expiryMin": 3, "payout": 0.85, "inputs": {"rsiLen": 14}, "fade": false, "byHour": false}',
     run: async (a) => {
       const script = String(a.script ?? ''), id = String(a.id ?? '')
       if (!script.trim() && !id) return { ok: false, error: 'pass script (MSL text) or id (a saved strategy)' }
@@ -98,7 +119,7 @@ export const STRATEGY_TOOLS: ToolSpec[] = [
       }
       const perPair: Obj[] = []
       for (const asset of assets) {
-        try { perPair.push(summariseReplay(await corePost('/replay_run', { ...body, asset }))) } catch (err) {
+        try { perPair.push(summariseReplay(await corePost('/replay_run', { ...body, asset }), a.byHour === true)) } catch (err) {
           if (!(err instanceof PendingJob)) { perPair.push({ ok: false, asset, error: (err as Error).message }); continue }
           perPair.push({ ok: false, asset, stillRunning: true, jobId: err.jobId, next: 'call job_result with this jobId in about 20 seconds' })
           const left = assets.slice(assets.indexOf(asset) + 1)
@@ -106,10 +127,18 @@ export const STRATEGY_TOOLS: ToolSpec[] = [
           break
         }
       }
+      let hours: { early: number[][]; late: number[][] } | undefined
+      for (const p of perPair) {
+        const h = p._h as typeof hours
+        if (!h) continue
+        p.byHour = hourView(h); delete p._h
+        if (!hours) hours = { early: h.early.map((x) => [...x]), late: h.late.map((x) => [...x]) }
+        else for (const k of ['early', 'late'] as const) h[k].forEach((x, i) => { hours![k][i][0] += x[0]; hours![k][i][1] += x[1] })
+      }
       let n = 0, w = 0, sn = 0, sw = 0
       for (const p of perPair) { const x = p._w as number[] | undefined; if (x) { n += x[0]; w += x[1]; sn += x[2]; sw += x[3] } delete p._w }
       const be = 1 / (1 + body.payout), [lo, hi] = wilson(sw, sn)
-      return { ok: perPair.some((p) => p.ok === true || p.stillRunning), combined: n ? { trades: n, wins: w, winRatePct: pct(w / n), breakEvenPct: pct(be), oneTradeAtATime: { trades: sn, winRatePct: pct(sw / sn), likelyRangePct: [pct(lo), pct(hi)] }, netPerDollarStake: Math.round((w * body.payout - (n - w)) * 100) / 100, pairsAboveBreakEven: `${perPair.filter((p) => Number(p.winRatePct) > Number(p.breakEvenPct)).length} of ${perPair.filter((p) => p.ok === true && Number(p.trades) > 0).length}` } : null, perPair }
+      return { ok: perPair.some((p) => p.ok === true || p.stillRunning), combined: n ? { ...(hours ? { byHour: hourView(hours) } : {}), trades: n, wins: w, winRatePct: pct(w / n), breakEvenPct: pct(be), oneTradeAtATime: { trades: sn, winRatePct: pct(sw / sn), likelyRangePct: [pct(lo), pct(hi)] }, netPerDollarStake: Math.round((w * body.payout - (n - w)) * 100) / 100, pairsAboveBreakEven: `${perPair.filter((p) => Number(p.winRatePct) > Number(p.breakEvenPct)).length} of ${perPair.filter((p) => p.ok === true && Number(p.trades) > 0).length}` } : null, perPair }
     },
   },
   {

@@ -54,4 +54,17 @@ test('pruning keeps a month of 1m and 4000 of the rest, on both the worker and t
     expect((store.archiveStatsForAsset('EURUSD') as any).perTf.map((x: any) => x.n)).toEqual([40_000, 4_000])
   }
 })
+test('a busy broker link is waited out, however many times it says so', async () => { const { p, rows } = await run(broker(now - 1500 * 60, { failFirst: 9 }), 30); expect(p.state).toBe('done'); expect(rows.length).toBe(1500) })
+test('candles already stored are not asked for again; a hole is', async () => {
+  const m = new MarketDataService() as any
+  const store = new Store(join(tmpdir(), `have-${Math.random().toString(36).slice(2)}.sqlite`))
+  const all = Array.from({ length: 5000 }, (_, i) => bar(now - 60 * (i + 1))).filter((c) => { const d = (now - c.time) / 60; return d < 2300 || d > 2500 })
+  store.saveCandles(all.map((c) => ({ asset: 'EURUSD', tf: '1m', ...c })))
+  const b = broker(now - 5000 * 60)
+  Object.assign(m, { store, mode: 'live', liveUrl: b.url, ctx: { log: () => {} }, dbwOf: () => null })
+  const job = { status: 'running', days: 30, pairs: [{ asset: 'EURUSD', state: 'waiting', bars: 0 }] }
+  await m.runHistory(job, 0); b.stop()
+  expect(b.calls()).toBeLessThanOrEqual(3)
+  expect(store.getCandlesArchive('EURUSD', '1m', 40_000).length).toBe(5000)
+})
 test('refuses without a live feed', () => { const m = new MarketDataService() as any; m.store = {}; expect(m.startHistory(['EURUSD'], 30).ok).toBe(false) })

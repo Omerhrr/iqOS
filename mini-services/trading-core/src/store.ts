@@ -1469,6 +1469,11 @@ export class Store {
     return rows.reverse().map((r) => ({ time: r.time, open: r.open, high: r.high, low: r.low, close: r.close, volume: r.volume }))
   }
 
+  /** the newest `limit` archived bars at or before `end` (ascending) */
+  getCandlesArchiveBefore(asset: string, tf: string, end: number, limit: number): Candle[] {
+    return (this.db.query('SELECT time, open, high, low, close, volume FROM candles_archive WHERE asset = ? AND tf = ? AND time <= ? ORDER BY time DESC LIMIT ?').all(asset, tf, end, limit) as Candle[]).reverse()
+  }
+
   /** Delete specific archived rows (the sim-bar cleaner). Returns how many rows were removed. */
   deleteCandleRows(asset: string, tf: string, times: number[]): number {
     if (!times.length) return 0

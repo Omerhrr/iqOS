@@ -1,8 +1,11 @@
 // IQAIR//OS - Replay Lab balance simulation (pure, so it is unit-tested): what stake each trade gets and whether the account is wiped out.
 // Cash is taken at entry and paid back (stake + profit) at settlement; a trade the cash can no longer cover is skipped; once nothing is left (and nothing is still open) the account is wiped out.
-export interface SimTrade { time: number; win: boolean; exitTime?: number; expiryBars: number }
+export interface SimTrade { time: number; win: boolean; entry?: number; exit?: number; exitTime?: number; expiryBars: number }
 export interface SimOpts { useBal: boolean; startBal: number; compound: boolean; stakePct: number; stake: number; payoutPct: number; barSec: number }
 export interface SimResult<T> { info: Map<T, { stake: number; skipped: boolean }>; wipedAt: number | null }
+
+/** the price ended exactly where it started: the broker gives the stake back */
+export const isTie = (t: { win: boolean; entry?: number; exit?: number }): boolean => !t.win && t.entry !== undefined && t.entry === t.exit
 
 export function simulateBalance<T extends SimTrade>(trades: T[], o: SimOpts): SimResult<T> {
   const exOf = (t: T) => t.exitTime ?? t.time + o.barSec + t.expiryBars * o.barSec
@@ -20,7 +23,7 @@ export function simulateBalance<T extends SimTrade>(trades: T[], o: SimOpts): Si
     st = Math.floor(Math.min(st, cash) * 100) / 100
     if (st < 1) { if (pending.length === 0) wipedAt = et; info.set(t, { stake: 0, skipped: true }); continue }
     cash -= st
-    pending.push({ ex: exOf(t), back: t.win ? st * (1 + o.payoutPct / 100) : 0 })
+    pending.push({ ex: exOf(t), back: t.win ? st * (1 + o.payoutPct / 100) : isTie(t) ? st : 0 })
     info.set(t, { stake: st, skipped: false })
   }
   // the last trades may be the ones that wipe the account: nothing left to pay back and no cash

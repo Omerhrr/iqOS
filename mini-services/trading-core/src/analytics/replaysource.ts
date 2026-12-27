@@ -98,13 +98,13 @@ function fadeScript(def: SetupDef, label: string, eb: number): Resolved {
 }
 
 
-export interface ReplayTradeOut { index: number; time: number; direction: 'call' | 'put'; confidence: number; entry: number; exit: number; win: boolean; expiryBars: number; /** exact expiry in seconds (1 min = 60, whatever the chart timeframe) */ expirySec: number; /** unix seconds the trade settles at (signal-bar close + expiry) */ exitTime: number }
+export interface ReplayTradeOut { index: number; time: number; direction: 'call' | 'put'; confidence: number; entry: number; exit: number; win: boolean; /** exit = entry: the stake is refunded, neither a win nor a loss */ tie?: boolean; expiryBars: number; /** exact expiry in seconds (1 min = 60, whatever the chart timeframe) */ expirySec: number; /** unix seconds the trade settles at (signal-bar close + expiry) */ exitTime: number }
 export interface RawSignal { index: number; direction: 'call' | 'put'; confidence?: number; expirySec: number }
 const SMC_WINDOW = 300
 const SMC_MIN = 60
 
 /** Settle signals at EXACT clock times: entry = the signal bar's close, exit = the price `expirySec` later - so a 1 minute expiry is 1 minute on a 1m, 5m or 1h chart alike.
- * Exit prices come from the chart's own bar closes and, where the chart is coarser than the expiry grid, from `fine` (1 minute candles). A tie is a loss; a fire whose
+ * Exit prices come from the chart's own bar closes and, where the chart is coarser than the expiry grid, from `fine` (1 minute candles). A tie (exit = entry) is not a win: `tie` marks it and the stake comes back, as the live settlement does; a fire whose
  * exit time has no price on either series (history gap, or beyond the data) is dropped rather than guessed. */
 export function settleExact(chart: Candle[], barSec: number, fine: Candle[], sigs: RawSignal[], fade: boolean): ReplayTradeOut[] {
   const closeAt = new Map<number, number>()
@@ -120,7 +120,7 @@ export function settleExact(chart: Candle[], barSec: number, fine: Candle[], sig
     if (exit === undefined) continue
     const d = fade ? (g.direction === 'call' ? 'put' : 'call') : g.direction
     const entry = bar.close
-    out.push({ index: g.index, time: bar.time, direction: d, confidence: g.confidence ?? 70, entry, exit, win: d === 'call' ? exit > entry : exit < entry, expiryBars: Math.max(1, Math.ceil(g.expirySec / barSec)), expirySec: g.expirySec, exitTime: exitTs })
+    out.push({ index: g.index, time: bar.time, direction: d, confidence: g.confidence ?? 70, entry, exit, win: d === 'call' ? exit > entry : exit < entry, ...(exit === entry ? { tie: true } : {}), expiryBars: Math.max(1, Math.ceil(g.expirySec / barSec)), expirySec: g.expirySec, exitTime: exitTs })
   }
   return out
 }
