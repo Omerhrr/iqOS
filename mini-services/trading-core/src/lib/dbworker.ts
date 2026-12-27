@@ -9,7 +9,7 @@ const CHUNK = 200 // rows per transaction: keeps each write lock short so the ma
 type Row = Record<string, unknown>
 
 ctx.onmessage = (e: MessageEvent) => {
-  const m = e.data as { id?: number; op: string; path?: string; rows?: Row[]; cap?: number; asset?: string; limit?: number; since?: number }
+  const m = e.data as { id?: number; op: string; path?: string; rows?: Row[]; cap?: number; perTf?: Record<string, number>; asset?: string; limit?: number; since?: number }
   try {
     if (m.op === 'open') {
       db = new Database(String(m.path), { create: true })
@@ -31,11 +31,11 @@ ctx.onmessage = (e: MessageEvent) => {
       const rows = m.rows ?? []
       for (let i = 0; i < rows.length; i += CHUNK) tx(rows.slice(i, i + CHUNK))
     } else if (m.op === 'pruneCandles') {
-      const cap = Number(m.cap)
-      const over = db.query('SELECT asset, tf, COUNT(*) n FROM candles_archive GROUP BY asset, tf HAVING n > ?').all(cap) as { asset: string; tf: string }[]
+      const cap = Number(m.cap), perTf = m.perTf ?? {}
+      const over = db.query('SELECT asset, tf, COUNT(*) n FROM candles_archive GROUP BY asset, tf HAVING n > ?').all(Math.min(cap, ...Object.values(perTf))) as { asset: string; tf: string; n: number }[]
       const del = db.prepare('DELETE FROM candles_archive WHERE asset = ? AND tf = ? AND time <= (SELECT time FROM candles_archive WHERE asset = ? AND tf = ? ORDER BY time DESC LIMIT 1 OFFSET ?)')
       let n = 0
-      for (const k of over) n += del.run(k.asset, k.tf, k.asset, k.tf, cap).changes
+      for (const k of over) { const c = perTf[k.tf] ?? cap; if (k.n > c) n += del.run(k.asset, k.tf, k.asset, k.tf, c).changes }
       result = n
     } else if (m.op === 'pruneTicks') {
       const cap = Number(m.cap)

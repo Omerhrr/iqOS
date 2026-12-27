@@ -269,8 +269,7 @@ function applyPayoutRead(reads: Record<string, MslSourceRead>, payout: number | 
 
 let btAsset: string | undefined
 function seriesUpTo(candles: Candle[], i: number, partners?: Record<string, Candle[]>): MslSeriesCtx {
-  const slice = candles.slice(0, i + 1)
-  const tNow = candles[i].time
+  const k = colsOf(candles), tNow = candles[i].time
   return {
     asset: btAsset,
     partner: partners
@@ -285,13 +284,19 @@ function seriesUpTo(candles: Candle[], i: number, partners?: Record<string, Cand
           return { open: ps.map((c) => c.open), high: ps.map((c) => c.high), low: ps.map((c) => c.low), close: ps.map((c) => c.close), volume: ps.map((c) => c.volume ?? 0), time: ps.map((c) => c.time) }
         }
       : undefined,
-    open: slice.map((c) => c.open),
-    high: slice.map((c) => c.high),
-    low: slice.map((c) => c.low),
-    close: slice.map((c) => c.close),
-    volume: slice.map((c) => c.volume ?? 0),
-    time: slice.map((c) => c.time),
+    open: k.open.slice(0, i + 1),
+    high: k.high.slice(0, i + 1),
+    low: k.low.slice(0, i + 1),
+    close: k.close.slice(0, i + 1),
+    volume: k.volume.slice(0, i + 1),
+    time: k.time.slice(0, i + 1),
   }
+}
+/** the last candle array as columns: copying a column prefix per bar is far cheaper than mapping the candles again */
+let cols: { src: Candle[]; open: number[]; high: number[]; low: number[]; close: number[]; volume: number[]; time: number[] } | undefined
+function colsOf(c: Candle[]): NonNullable<typeof cols> {
+  if (cols?.src !== c || cols.time.length !== c.length) cols = { src: c, open: c.map((x) => x.open), high: c.map((x) => x.high), low: c.map((x) => x.low), close: c.map((x) => x.close), volume: c.map((x) => x.volume ?? 0), time: c.map((x) => x.time) }
+  return cols
 }
 
 interface FiredSignal {
@@ -311,17 +316,40 @@ interface FiredSignal {
  * over the same candles, so `since()`/`streak()`'s own cross-bar state
  * (scoped to `runId`) stays a single continuous run exactly like a live
  * evaluator would see it, not an artificially chunked one. */
-function fireSignals(...a: Parameters<typeof fireSignalsInner>): ReturnType<typeof fireSignalsInner> {
+function fireSignals(candles: Candle[], ast: MslAst, reads: Record<string, MslSourceRead>, warmupBars: number, lastIdx: number, minConfidence: number, runId: string, partners?: Record<string, Candle[]>, inputs?: Record<string, MslInputValue>): FiredSignal[] {
   beginMslBacktest()
   const outer = backtestBars()
-  setBacktestBars(a[0])
+  const crossTf = makeCrossTf(candles), liveAt = makeLiveWindow(candles)
+  const out: FiredSignal[] = []
+  let errs: MslScriptErrors | undefined
+  let evaluated = 0
   try {
-    return fireSignalsInner(...a)
+    // Every bar recomputes its indicators over the history it is given, so one pass over a month of 1m candles costs n * n. Long runs go block by block: each bar sees at least LONG_LOOKBACK bars
+    // (a live evaluation sees fewer), while higher timeframes, ticks and the script's own state run through the whole history. Runs up to LONG_RUN bars are one block, exactly as before.
+    for (let from = warmupBars; from <= lastIdx;) {
+      const long = candles.length > LONG_RUN
+      const start = long ? Math.max(0, from - LONG_LOOKBACK) : 0
+      const to = long ? Math.min(lastIdx, start + LONG_LOOKBACK + LONG_BLOCK - 1) : lastIdx
+      const bars = long ? candles.slice(start, to + 1) : candles
+      const t0 = bars[0].time, t1 = bars[bars.length - 1].time
+      const near = long && partners ? Object.fromEntries(Object.entries(partners).map(([k, pc]) => [k, pc.filter((c) => c.time >= t0 && c.time <= t1)])) : partners
+      setBacktestBars(bars)
+      for (const f of fireSignalsInner(bars, ast, reads, from - start, to - start, minConfidence, runId, near, inputs, (i) => crossTf(i + start), (i) => liveAt(i + start))) out.push({ ...f, index: f.index + start })
+      evaluated += to - from + 1
+      if (lastFireErrors) errs = { count: (errs?.count ?? 0) + lastFireErrors.count, evaluated: 0, first: errs?.first ?? lastFireErrors.first, firstBarIndex: errs?.firstBarIndex ?? lastFireErrors.firstBarIndex + start }
+      from = to + 1
+    }
+    lastFireErrors = errs ? { ...errs, evaluated } : undefined
+    return out
   } finally {
+    clearMslState(runId)
     setBacktestBars(outer)
     endMslBacktest()
   }
 }
+const LONG_RUN = 5000, LONG_LOOKBACK = 3000, LONG_BLOCK = 1000
+/** higher-timeframe bars handed to one evaluation at most (same reason) */
+const HTF_LOOKBACK = 3000
 /** Cross-timeframe support for a pure candle-array backtest: a `<tf>` argument ("5m", "1h") is answered by AGGREGATING the same candles into that timeframe, and
  * only COMPLETED higher-timeframe bars (their window ended at or before the evaluated bar's close) are visible - no look-ahead. A timeframe that is not a whole
  * multiple of the candle spacing (or is not larger than it) stays unavailable and the call fails closed, exactly as before. */
@@ -396,7 +424,7 @@ function makeCrossTf(candles: Candle[]): (i: number) => (tf: string) => MslSerie
     const now = candles[i].time + base
     while (e.ptr < e.b.length && e.b[e.ptr].start + e.sec <= now) e.ptr++
     if (e.ptr === 0) return undefined
-    const sl = e.b.slice(0, e.ptr)
+    const sl = e.b.slice(Math.max(0, e.ptr - HTF_LOOKBACK), e.ptr)
     return { open: sl.map((x) => x.o), high: sl.map((x) => x.h), low: sl.map((x) => x.l), close: sl.map((x) => x.c), volume: sl.map((x) => x.v), time: sl.map((x) => x.start) }
   }
 }
@@ -413,14 +441,14 @@ function fireSignalsInner(
   minConfidence: number,
   runId: string,
   partners?: Record<string, Candle[]>,
-  inputs?: Record<string, MslInputValue>,
+  inputs: Record<string, MslInputValue> | undefined,
+  crossTf: ReturnType<typeof makeCrossTf>,
+  liveAt: ReturnType<typeof makeLiveWindow>,
 ): FiredSignal[] {
   const fired: FiredSignal[] = []
-  const crossTf = makeCrossTf(candles)
   lastFireErrors = undefined
   let errCount = 0, evaluated = 0, firstErr = '', firstErrBar = -1
-  const liveAt = makeLiveWindow(candles)
-  try {
+  {
     for (let i = warmupBars; i <= lastIdx; i++) {
       if ((i & 15) === 0) checkBudget('MSL backtest')
       const series = seriesUpTo(candles, i, partners)
@@ -434,8 +462,6 @@ function fireSignalsInner(
       if (out.confidence < minConfidence) continue
       fired.push({ index: i, direction: out.direction, confidence: out.confidence, ...(out.expiryMin !== undefined ? { expiryMin: out.expiryMin } : {}) })
     }
-  } finally {
-    clearMslState(runId)
   }
   if (errCount) lastFireErrors = { count: errCount, evaluated, first: firstErr, firstBarIndex: firstErrBar }
   return fired

@@ -56,7 +56,7 @@ export class DbWriter {
 
   saveCandles(rows: unknown[]): boolean { return this.post('saveCandles', { rows }) }
   saveTicks(rows: unknown[]): boolean { return this.post('saveTicks', { rows }) }
-  pruneCandles(cap: number): boolean { return this.post('pruneCandles', { cap }) }
+  pruneCandles(cap: number, perTf: Record<string, number> = {}): boolean { return this.post('pruneCandles', { cap, perTf }) }
   pruneTicks(cap: number): boolean { return this.post('pruneTicks', { cap }) }
   /** newest `limit` archived ticks of an asset (ascending); rejects if the worker is down - callers fall back to the store */
   getTicks(asset: string, limit: number, since?: number): Promise<{ ts: number; price: number; bid?: number | null; ask?: number | null; qb?: number | null; qa?: number | null }[]> { return this.call('getTicks', { asset, limit, since }) }

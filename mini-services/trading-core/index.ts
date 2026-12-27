@@ -162,6 +162,7 @@ import { tfSeconds } from './src/analytics/synthfeed'
 import { computeOutcomeMemory } from './src/analytics/outcomememory'
 import { computePulseBars } from './src/analytics/pulsebars'
 import { agentRequest, agentLocks, ownerRequest } from './src/lib/agentguard'
+import { ARCHIVE_CAPS } from './src/plugins/market-data'
 import { JOB_PATHS, createJob, finishJob, getJob, jobSnapshot, enterJob, runningJobs, cancelJob, listJobs, type JobRecord } from './src/lib/jobs'
 import { computeExpirySurface } from './src/analytics/expirysurface'
 import { EXPIRY_ORACLE_MIN_CANDLES } from './src/analytics/nextexpiry'
@@ -5139,6 +5140,9 @@ const httpServer = createServer(async (req, res) => {
 
       // ---------- archive: deep history ----------
 
+      // progress of the 1m history download (POST /history_fill)
+      if (path === '/history_fill') return json(200, { ok: true, ...market.historyStatus() })
+
       if (path === '/archive') {
         const store = kernel.context().use<{ archiveStats: () => unknown; archiveStatsForAsset: (asset: string) => unknown }>('storeRaw')
         const asset = q.get('asset')
@@ -5164,7 +5168,7 @@ const httpServer = createServer(async (req, res) => {
       }
 
 
-      // GET /archive_candles?asset=&tf=&limit= - ONLY bars the archive actually stored (oldest first, up to 5000), straight from the
+      // GET /archive_candles?asset=&tf=&limit= - ONLY bars the archive actually stored (oldest first, up to 40000), straight from the
       // sqlite table. Unlike /candles?deep=1 it never adds the synthetic gap-fill / prehistory the in-memory series is padded with, so
       // it is the route to export research data from. Whether an archived bar came from the broker or from a simulated-feed period is
       // not recorded, so a pair that was ever watched while the kernel ran in sim mode can still contain simulated bars.
@@ -5174,7 +5178,7 @@ const httpServer = createServer(async (req, res) => {
         const t = tfStrict(q.get('tf'))
         if (!asset) return json(400, { ok: false, error: 'asset is required' })
         if (t === null) return json(400, { ok: false, error: tfErr(q.get('tf')) })
-        const limit = Math.max(1, Math.min(Number(q.get('limit') ?? 4000) || 4000, 5000))
+        const limit = Math.max(1, Math.min(Number(q.get('limit') ?? 4000) || 4000, 40000))
         const candles = store
           .getCandlesArchive(asset, t, limit)
           .filter((c) => c && [c.time, c.open, c.high, c.low, c.close].every((v) => Number.isFinite(v)))
@@ -6964,7 +6968,7 @@ const httpServer = createServer(async (req, res) => {
           if (!rs.ok) return json(400, { ok: false, error: rs.error })
           const script = rs.script
           if (/\blive\s*\(\s*\)|\bbinance\s*\.\s*live\b|\bnow(?:Volume|Buy|Sell|Delta|DeltaPct|Trades|Poc|Open|High|Low)\s*\(|\bage\s*\(\s*\)/.test(script)) return json(200, { ok: false, error: `'${rs.label}' reads the bar that is still forming (live() / age() / now*()), which only exists in the live Omni Trader - a replay only has closed candles, so it cannot be replayed. Pick another strategy, or remove those live reads.` })
-          const candleCount = Math.max(100, Math.min(5000, Math.round(Number(body.candles) || 1500)))
+          const candleCount = Math.max(100, Math.min(40000, Math.round(Number(body.candles) || 1500)))
           const candles = market.getCandlesDeep(asset, tfv, candleCount, true)
           const barSec = TIMEFRAME_SECONDS[tfv]
           const warm = body.warmupBars !== undefined ? Math.max(1, Math.round(Number(body.warmupBars))) : 60
@@ -7076,7 +7080,7 @@ const httpServer = createServer(async (req, res) => {
           const asset = String(body.asset ?? market.activeAsset)
           const script = String(body.script ?? '')
           if (!script.trim()) return json(400, { ok: false, error: 'script is required' })
-          const candleCount = Math.max(100, Math.min(5000, Math.round(Number(body.candles) || 1500)))
+          const candleCount = Math.max(100, Math.min(40000, Math.round(Number(body.candles) || 1500)))
           const candles = market.getCandlesDeep(asset, tfv, candleCount, true)
           // `smt.*("PARTNER")`: load each literally-named partner pair's candles (same tf, same depth) so the backtester can hand each evaluated bar the
           // partner bars that were already open at its time. At most 6 partners; a name that is not a quoted literal cannot be preloaded.
@@ -7326,9 +7330,16 @@ const httpServer = createServer(async (req, res) => {
       // ---------- archive control ----------
 
       if (path === '/archive_prune') {
-        const store = kernel.context().use<{ pruneArchive: (cap: number) => number }>('storeRaw')
-        const cap = Math.max(200, Math.min(Number(body.cap ?? 4000), 20000))
-        return json(200, { ok: true, cap, removed: store.pruneArchive(cap) })
+        const store = kernel.context().use<{ pruneArchive: (cap: number, perTf?: Record<string, number>) => number }>('storeRaw')
+        const cap = Math.max(200, Math.min(Number(body.cap ?? 4000), 40000))
+        return json(200, { ok: true, cap, removed: store.pruneArchive(cap, body.cap === undefined ? ARCHIVE_CAPS : {}) })
+      }
+
+      // POST /history_fill {assets: ["EURUSD"], days?: 30} | {cancel: true} - downloads older 1m candles from IQ into the archive, in the background. GET /history_fill shows progress.
+      if (path === '/history_fill') {
+        if (body.cancel === true) { market.cancelHistory(); return json(200, { ok: true, ...market.historyStatus() }) }
+        const r = market.startHistory(Array.isArray(body.assets) ? body.assets.map(String) : [], Number(body.days ?? 30))
+        return json(200, r.ok ? { ok: true, ...market.historyStatus() } : r)
       }
     }
 

@@ -1465,7 +1465,7 @@ export class Store {
   getCandlesArchive(asset: string, tf: string, limit: number): Candle[] {
     const rows = this.db
       .query('SELECT time, open, high, low, close, volume FROM candles_archive WHERE asset = ? AND tf = ? ORDER BY time DESC LIMIT ?')
-      .all(asset, tf, Math.max(1, Math.min(limit, 5000))) as { time: number; open: number; high: number; low: number; close: number; volume: number }[]
+      .all(asset, tf, Math.max(1, Math.min(limit, 40_000))) as { time: number; open: number; high: number; low: number; close: number; volume: number }[]
     return rows.reverse().map((r) => ({ time: r.time, open: r.open, high: r.high, low: r.low, close: r.close, volume: r.volume }))
   }
 
@@ -1587,18 +1587,18 @@ export class Store {
     return tx(over)
   }
 
-  /** Trim every asset|tf key to its newest `cap` bars. Returns removed rows. */
-  pruneArchive(cap: number): number {
+  /** Trim every asset|tf key to its newest `cap` bars; `perTf` gives a timeframe its own cap (1m keeps about a month). Returns removed rows. */
+  pruneArchive(cap: number, perTf: Record<string, number> = {}): number {
     const over = this.db
       .query('SELECT asset, tf, COUNT(*) n FROM candles_archive GROUP BY asset, tf HAVING n > ?')
-      .all(cap) as { asset: string; tf: string; n: number }[]
+      .all(Math.min(cap, ...Object.values(perTf))) as { asset: string; tf: string; n: number }[]
     if (!over.length) return 0
     const del = this.db.prepare(
       'DELETE FROM candles_archive WHERE asset = ? AND tf = ? AND time <= (SELECT time FROM candles_archive WHERE asset = ? AND tf = ? ORDER BY time DESC LIMIT 1 OFFSET ?)'
     )
     const tx = this.db.transaction((batch: typeof over) => {
       let n = 0
-      for (const k of batch) n += del.run(k.asset, k.tf, k.asset, k.tf, cap - 1).changes
+      for (const k of batch) { const c = perTf[k.tf] ?? cap; if (k.n > c) n += del.run(k.asset, k.tf, k.asset, k.tf, c).changes }
       return n
     })
     return tx(over)

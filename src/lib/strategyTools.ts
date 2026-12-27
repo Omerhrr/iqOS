@@ -92,7 +92,7 @@ export const STRATEGY_TOOLS: ToolSpec[] = [
       const assets = [...new Set((Array.isArray(a.assets) ? a.assets : [a.asset ?? 'EURUSD']).map((x) => String(x).toUpperCase()).filter(Boolean))].slice(0, 10)
       const mode = a.fade === true ? { mode: 'fade' } : {}
       const body = {
-        source: script.trim() ? { kind: 'script', script, ...mode } : { kind: 'saved', id, ...mode }, tf: String(a.tf ?? '1m'), candles: Math.max(200, Math.min(5000, Number(a.candles) || 3000)),
+        source: script.trim() ? { kind: 'script', script, ...mode } : { kind: 'saved', id, ...mode }, tf: String(a.tf ?? '1m'), candles: Math.max(200, Math.min(40_000, Number(a.candles) || 3000)),
         payout: Number(a.payout) > 0 && Number(a.payout) <= 1 ? Number(a.payout) : 0.85,
         ...(Number(a.expiryMin) > 0 ? { expiryMin: Number(a.expiryMin) } : {}), ...(a.inputs && typeof a.inputs === 'object' ? { inputs: a.inputs } : {}),
       }
@@ -111,6 +111,13 @@ export const STRATEGY_TOOLS: ToolSpec[] = [
       const be = 1 / (1 + body.payout), [lo, hi] = wilson(sw, sn)
       return { ok: perPair.some((p) => p.ok === true || p.stillRunning), combined: n ? { trades: n, wins: w, winRatePct: pct(w / n), breakEvenPct: pct(be), oneTradeAtATime: { trades: sn, winRatePct: pct(sw / sn), likelyRangePct: [pct(lo), pct(hi)] }, netPerDollarStake: Math.round((w * body.payout - (n - w)) * 100) / 100, pairsAboveBreakEven: `${perPair.filter((p) => Number(p.winRatePct) > Number(p.breakEvenPct)).length} of ${perPair.filter((p) => p.ok === true && Number(p.trades) > 0).length}` } : null, perPair }
     },
+  },
+  {
+    name: 'history_download',
+    description: 'Download older 1-minute candles from IQ into the archive, so replays have weeks instead of days (up to 45 days, about 40 seconds per pair for a month, max 20 pairs, runs in the background). Pass assets to start; call it without assets to see progress; cancel: true stops it. Check first with archive_status {"asset": "EURUSD"} what is already there. Needs the live IQ feed.',
+    args: '{"assets": ["EURUSD", "GBPUSD"], "days": 30, "cancel": false}',
+    run: async (a) => a.cancel === true ? corePost('/history_fill', { cancel: true })
+      : Array.isArray(a.assets) && a.assets.length ? corePost('/history_fill', { assets: a.assets, days: Number(a.days) || 30 }) : coreGet('/history_fill'),
   },
   {
     name: 'job_result',

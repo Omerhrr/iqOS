@@ -32,6 +32,14 @@ const BRAIN_ROTATE_PER_POLL = 5
 const UNIVERSE_ROTATE_PER_POLL = 6
 const ARCHIVE_DEEP = 4000 // max bars hydrated/read from the sqlite archive per asset|tf
 const ARCHIVE_CAP = 4000 // archive trim cap per asset|tf (auto-prune)
+/** 1m is what strategies are tested on: 4000 bars were under 3 trading days, 40,000 are 4-6 weeks (about 3 MB per pair) */
+export const ARCHIVE_CAPS: Record<string, number> = { '1m': 40_000 }
+const HISTORY_CHUNK = 1000 // the most candles IQ hands out per request
+const HISTORY_PAUSE_MS = 1000 // between requests, so live prices and trades keep their turn on the one broker connection
+export interface HistoryFill {
+  status: 'idle' | 'running' | 'done' | 'cancelled'; days: number; startedAt?: number; finishedAt?: number; current?: string
+  pairs: { asset: string; state: 'waiting' | 'running' | 'done' | 'error'; bars: number; from?: string; note?: string }[]
+}
 const ARCHIVE_FLUSH_MS = 5000 // batched write cadence
 const ARCHIVE_PRUNE_FLUSHES = 60 // ~every 5 minutes
 const GAP_FILL_MAX = 720 // max synthetic gap-fill bars per key on boot (12h of 1m)
@@ -598,7 +606,7 @@ export class MarketDataService {
     this.flushCount += 1
     if (this.flushCount % ARCHIVE_PRUNE_FLUSHES === 0) {
       try {
-        if (!this.dbwOf()?.pruneCandles(ARCHIVE_CAP)) this.store.pruneArchive(ARCHIVE_CAP)
+        if (!this.dbwOf()?.pruneCandles(ARCHIVE_CAP, ARCHIVE_CAPS)) this.store.pruneArchive(ARCHIVE_CAP, ARCHIVE_CAPS)
       } catch {
         // pruning is best-effort
       }
@@ -1350,6 +1358,60 @@ export class MarketDataService {
     }
   }
 
+  // ---- history download: older 1m candles from IQ into the archive, on request, one pair at a time ----
+  private fill: HistoryFill = { status: 'idle', days: 0, pairs: [] }
+  historyStatus(): HistoryFill { return this.fill }
+  cancelHistory(): void { if (this.fill.status === 'running') this.fill.status = 'cancelled' }
+  startHistory(assets: string[], days: number): { ok: boolean; error?: string } {
+    if (!this.store) return { ok: false, error: 'no archive attached' }
+    if (this.mode !== 'live') return { ok: false, error: 'the IQ feed is not live - connect IQ first' }
+    if (this.fill.status === 'running') return { ok: false, error: `a download is already running (${this.fill.current ?? 'starting'})` }
+    const list = [...new Set(assets.map((a) => String(a).trim().toUpperCase()).filter(Boolean))].slice(0, 20)
+    if (!list.length) return { ok: false, error: 'assets (one or more pairs) is required' }
+    const job: HistoryFill = { status: 'running', days: Math.max(1, Math.min(45, Math.round(days) || 30)), startedAt: Date.now(), pairs: list.map((asset) => ({ asset, state: 'waiting', bars: 0 })) }
+    this.fill = job
+    void this.runHistory(job).catch((err) => this.ctx.log('market-data', `history download stopped: ${(err as Error).message}`)).finally(() => { if (job.status === 'running') job.status = 'done'; job.current = undefined; job.finishedAt = Date.now() })
+    return { ok: true }
+  }
+
+  private async runHistory(job: HistoryFill, pauseMs = HISTORY_PAUSE_MS): Promise<void> {
+    const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms))
+    for (const p of job.pairs) {
+      if (job.status !== 'running') return
+      p.state = 'running'; job.current = p.asset
+      const bucket = this.bucketNow(60), since = bucket - job.days * 86_400, cap = ARCHIVE_CAPS['1m']
+      let end = bucket - 1, oldest: Candle | null = null, fails = 0
+      while (job.status === 'running' && end > since && p.bars < cap) {
+        let got: Candle[] | null = null, why = 'no answer'
+        try {
+          const url = `${this.liveUrl.replace(/\/$/, '')}/candles?asset=${encodeURIComponent(p.asset)}&tf=60&size=${HISTORY_CHUNK}&end=${end}`
+          const r = await fetch(url, { signal: AbortSignal.timeout(30_000) }).then((x) => x.json()) as { ok?: boolean; error?: string; candles?: Candle[] }
+          if (r?.ok && Array.isArray(r.candles)) got = r.candles; else why = String(r?.error ?? why)
+        } catch (err) { why = (err as Error).message }
+        if (got) {
+          // only closed bars older than what is already here; the newest one must join up with the next bar we hold - otherwise the broker answered for another pair
+          const cut: number = oldest ? oldest.time : bucket
+          got = got.filter((c) => c && validCandle(c) && c.time < cut && c.time % 60 === 0)
+          const join: Candle | undefined = got[got.length - 1]
+          if (oldest && join && Math.abs(join.close / oldest.open - 1) > (oldest.time - join.time <= 600 ? 0.02 : 0.1)) { got = null; why = 'the prices did not join up with the newer candles' }
+        }
+        if (!got) {
+          if (++fails >= 4) { p.state = 'error'; p.note = `stopped after ${p.bars} candles: ${why}`; break }
+          await sleep(pauseMs * 3); continue
+        }
+        fails = 0
+        if (!got.length) { p.note = 'IQ has no older candles'; break }
+        const rows = got.filter((c) => c.time >= since).map((c) => ({ asset: p.asset, tf: '1m', time: c.time, open: c.open, high: c.high, low: c.low, close: c.close, volume: Math.round(c.volume || 0) }))
+        if (rows.length && !this.dbwOf()?.saveCandles(rows)) this.store?.saveCandles(rows)
+        p.bars += rows.length
+        oldest = got[0]; end = oldest.time - 1
+        p.from = new Date(Math.max(oldest.time, since) * 1000).toISOString()
+        await sleep(pauseMs)
+      }
+      if (p.state === 'running') p.state = job.status === 'running' ? 'done' : 'waiting'
+    }
+  }
+
   /**
    * SIM-BAR CLEANER for the archive. Measures the broker's quote precision on fresh sidecar bars, then finds archived bars (every timeframe) with a longer float tail than any real quote can have
    * (see analytics/simfilter.ts) and, only when `apply` is true, deletes them from the archive and from memory. Dry run by default. Needs the LIVE feed (the precision is measured on real bars).
@@ -1365,7 +1427,7 @@ export class MarketDataService {
     let totalRows = 0, totalSim = 0
     const bad = new Map<string, number[]>()
     for (const tf of ALL_TIMEFRAMES) {
-      const rows = this.store.getCandlesArchive(asset, tf, ARCHIVE_DEEP)
+      const rows = this.store.getCandlesArchive(asset, tf, ARCHIVE_CAPS[tf] ?? ARCHIVE_DEEP)
       const times = simTimes(rows, dec)
       totalRows += rows.length
       totalSim += times.length
