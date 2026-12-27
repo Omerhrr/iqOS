@@ -1231,7 +1231,10 @@ export class MarketDataService {
   }
 
   private getCandlesDeepRaw(asset: string, tf: Timeframe, limit = 2200, closedOnly = false): Candle[] {
-    const live = this.getCandles(asset, tf, limit, closedOnly)
+    // On a live feed the generated filler (seed, up to 12 h of gap-fill after downtime) stays in memory until the pair's first live tick, which on a weekend is days away.
+    // Charts may show it; research must not: backtests and replays would settle trades on made-up prices. In sim mode everything is simulated, so it stays.
+    const mem = this.getCandles(asset, tf, limit, closedOnly)
+    const live = this.mode === 'live' ? mem.filter((c) => !this.synthBars.has(c)) : mem
     let out: Candle[]
     if (!this.store) {
       out = live

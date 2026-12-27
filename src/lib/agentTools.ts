@@ -1577,7 +1577,7 @@ export const TOOLS: ToolSpec[] = [
     name: 'archive_status',
     description: 'Candle archive depth: total archived bars, distinct asset|tf keys, the deepest series (rows + time coverage per key) and per-timeframe totals. Research (optimize/walkforward) reads through this archive - check it before heavy validation: long-warmup strategies (markov family) need ~1800+ bars for multi-fold walk-forward, and depth grows while the OS runs. IMPORTANT: without "asset", the "top" list only shows the BUSIEST 12 asset|tf keys across the ENTIRE archive - a thin/rarely-viewed instrument being absent from it is NOT proof it has zero bars at some timeframe, it just did not make the top 12 globally. To actually answer "does asset X have data at tf Y" (or "why is there no 1m for X"), pass "asset" - this returns assetStats.perTf, a complete per-timeframe breakdown (bars + oldest/newest) for that ONE instrument, with no top-12 cutoff.',
     args: '{"asset": "AAPL-OTC"}',
-    run: (a) => coreGet(`/archive${a.asset ? `?asset=${encodeURIComponent(String(a.asset))}` : ''}`),
+    run: (a) => coreGet(`/archive${a.asset ? `?asset=${encodeURIComponent(String(a.asset))}` : '?global=1'}`),
   },
   // ---------- generative UI ----------
   {

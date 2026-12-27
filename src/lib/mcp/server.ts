@@ -26,7 +26,7 @@ const DIRECT: Record<string, string | null> = {
   meta_strategy_test_script: 'Check an MSL script on one pair right now without saving it: returns whether it parses, the direction it gives at this moment and a trace, or the exact error with its line. Do this before replay_strategy. It says nothing about whether the strategy wins.',
   meta_strategy_save: 'Save an MSL strategy into iqOS (name + script). It gets an id starting with "meta:ai-". Pass that id to update your own strategy; the owner\'s strategies can not be overwritten. Test it first with meta_strategy_test_script and replay_strategy. Saving does not start any trading.',
   list_instruments: null, analyze_market: null, screener_scan: null, autopilot_status: null,
-  bot_create: 'Create or change an Autopilot bot (PRACTICE account only). Main fields: name, watchlist (pairs), strategyId (e.g. "meta:ai-..."), tf, kind (binary|turbo|digital), stake, expiryBars, live (true = check inside the candle, for tick / bid-ask scripts), maxOpen, cooldownSec, dailyLossLimit, enabled, id (to change one). force: true skips the research gate, which script strategies always fail: use it only after the owner agreed. Ask the owner before starting a bot.',
+  bot_create: 'Create or change an Autopilot bot (PRACTICE account only). Main fields: name, watchlist (pairs), strategyId (e.g. "meta:ai-..."), tf, kind (binary|turbo|digital), stake, expiryMin (the script\'s own expiry line is ignored by bots), live (true = check inside the candle, for tick / bid-ask scripts), maxOpen, cooldownSec, dailyLossLimit, enabled, id (to change one). force: true skips the research gate, which script strategies always fail: use it only after the owner agreed. Ask the owner before starting a bot.',
   bot_toggle: 'Start (enabled: true) or stop (enabled: false) an Autopilot bot by id. PRACTICE account only.',
 }
 const find = (name: string): ToolSpec | undefined => (READ.has(name) || CHANGE.has(name) ? TOOLS.find((t) => t.name === name) : undefined)
@@ -53,12 +53,30 @@ export function schemaFromExample(args: string): Record<string, unknown> {
   return ex && typeof ex === 'object' && !Array.isArray(ex) ? of(ex) : { type: 'object', properties: {} }
 }
 
+/** fields the Copilot's example leaves out (its prompt explains them), but another AI only learns from the schema */
+const EXTRA_FIELDS: Record<string, Record<string, unknown>> = {
+  meta_strategy_save: {
+    script: { type: 'string', description: 'the MSL script (use this; mode + conditions is the older way without a script)' },
+    id: { type: 'string', description: 'only to update your own strategy, e.g. meta:ai-ema-pullback' },
+  },
+  bot_create: {
+    id: { type: 'string', description: 'only to change an existing bot' }, stake: { type: 'number', description: 'money per trade, e.g. 1' },
+    expiryMin: { type: 'number', enum: [1, 2, 3, 4, 5, 15, 30, 45, 60], description: 'expiry in minutes for binary / turbo. A bot IGNORES the expiry line inside a script, so set this to the expiry you replayed with' },
+    live: { type: 'boolean', description: 'check inside the candle (tick / bid-ask scripts)' },
+    cooldownSec: { type: 'number', description: 'e.g. 60' }, dailyLossLimit: { type: 'number', description: 'stop for the day after losing this much, e.g. 10' },
+  },
+}
+export function schemaOf(t: ToolSpec): Record<string, unknown> {
+  const s = schemaFromExample(t.args), extra = EXTRA_FIELDS[t.name]
+  return extra ? { ...s, properties: { ...(s.properties as object), ...extra } } : s
+}
+
 const obj = (properties: Record<string, unknown>, required: string[] = []) => ({ type: 'object', properties, required })
 export function listTools(): Record<string, unknown>[] {
   const direct = Object.entries(DIRECT).map(([name, text]) => {
     const t = find(name) as ToolSpec
     const change = CHANGE.has(name)
-    return { name, description: text ?? t.description, inputSchema: schemaFromExample(t.args), annotations: { title: name.replace(/_/g, ' '), readOnlyHint: !change, destructiveHint: change, openWorldHint: false } }
+    return { name, description: text ?? t.description, inputSchema: schemaOf(t), annotations: { title: name.replace(/_/g, ' '), readOnlyHint: !change, destructiveHint: change, openWorldHint: false } }
   })
   const call = obj({ name: { type: 'string', description: 'tool name from find_tools' }, args: { type: 'object', description: 'its arguments' } }, ['name'])
   return [

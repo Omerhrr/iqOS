@@ -20,6 +20,8 @@ describe('tool lists', () => {
   })
   it('argument examples become schemas', () => {
     expect(S.schemaFromExample('{"asset": "EURUSD", "n": 3, "l": ["a"], "tf": "1m|5m"} (all optional)')).toEqual({ type: 'object', properties: { asset: { type: 'string', description: 'e.g. EURUSD' }, n: { type: 'number', description: 'e.g. 3' }, l: { type: 'array', items: { type: 'string', description: 'e.g. a' } }, tf: { type: 'string', description: 'one of 1m|5m' } } })
+    const save = S.listTools().find((t) => t.name === 'meta_strategy_save') as any
+    expect(save.inputSchema.properties.script.type).toBe('string'); expect(save.inputSchema.properties.name.type).toBe('string')
     for (const t of S.listTools()) expect((t.inputSchema as any).type).toBe('object')
   })
 })
