@@ -26,6 +26,7 @@ import { brokerSettleDecision, type BrokerLookupResult } from '../analytics/brok
 import { brokerNowMs, noteOrderRtt, orderLeadMs, sleepUntilBroker, startBrokerClockSync, brokerClockInfo } from '../lib/brokerclock'
 import { DEFAULT_ENTRY_TIMING, normalizeEntryTiming, planEntry, predictNominal, describePlan, type EntryTimingConfig, type EntryPlan } from '../analytics/entrytiming'
 import { isOtcTicker } from '../lib/otc'
+import { isAgentLocked, DEMO_LOCK_MSG } from '../lib/agentguard'
 
 export interface RiskConfig {
   maxStake: number
@@ -146,6 +147,11 @@ export class ExecutionService {
   }
 
   // ---------- account ----------
+
+  /** paper ledger or an IQ PRACTICE balance. Anything that is not clearly practice counts as real. */
+  onPractice(): boolean { return this.accountSource !== 'iq' || String(this.store.getAccount().balanceMode ?? '').toUpperCase() === 'PRACTICE' }
+  /** a bot / trader an outside AI touched may not spend real money (lib/agentguard.ts) */
+  private demoLocked(note: string | undefined): boolean { return isAgentLocked(note) && String(this.store.getAccount().balanceMode ?? '').toUpperCase() !== 'PRACTICE' }
 
   account(): AccountState {
     const src = this.accountSource
@@ -456,6 +462,7 @@ export class ExecutionService {
       } catch { /* otcwatch plugin not loaded - gate off */ }
     }
     const mode = req.mode ?? 'paper'
+    if (mode === 'live' && this.demoLocked(req.note)) return { ok: false, error: DEMO_LOCK_MSG }
     // THE BUG: riskCheck() (daily-loss limit, max stake, max concurrent
     // positions, loss-streak cooldown, sentinel pre-trade, market-hours) used
     // to run only on this paper path - a live order went straight to the
@@ -719,6 +726,8 @@ export class ExecutionService {
           timingNote = `broker rule: a ${expiryMin} min order landing now runs ~${pr.remainingSec} s${pr.boundaryJumped ? ' (it jumps a boundary: entered in the last 30 s of the minute)' : ''}`
         }
       }
+      // asked again at the last moment: entry timing can hold an order for a while, and the account may have been switched meanwhile
+      if (this.demoLocked(req.note)) return { ok: false, error: DEMO_LOCK_MSG }
       sentToBroker = true
       const tradeBody = {
         asset: symbol,
@@ -762,7 +771,7 @@ export class ExecutionService {
       }
       const orderId = String(data.order_id)
       // COPY TRADING: repeat this exact order on every activated follower account (plugins/copytrade.ts). Fire and forget - it never delays or fails the master order.
-      try { this.ctx.use<{ mirror: (o: { body: Record<string, unknown>; masterOrderId: string; asset: string }) => void }>('copytrade').mirror({ body: tradeBody as Record<string, unknown>, masterOrderId: orderId, asset: req.asset }) } catch { /* copy trading not loaded */ }
+      try { this.ctx.use<{ mirror: (o: { body: Record<string, unknown>; masterOrderId: string; asset: string; practiceOnly?: boolean }) => void }>('copytrade').mirror({ body: tradeBody as Record<string, unknown>, masterOrderId: orderId, asset: req.asset, practiceOnly: isAgentLocked(req.note) }) } catch { /* copy trading not loaded */ }
       if (typeof data.timing?.rttMs === 'number') noteOrderRtt(data.timing.rttMs)
       // THE REROUTE BUG: the sidecar's /trade handler silently reroutes an
       // options-family order to whichever instrument family the account

@@ -137,6 +137,26 @@ limiting and an append-only audit trail.
    - Telegram alert bridge (needs a bot token from you).
    - Consistent SQLite snapshot backups of the kernel's data volume.
 
+## MCP connector (Claude and other AI apps)
+
+Lets an outside AI use the Copilot's tools at `https://iqos.rogan.live/api/mcp`.
+
+1. Make a key and rebuild:
+   ```bash
+   echo "MCP_KEY=$(openssl rand -hex 24)" >> .env
+   bash deploy/rebuild-dev.sh
+   ```
+2. Let Claude's servers past the site password: see the `@mcp` block in `deploy/Caddyfile.snippet`, then reload Caddy.
+3. In Claude: Settings -> Connectors -> Add custom connector -> `https://iqos.rogan.live/api/mcp`. iqOS shows a consent page; type the key there.
+
+What it may do is decided in the kernel (`mini-services/trading-core/src/lib/agentguard.ts`), not only in the tool list:
+- Research and saving its OWN strategies (`meta:ai-*`, `custom:ai-*`, `msl_ai_*`): always.
+- Bots and traders: only while the account is PRACTICE or paper. Everything it touches gets a **demo lock**: on a REAL account its orders are refused, and never copied to real follower accounts, until you press Start on that bot / trader yourself.
+- Trades, account switching, risk limits, copy trading, logins, chats: never.
+
+To sign every app out: change `MCP_KEY` in `.env` and run `docker compose up -d iqos-web`. To switch it off: remove the line. Command-line apps can send the key directly as `Authorization: Bearer <key>`.
+Another app's sign-in address can be allowed with `MCP_REDIRECTS=https://...` (comma separated).
+
 ## LIVE mode (IQ Option) - the `live/` sidecar
 
 `live/iqair_sidecar.py` bridges the kernel to IQ Option via the `iqair`

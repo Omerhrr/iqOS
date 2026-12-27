@@ -161,6 +161,7 @@ import { estimateTwinParams, generateOtcTwin } from './src/analytics/otcTwin'
 import { tfSeconds } from './src/analytics/synthfeed'
 import { computeOutcomeMemory } from './src/analytics/outcomememory'
 import { computePulseBars } from './src/analytics/pulsebars'
+import { agentRequest, agentLocks, ownerRequest } from './src/lib/agentguard'
 import { JOB_PATHS, createJob, finishJob, getJob, jobSnapshot, enterJob, runningJobs, cancelJob, listJobs, type JobRecord } from './src/lib/jobs'
 import { computeExpirySurface } from './src/analytics/expirysurface'
 import { EXPIRY_ORACLE_MIN_CANDLES } from './src/analytics/nextexpiry'
@@ -1030,6 +1031,41 @@ const httpServer = createServer(async (req, res) => {
     }
   }
 
+  // ---- outside AI (the MCP connector, src/lib/agentguard.ts): research always, bots only on a practice account, everything else refused ----
+  if (req.headers['x-iqos-agent']) {
+    let verdict: ReturnType<typeof agentRequest>
+    try {
+      const kc = kernel.context()
+      const ex = kc.use<ExecutionService>('execution')
+      const names = (x: unknown, id: string): boolean => new RegExp(id.replace(/[^\w:-]/g, '') + '(?![\\w-])').test(JSON.stringify(x ?? null))
+      const running = (): unknown[] => {
+        const out: unknown[] = kc.use<{ listBots(): { bot: { enabled: boolean } }[] }>('storeRaw').listBots().filter((b) => b.bot.enabled).map((b) => b.bot)
+        const auto = kc.use<ModeService>('mode').config
+        if (auto.enabled) out.push(auto)
+        for (const n of ['metaTrader', 'omniTrader', 'brainTrader']) { const c = kc.use<{ status(): { config: { enabled?: boolean } } }>(n).status().config; if (c.enabled) out.push(c) }
+        return out
+      }
+      verdict = agentRequest(String(req.method), path, body, {
+        practice: () => ex.onPractice(),
+        metaExists: (id) => kc.use<MetaStrategyService>('metaStrategy').get(id) !== null,
+        labExists: (id) => kc.use<StrategyLabService>('lab').get(id) !== null,
+        indicatorExists: (id) => kc.use<MslCustomService>('mslcustom').list().some((x) => x.id === id),
+        inUse: (id) => id.startsWith('msl_')
+          ? kc.use<MetaStrategyService>('metaStrategy').list().some((s) => names(s, id)) || kc.use<StrategyLabService>('lab').list().some((s) => names(s, id))
+          : running().some((c) => names(c, id)),
+      })
+    } catch (err) {
+      verdict = { ok: false, error: `the connector guard failed, so the request was refused: ${err instanceof Error ? err.message : String(err)}` }
+    }
+    if (!verdict.ok) {
+      status = 403
+      res.writeHead(403, { 'content-type': 'application/json' })
+      res.end(JSON.stringify({ ok: false, refused: true, error: verdict.error }))
+      return
+    }
+    body = verdict.body
+  } else ownerRequest(String(req.method), path, body)
+
   // ---- long-route safety: never let one HTTP request outlive the proxy chain (Cloudflare answers 524 after ~100 s) - see src/lib/jobs.ts ----
   //  * a heavy POST with ?job=1 is answered at once with {jobId}; this same handler keeps running and its response is stored for GET /job?id=
   //  * every other route gets a watchdog: if it has not answered after HTTP_WATCHDOG_MS it answers 504 with a plain message (instead of Cloudflare's opaque 524 page)
@@ -1307,6 +1343,12 @@ const httpServer = createServer(async (req, res) => {
           return json(200, { ok: true, source: 'iq', assets: market.iqAssetRows(), mode: market.mode, activeAsset: market.activeAsset })
         }
         return json(200, { ok: true, source: 'paper', assets: market.listAssets(), mode: market.mode, activeAsset: market.activeAsset })
+      }
+
+      // what the MCP connector sees first: which account is active, and which bots / traders are under its demo lock
+      if (path === '/agent_status') {
+        const a = exec.account()
+        return json(200, { ok: true, account: exec.accountSource === 'iq' ? (exec.onPractice() ? 'IQ practice' : 'IQ REAL MONEY') : 'paper', botsAllowed: exec.onPractice(), marketFeed: market.mode, balance: exec.accountSource === 'iq' ? (a.liveBalance ?? null) : a.balance, demoLocked: agentLocks() })
       }
 
       if (path === '/live/status') {

@@ -36,6 +36,10 @@ services:
       - OPENAI_API_KEY=${OPENAI_API_KEY:-}
       - USE_GEMINI=${USE_GEMINI:-false}
       - GEMINI_API_KEY=${GEMINI_API_KEY:-}
+      # MCP connector (Claude and other AI apps, see deploy/README.md). Off until MCP_KEY is set in .env (24+ characters).
+      - MCP_KEY=${MCP_KEY:-}
+      - MCP_PUBLIC_URL=${MCP_PUBLIC_URL:-https://iqos.rogan.live}
+      - MCP_REDIRECTS=${MCP_REDIRECTS:-}
     depends_on:
       - iqos-kernel
     networks:

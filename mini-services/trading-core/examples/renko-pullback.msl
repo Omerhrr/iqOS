@@ -1,0 +1,62 @@
+# RENKO PULLBACK: join the trend when a short Renko pullback ends.
+#   Up-trend   : the last 2-3 bricks were RED and the candle that just closed turned Renko GREEN  -> CALL
+#   Down-trend : the last 2-3 bricks were GREEN and the candle that just closed turned Renko RED  -> PUT
+# Fires once, on the candle that makes the turn. A pullback longer than maxRun bricks is skipped: it is usually no longer a pullback.
+# Classic Renko: a brick needs one full brick of movement, a turn needs two. Closed candles only, so the trade opens on the next candle.
+# Brick size: 0 = automatic (brickAtr x the average candle range, rounded to a fixed step so old bricks do not keep changing). To match a Renko chart, type that chart's brick size.
+input brickSize = 0 min 0 max 100000 "Brick size in price (0 = automatic)"
+input brickAtr = 0.7 min 0.1 max 5 "Automatic brick = this x the ATR"
+input atrLen = 100 min 14 max 300 "ATR length for the automatic brick"
+input minRun = 2 min 1 max 10 "Fewest pullback bricks before the turn"
+input maxRun = 3 min 1 max 20 "Most pullback bricks before the turn"
+input trendLen = 50 min 10 max 200 "Trend EMA length"
+input slopeBars = 10 min 2 max 50 "The EMA must have moved in the trend direction over this many candles"
+input lookback = 80 min 30 max 300 "Candles used to build the bricks"
+input expiryMin = 3 min 1 max 15 "Expiry (minutes)"
+
+let ema = ind.ema(trendLen)
+let c0 = ohlc(-1).c
+let up = c0 > ema[-1] and ema[-1] > ema[-1 - slopeBars]
+let down = c0 < ema[-1] and ema[-1] < ema[-1 - slopeBars]
+
+let b = brickSize
+if brickSize <= 0
+  # rounded to steps of about 19%, so the size stays put unless volatility really changes
+  b = pow(2, round(4 * log(brickAtr * ind.atr(atrLen)[-1]) / log(2)) / 4)
+end
+
+let total = len(px.close)
+let n = if(total < lookback, total, lookback)
+# everything below is counted in bricks: last = close of the newest brick, dir = its colour, run = bricks of that colour in a row
+let last = round(px.close[-n] / b)
+let dir = 0
+let run = 0
+let pullback = 0
+let turn = 0
+for j = 1 to n - 1
+  let p = px.close[-(n - j)] / b
+  let k = floor(abs(p - last) + 0.000001)
+  let side = if(p > last, 1, -1)
+  turn = 0
+  if dir == 0 or side == dir
+    if k >= 1
+      dir = side
+      run = run + k
+      last = last + side * k
+    end
+  else
+    if k >= 2
+      pullback = run
+      turn = side
+      dir = side
+      run = k - 1
+      last = last + side * k
+    end
+  end
+end
+
+let ready = pullback >= minRun and pullback <= maxRun
+call when up and ready and turn == 1
+put when down and ready and turn == -1
+confidence = 65
+expiry = expiryMin

@@ -282,12 +282,14 @@ export class CopyTradeService {
 
   // ---------- the copy itself ----------
   /** called by execution.ts right after the master order was accepted; never throws, never blocks the master */
-  mirror(order: { body: Record<string, unknown>; masterOrderId: string; asset: string }): void {
+  mirror(order: { body: Record<string, unknown>; masterOrderId: string; asset: string; practiceOnly?: boolean }): void {
     const note = (result: string) => { this.lastOrder = { ts: Math.floor(Date.now() / 1000), asset: order.asset, masterOrderId: order.masterOrderId, direction: String(order.body.direction ?? ''), result }; if (result.startsWith('NOT')) this.ctx.log('copytrade', `${order.asset} ${order.body.direction}: ${result}`) }
     if (!this.followers.length) return note('no follower accounts yet')
     if (!this.master) { note('NOT copied: the copy trading master switch is OFF'); return }
-    const targets = this.followers.filter((f) => f.enabled)
-    if (!targets.length) { note('NOT copied: no follower account is activated'); return }
+    // an order from a bot / trader an outside AI started (lib/agentguard.ts) is never repeated on a follower's REAL money
+    const active = this.followers.filter((f) => f.enabled)
+    const targets = order.practiceOnly ? active.filter((f) => f.balanceMode === 'PRACTICE') : active
+    if (!targets.length) { note(active.length ? 'NOT copied: started by an outside AI, and the activated followers are on real money' : 'NOT copied: no follower account is activated'); return }
     note(`sent to ${targets.length} account${targets.length === 1 ? '' : 's'}: ${targets.map((f) => f.label).join(', ')}`)
     const masterAmount = Number(order.body.amount)
     for (const f of targets) void this.copyTo(f, order, masterAmount)

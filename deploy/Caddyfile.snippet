@@ -13,5 +13,20 @@
 #      other subdomains - match whatever you're already doing).
 
 iqos.rogan.live {
-	reverse_proxy iqos-web:47311
+	# MCP connector: Claude's servers have to reach these addresses without the site password. They check their own sign-in
+	# (a token issued after you typed MCP_KEY on the consent page). The consent page itself stays behind the site password.
+	@mcp {
+		path /api/mcp /api/mcp/oauth/register /api/mcp/oauth/token /.well-known/oauth-protected-resource /.well-known/oauth-protected-resource/api/mcp /.well-known/oauth-authorization-server
+		not query XTransformPort=*
+	}
+	handle @mcp {
+		reverse_proxy iqos-web:47311
+	}
+	handle {
+		# your existing password block goes here, unchanged, e.g.
+		# basic_auth {
+		# 	<user> <hash>
+		# }
+		reverse_proxy iqos-web:47311
+	}
 }
