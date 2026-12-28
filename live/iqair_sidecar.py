@@ -2643,6 +2643,9 @@ class Handler(BaseHTTPRequestHandler):
                                 # requested turbo/binary, account only offers
                                 # this ticker as a digital option (common on
                                 # newer IQ accounts) - route to digital spot
+                                # digital spot picks the CLOSEST period it has, so a long option would quietly become a short one: refuse instead
+                                if expiry > 15:
+                                    return self._send(_err(f"{asset} is only offered as a digital option right now, which can not run {expiry} minutes - order NOT placed"), 400)
                                 check, order_id = _buy_digital_spot(amount, asset, direction, expiry)
                                 mode = "digital-option"
                             else:

@@ -71,7 +71,7 @@ for (const [label, Svc, tfOf] of [['meta', MetaTraderService, 'metaTrader'], ['o
   const make = async (cfg: Record<string, unknown>, kind: string) => {
     const placed: any[] = []
     const services: Record<string, any> = {
-      market: { listAssets: () => [], getCandlesDeep: () => [] },
+      market: { listAssets: () => [], getCandlesDeep: () => [{ time: Math.floor(Date.now() / 1000) - 60 }] }, // a fresh candle: both traders refuse to order on a stale feed
       store: { getMetaTraderConfig: () => null, saveMetaTraderConfig: () => {}, getOmniTraderConfig: () => null, saveOmniTraderConfig: () => {}, listPositions: () => [] },
       mode: { status: () => ({ mode: 'auto' }) },
       execution: { accountSource: 'paper', placeOrder: async (req: any) => { placed.push(req); return { ok: true } } },
@@ -94,6 +94,8 @@ for (const [label, Svc, tfOf] of [['meta', MetaTraderService, 'metaTrader'], ['o
     const { svc, placed } = await make({ useScriptExpiry: true }, 'binary')
     await svc.place(row(5))
     assert.equal(placed[0].expiryBars, 5)
+    await svc.place(row(60))
+    assert.equal(placed[1].expiryBars, 60)
   })
   test(`${label}: on - a signal whose script set no expiry keeps the fixed expiry`, async () => {
     const { svc, placed } = await make({ useScriptExpiry: true }, 'binary')

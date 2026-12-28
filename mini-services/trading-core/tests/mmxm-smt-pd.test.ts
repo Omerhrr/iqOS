@@ -142,7 +142,8 @@ test('smt.bearish("P"): A makes a new high, partner does not -> fires in a backt
 test('smt.* fails closed without partner candles (no trades, no crash)', () => {
   const [a] = coPair(120)
   const res = backtestMslScript(a, 'put when smt.bearish("PAIRB")', { expiryBars: 1, warmupBars: 80 })
-  assert.equal(res.ok, true)
+  assert.equal(res.ok, false) // a script that fails on every bar says so instead of reporting zero trades
+  assert.match(res.error ?? '', /partner/)
   assert.equal(res.trades.length, 0)
 })
 test('smt.* sees no look-ahead: appending FUTURE partner bars changes nothing', () => {
