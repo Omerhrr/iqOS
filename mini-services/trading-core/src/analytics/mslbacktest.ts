@@ -38,6 +38,7 @@
 // Pure function, no I/O, no look-ahead: bar i's evaluation only ever sees
 // candles[0..i] via `series`/`seriesFor`.
 
+import { lastAtOrBefore } from './pairlink'
 import { beginMslBacktest, endMslBacktest } from './mslai'
 import { wilsonLowerBound } from './mslai-stats'
 import { setReplayMode } from './timing'
@@ -272,6 +273,14 @@ function seriesUpTo(candles: Candle[], i: number, partners?: Record<string, Cand
   const k = colsOf(candles), tNow = candles[i].time
   return {
     asset: btAsset,
+    // `time` is always one of this pair's own bars up to i, so no later partner bar can be reached
+    partnerAt: partners
+      ? (asset, time) => {
+          const pc = partners[asset]
+          const j = pc ? lastAtOrBefore(pc.length, (x) => pc[x].time, Math.min(time, tNow)) : -1
+          return j < 0 ? undefined : { ...pc[j], volume: pc[j].volume ?? 0 }
+        }
+      : undefined,
     partner: partners
       ? (asset: string): MslSeriesCtx | undefined => {
           const pc = partners[asset]

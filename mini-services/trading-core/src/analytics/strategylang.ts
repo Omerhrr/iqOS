@@ -255,6 +255,7 @@ import { buildConfig as schedBuild, setSchedule, schedKey, registerSchedule, loo
 import { SMCX_MIN_BARS, readSmcx, type SmcxRead } from './mslsmcx'
 import { smtDivergence } from './smt'
 import { pairLead, conditionalEdge, pairSignal } from './pairlead'
+import { type BarAt, currencyMove, fairPrice, fresh, lastAtOrBefore, splitPair } from './pairlink'
 import { readBlocks, readJudas, readSoup, type BlockRead, type JudasRead } from './mslpatterns'
 import { computeSwings, nth as swNth, legPrice as swLegPrice, legBars as swLegBars, retraceOfLast, readEw2, ewLen, ewRatio, ewProj, ewInvalid, ewConfirmed, EW_STAGES, SW_MIN_BARS, type Swings } from './swingengine'
 import { luxSmc, LUX_FIELDS } from './luxsmc'
@@ -468,6 +469,8 @@ export interface MslSeriesCtx {
   /** `smt.*`: resolves ANOTHER pair's series on this evaluation's timeframe (live: the partner's closed candles; backtest: the partner candles up to
    * the evaluated bar). Absent = the context has no partner support and `smt.*` fails closed. */
   partner?: (asset: string) => MslSeriesCtx | undefined
+  /** `pair.*`: one partner bar by time (the newest at or before it). A backtest supplies it because copying a partner's whole history per bar is slow; live it is read out of `partner`. */
+  partnerAt?: BarAt
   /** WHICH pair this series is (the evaluator's own asset, live and backtest);
    * `otc.*` resolves its per-pair anchor clock through it, so a script can trade
    * AROUND the pair's daily re-anchor instead of through it. Optional: callers
@@ -5036,6 +5039,60 @@ function smtMethod(name: string, args: MslValue[], ctx: EvalEnv): MslValue {
   }
 }
 
+/** `pair.*` - CROSS-PAIR READS at the same minute (analytics/pairlink.ts). `bar` counts this pair's own closed bars, -1 = the latest (the default).
+ *   pair.close("EURUSD", -1)   also open / high / low / volume: the named pair's candle at the time of that bar
+ *   pair.fair(-1)       what this cross should cost from its two dollar pairs (EURGBP = EURUSD / GBPUSD)       pair.gap(-1)  close minus fair, in 1/100 of a percent (+ = this pair is dear)
+ *   pair.baseMove(15)   how far the FIRST currency moved against the average of eight over 15 bars, in 1/100 of a percent; pair.quoteMove(15) the SECOND. Optional last argument: the bar it ends on
+ *   pair.ok("EURUSD") / pair.ok()   BOOLEAN - that pair / the fair price is readable at the latest bar. All other reads fail the script closed when a pair has no candle for that minute. */
+const pairMemo = new WeakMap<MslSeriesCtx, Map<string, MslSeriesCtx | undefined>>()
+function pairMethod(name: string, args: MslValue[], ctx: EvalEnv): MslValue {
+  const s = requireSeries(ctx, undefined)
+  const t = s.time
+  if (!t || (!s.partner && !s.partnerAt)) throw new MslRuntimeError('pair.*() needs the other pairs\' candles, which this evaluation context does not carry')
+  let memo = pairMemo.get(s)
+  if (!memo) pairMemo.set(s, (memo = new Map()))
+  const barAt: BarAt = s.partnerAt ?? ((asset, time) => {
+    if (!memo.has(asset)) memo.set(asset, s.partner!(asset))
+    const p = memo.get(asset), pt = p?.time
+    if (!p || !pt) return undefined
+    const i = lastAtOrBefore(pt.length, (k) => pt[k], time)
+    return i < 0 ? undefined : { open: p.open[i], high: p.high[i], low: p.low[i], close: p.close[i], volume: p.volume[i], time: pt[i] }
+  })
+  const n = t.length
+  const barSec = n > 2 ? Math.min(t[n - 1] - t[n - 2], t[n - 2] - t[n - 3]) : 60
+  const index = (v: MslValue | undefined): number => {
+    const k = v === undefined ? -1 : Math.round(asNum(v))
+    if (!(k <= -1) || n + k < 0) throw new MslRuntimeError(`pair.${name}(): bar ${k} is not one of the ${n} closed bars (-1 = the latest)`)
+    return n + k
+  }
+  const at = (i: number) => (pair: string) => fresh(barAt(pair, t[i]), t[i], barSec, i === n - 1)
+  const need = <T>(v: T | undefined, what: string): T => {
+    if (v === undefined) throw new MslRuntimeError(`pair.${name}() - ${what}`)
+    return v
+  }
+  switch (name) {
+    case 'open': case 'high': case 'low': case 'close': case 'volume': {
+      if (typeof args[0] !== 'string') throw new MslRuntimeError(`pair.${name}() needs the other pair first, e.g. pair.${name}("EURUSD", -1)`)
+      const other = args[0].trim()
+      return need(at(index(args[1]))(other), `no candle of "${other}" for that minute`)[name]
+    }
+    case 'ok': return typeof args[0] === 'string' ? at(n - 1)(args[0].trim()) !== undefined : fairPrice(s.asset, at(n - 1)) !== undefined
+    case 'fair': case 'gap': {
+      const i = index(args[0])
+      const f = need(fairPrice(s.asset, at(i)), `${s.asset ?? 'this pair'} has no fair price here: it works on crosses of EUR GBP AUD NZD JPY CHF CAD whose dollar pairs have a candle for that minute`)
+      return name === 'fair' ? f : (s.close[i] / f - 1) * 10_000
+    }
+    case 'baseMove': case 'quoteMove': {
+      const sp = need(splitPair(s.asset) ?? undefined, `${s.asset ?? 'this pair'} is not a pair of the eight main currencies`)
+      const back = Math.max(1, Math.round(args.length ? asNum(args[0]) : 15)), i = index(args[1])
+      if (i - back < 0) throw new MslRuntimeError(`pair.${name}(): only ${n} closed bars, ${back} back is too far`)
+      return need(currencyMove(name === 'baseMove' ? sp.base : sp.quote, at(i - back), at(i)), 'a dollar pair has no candle for that minute')
+    }
+    default:
+      throw new MslRuntimeError(`unknown pair method "pair.${name}(...)" - use open/high/low/close/volume/ok/fair/gap/baseMove/quoteMove`)
+  }
+}
+
 /** `xp.*` - PAIR LEAD / LAG against ONE named partner pair on timestamp-aligned closed bars (analytics/pairlead.ts). Partner = FIRST argument, a quoted ticker.
  *   xp.leader("EURUSD")   STRING "partner" | "self" | "none" - whose past returns predict the other's next ones (|z| >= 3.5 and 1.5x the other direction)
  *   xp.lag("EURUSD")      bars (1-6) of the partner's best lead       xp.rho("EURUSD")   correlation at that lag      xp.rho0("EURUSD") same-bar correlation
@@ -7508,6 +7565,9 @@ function evalExpr(e: Expr, env: Record<string, MslValue>, ctx: EvalEnv): MslValu
       // sessions, the 8:30 ET US data minute). Pure time math off the evaluated bar: works in backtests too. See clockMethod.
       if (e.obj.t === 'ident' && e.obj.name === 'clock' && !(e.obj.name in env)) {
         return clockMethod(e.name, e.args.map((a) => evalExpr(a, env, ctx)), ctx)
+      }
+      if (e.obj.t === 'ident' && e.obj.name === 'pair' && !(e.obj.name in env)) {
+        return pairMethod(e.name, e.args.map((a) => evalExpr(a, env, ctx)), ctx)
       }
       if (e.obj.t === 'ident' && e.obj.name === 'xp' && !(e.obj.name in env)) {
         return xpMethod(e.name, e.args.map((a) => evalExpr(a, env, ctx)), ctx)
