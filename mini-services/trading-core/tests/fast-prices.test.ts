@@ -66,3 +66,11 @@ test('history refresh: a new bar announces the finished one once, an old answer 
   expect(events.length).toBe(1)
   expect(m.candles.get(m.key('BTCUSD', '1m')).time).toBe(MIN + 60)
 })
+
+test('a pair is polled under IQ\'s own spelling, so a bot on XAUUSD-op sees its candles', () => {
+  const m: any = Object.assign(Object.create(MarketDataService.prototype), {
+    activeAsset: 'EURUSD', warnedPollCap: 0, assets: [{ ticker: 'EURUSD' }, { ticker: 'XAUUSD-op' }],
+    store: { listBots: () => [{ bot: { enabled: true, watchlist: ['XAUUSD-op', 'btcusd'] } }] }, ctx: { log: () => {}, use: () => undefined },
+  })
+  expect(m.livePollAssets()).toEqual(['EURUSD', 'XAUUSD-op', 'BTCUSD'])
+})

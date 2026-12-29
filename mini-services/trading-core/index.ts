@@ -26,6 +26,7 @@ import { osModePlugin, ModeService, type OsMode } from './src/plugins/os-mode'
 import { memoryGatePlugin } from './src/plugins/memory-gate'
 import { marketDataPlugin, MarketDataService } from './src/plugins/market-data'
 import { binanceFeedPlugin, getBinanceFeed, loadRecorded } from './src/plugins/binancefeed'
+import { binanceHistory, parseBinanceName } from './src/plugins/binancehistory'
 import { binanceLeadPlugin, getLeadMonitor, leadReport } from './src/plugins/binancelead'
 import { buildIqBars, IQ_TF_SEC } from './src/analytics/iqticks'
 import { runBoard } from './src/plugins/binancereplayboard'
@@ -6960,10 +6961,12 @@ const httpServer = createServer(async (req, res) => {
       }
 
       // smt.* / xp.* / pair.*: the other pairs' candles (same timeframe, same depth), loaded up front; each evaluated bar only sees what had already happened. The evaluated pair may name itself.
-      const loadPartners = (script: string, asset: string, tfv: Timeframe, own: Candle[], count: number): Record<string, Candle[]> | undefined => {
+      const loadPartners = async (script: string, asset: string, tfv: Timeframe, own: Candle[], count: number): Promise<Record<string, Candle[]> | undefined> => {
         const names = pairsNeeded(script, asset)
         if (!names.length) return undefined
-        const all = Object.fromEntries(names.map((p) => [p, p === asset ? own : market.getCandlesDeep(p, tfv, count, true)]))
+        // "BINANCE:BTCUSD" / "BINANCE:BTCUSD:BUY": Binance's own minutes over the same stretch (see binancehistory.ts)
+        const partner = async (p: string): Promise<Candle[]> => { const bn = parseBinanceName(p); return p === asset ? own : bn ? (own.length ? await binanceHistory().between(bn, TIMEFRAME_SECONDS[tfv], own[0].time, own[own.length - 1].time) : []) : market.getCandlesDeep(p, tfv, count, true) }
+        const all = Object.fromEntries(await Promise.all(names.map(async (p) => [p, await partner(p)] as const)))
         const empty = names.filter((p) => all[p].length < 40)
         if (empty.length) throw new Error(`this script also reads ${empty.join(', ')}, which has no recorded ${tfv} candles - check the ticker, or download its history first`)
         return all
@@ -6982,7 +6985,9 @@ const httpServer = createServer(async (req, res) => {
           const script = rs.script
           if (/\blive\s*\(\s*\)|\bbinance\s*\.\s*live\b|\bnow(?:Volume|Buy|Sell|Delta|DeltaPct|Trades|Poc|Open|High|Low)\s*\(|\bage\s*\(\s*\)/.test(script)) return json(200, { ok: false, error: `'${rs.label}' reads the bar that is still forming (live() / age() / now*()), which only exists in the live Omni Trader - a replay only has closed candles, so it cannot be replayed. Pick another strategy, or remove those live reads.` })
           const candleCount = Math.max(100, Math.min(40000, Math.round(Number(body.candles) || 1500)))
-          const candles = market.getCandlesDeep(asset, tfv, candleCount, true)
+          const bn = parseBinanceName(asset) // BINANCE:BTCUSD@90 = Binance's candles, the window that ended 90 days ago
+          if (bn && TIMEFRAME_SECONDS[tfv] < 60) return json(400, { ok: false, error: 'Binance history starts at 1 minute candles' })
+          const candles: Candle[] = bn ? await binanceHistory().window(bn, TIMEFRAME_SECONDS[tfv], candleCount) : market.getCandlesDeep(asset, tfv, candleCount, true)
           const barSec = TIMEFRAME_SECONDS[tfv]
           const warm = body.warmupBars !== undefined ? Math.max(1, Math.round(Number(body.warmupBars))) : 60
           const pay = body.payout !== undefined ? Math.max(0, Number(body.payout)) : 0.85
@@ -6996,7 +7001,7 @@ const httpServer = createServer(async (req, res) => {
           // finer prices for exits that fall inside a chart bar (1 minute candles); the chart's own bar closes cover the rest
           const spanSec = candles.length ? candles[candles.length - 1].time + barSec - candles[0].time : 0
           const maxExpMin = explicitMin ?? (useScriptExpiry ? 60 : fallbackMin)
-          const fine: Candle[] = barSec > 60 ? market.getCandlesDeep(asset, '1m' as Timeframe, Math.min(40000, Math.ceil(spanSec / 60) + Math.ceil(maxExpMin) + 5), true) : []
+          const fine: Candle[] = barSec > 60 && bn ? await binanceHistory().between(bn, 60, candles[0]?.time ?? 0, (candles[candles.length - 1]?.time ?? 0) + barSec + maxExpMin * 60) : barSec > 60 ? market.getCandlesDeep(asset, '1m' as Timeframe, Math.min(40000, Math.ceil(spanSec / 60) + Math.ceil(maxExpMin) + 5), true) : []
           // REGIME FILTER: keep only signals whose signal bar was in a wanted regime (up / down / range / reverse); the label of a bar uses candles up to that bar only
           const rf = cleanRegimeSlice(body.regimeFilter)
           const rmask = rf ? regimeMask(candles, rf) : null
@@ -7061,7 +7066,7 @@ const httpServer = createServer(async (req, res) => {
             return done({ ok: true, trades: trades2 as never, barsEvaluated: rr.evals }, script)
           }
           const mslOpts: Parameters<typeof backtestMslScript>[2] = {
-            asset, expiryBars: 1, barSeconds: barSec, partners: loadPartners(script, asset, tfv, candles, candleCount),
+            asset, expiryBars: 1, barSeconds: barSec, partners: await loadPartners(script, asset, tfv, candles, candleCount),
             scriptExpiry: useScriptExpiry ? { barSeconds: 60, maxBars: 1, rawMinutes: true } : undefined,
             warmupBars: warm, payout: pay,
             inputs: body.inputs && typeof body.inputs === 'object' && !Array.isArray(body.inputs) ? (body.inputs as Record<string, number | boolean | string>) : undefined,
@@ -7101,7 +7106,7 @@ const httpServer = createServer(async (req, res) => {
           if (!script.trim()) return json(400, { ok: false, error: 'script is required' })
           const candleCount = Math.max(100, Math.min(40000, Math.round(Number(body.candles) || 1500)))
           const candles = market.getCandlesDeep(asset, tfv, candleCount, true)
-          const partners = loadPartners(script, asset, tfv, candles, candleCount)
+          const partners = await loadPartners(script, asset, tfv, candles, candleCount)
           const mslOpts: Parameters<typeof backtestMslScript>[2] = { asset,
             partners,
             // scriptExpiry: true -> settle each fire against the script's own `expiry = <minutes>` (converted to bars of this tf); scriptExpiryMaxBars caps the history reserved for it (default 15)

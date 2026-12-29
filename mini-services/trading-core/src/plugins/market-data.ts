@@ -983,7 +983,9 @@ export class MarketDataService {
   private livePollAssets(): string[] {
     const out: string[] = []
     const push = (a: unknown) => {
-      const t = String(a ?? '').trim().toUpperCase()
+      const up = String(a ?? '').trim().toUpperCase()
+      // keep IQ's own spelling: "XAUUSD-op" polled as "XAUUSD-OP" filed its candles under a name no bot watches, so bots on -op tickers never got a single bar
+      const t = this.assets?.find((x) => x.ticker === up)?.ticker ?? this.assets?.find((x) => x.ticker.toUpperCase() === up)?.ticker ?? up
       if (t && !out.includes(t)) out.push(t)
     }
     push(this.activeAsset)
