@@ -27,6 +27,7 @@ import { memoryGatePlugin } from './src/plugins/memory-gate'
 import { marketDataPlugin, MarketDataService } from './src/plugins/market-data'
 import { binanceFeedPlugin, getBinanceFeed, loadRecorded } from './src/plugins/binancefeed'
 import { binanceHistory, parseBinanceName } from './src/plugins/binancehistory'
+import { gexHistory, parseGexName } from './src/plugins/gexhistory'
 import { binanceLeadPlugin, getLeadMonitor, leadReport } from './src/plugins/binancelead'
 import { buildIqBars, IQ_TF_SEC } from './src/analytics/iqticks'
 import { runBoard } from './src/plugins/binancereplayboard'
@@ -6965,7 +6966,7 @@ const httpServer = createServer(async (req, res) => {
         const names = pairsNeeded(script, asset)
         if (!names.length) return undefined
         // "BINANCE:BTCUSD" / "BINANCE:BTCUSD:BUY": Binance's own minutes over the same stretch (see binancehistory.ts)
-        const partner = async (p: string): Promise<Candle[]> => { const bn = parseBinanceName(p); return p === asset ? own : bn ? (own.length ? await binanceHistory().between(bn, TIMEFRAME_SECONDS[tfv], own[0].time, own[own.length - 1].time) : []) : market.getCandlesDeep(p, tfv, count, true) }
+        const partner = async (p: string): Promise<Candle[]> => { const bn = parseBinanceName(p), gx = parseGexName(p); return p === asset ? own : gx ? await gexHistory().bars(gx, own.map((c) => c.time), TIMEFRAME_SECONDS[tfv]) : bn ? (own.length ? await binanceHistory().between(bn, TIMEFRAME_SECONDS[tfv], own[0].time, own[own.length - 1].time) : []) : market.getCandlesDeep(p, tfv, count, true) }
         const all = Object.fromEntries(await Promise.all(names.map(async (p) => [p, await partner(p)] as const)))
         const empty = names.filter((p) => all[p].length < 40)
         if (empty.length) throw new Error(`this script also reads ${empty.join(', ')}, which has no recorded ${tfv} candles - check the ticker, or download its history first`)

@@ -36,9 +36,10 @@ export interface BinanceMinute {
 export const BINANCE_SYMBOLS: Record<string, string> = {
   BTCUSD: 'BTCUSDT',
   ETHUSD: 'ETHUSDT',
+  XRPUSD: 'XRPUSDT',
 }
 /** price bin of the footprint ladder, per Binance symbol (in quote units) */
-export const BINANCE_BIN: Record<string, number> = { BTCUSDT: 10, ETHUSDT: 0.5 }
+export const BINANCE_BIN: Record<string, number> = { BTCUSDT: 10, ETHUSDT: 0.5, XRPUSDT: 0.0005 }
 
 export function binanceSymbolFor(asset: string): string | undefined {
   return BINANCE_SYMBOLS[String(asset).toUpperCase()]
