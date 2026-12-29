@@ -25,7 +25,12 @@ const MEM_CAP = 1500 // in-memory closed bars per asset|tf (unchanged memory pro
 // Task 59: max assets the live poll keeps warm per cycle (charted + watchlists).
 // The sidecar serializes broker calls - more than this would stretch the 4s
 // poll past the tick cadence. Excess watchlist pairs are skipped (logged hourly).
-const MAX_LIVE_POLL_ASSETS = 16
+const MAX_LIVE_POLL_ASSETS = 20
+/** how often the traded pairs' prices are read (RAM read on the sidecar, no broker round-trip). The slow poll below shares its loop with 2 s history pulls and needs up to a minute per round,
+ * so a bot used to see a candle close 0-60 s late. */
+const FAST_PRICE_MS = 2000
+/** a pair without a running price stream costs a broker round-trip per read: retry it only this often */
+const FAST_RETRY_MS = 20_000
 /** pairs the Brain Trader's watchlist gets refreshed per live poll (rotating, candles forced): 50 pairs -> every ~60s at 4s polls */
 const BRAIN_ROTATE_PER_POLL = 5
 /** pairs of the Auto/Meta Trader universe refreshed per poll (about 4 s apart) */
@@ -121,6 +126,9 @@ export class MarketDataService {
   private liveClean = new Set<string>()
   private timer: ReturnType<typeof setInterval> | null = null
   private liveTimer: ReturnType<typeof setInterval> | null = null
+  private fastTimer: ReturnType<typeof setInterval> | null = null
+  private fastBusy = false
+  private fastRetryAt = new Map<string, number>()
   private flushTimer: ReturnType<typeof setInterval> | null = null
   // live-poll cadence control: ticks (/price) every 4s, the heavy 240-bar
   // candle rebuild only every 60s - it shares the sidecar's single serialized
@@ -473,6 +481,7 @@ export class MarketDataService {
       this.liveClean.clear()
       this.lastCandlePull = 0
       this.lastFeedBarTs = 0
+      this.startFastPrices()
       if (this.liveTimer) clearInterval(this.liveTimer)
       // fire-and-forget async call with no .catch() - a rejected promise
       // here is an unhandled rejection (same crash risk as tickAll above).
@@ -584,6 +593,7 @@ export class MarketDataService {
   stop(): void {
     if (this.timer) clearInterval(this.timer)
     if (this.liveTimer) clearInterval(this.liveTimer)
+    if (this.fastTimer) clearInterval(this.fastTimer)
     if (this.flushTimer) clearInterval(this.flushTimer)
     this.flushArchive() // final write-back
     this.dbw?.drain(2000).catch(() => {})
@@ -720,6 +730,7 @@ export class MarketDataService {
       this.dropSynthetic(k)
     }
     const current = this.candles.get(k)
+    if (this.mode === 'live' && current && bucket < current.time) return // a slow poll's old price must not reopen a finished bar
     if (!current || current.time !== bucket) {
       if (current) {
         const arr = this.closed.get(k)!
@@ -866,7 +877,57 @@ export class MarketDataService {
     this.liveClean.clear()
     if (this.liveTimer) clearInterval(this.liveTimer)
     this.liveTimer = null
+    if (this.fastTimer) clearInterval(this.fastTimer)
+    this.fastTimer = null
     this.ctx.bus.emit('alert', { level: 'info', message: 'Switched back to SIM engine', ts: Math.floor(Date.now() / 1000) })
+  }
+
+  /** prices of the traded pairs, all at once, every 2 s: this is what makes a candle close reach the bots on time */
+  private async fastPrices(): Promise<void> {
+    if (this.fastBusy || this.mode !== 'live') return
+    this.fastBusy = true
+    try {
+      const url = this.liveUrl.replace(/\/$/, '')
+      const t0 = Date.now()
+      const due = this.livePollAssets().filter((a) => t0 >= (this.fastRetryAt.get(a) ?? 0))
+      await Promise.all(due.map(async (asset) => {
+        const d = (await fetch(`${url}/price?asset=${encodeURIComponent(asset)}`, { signal: AbortSignal.timeout(2_500) }).then((r) => r.json()).catch(() => null)) as { ok?: boolean; price?: number; src?: string } | null
+        if (!d?.ok || d.src !== 'stream' || typeof d.price !== 'number' || !Number.isFinite(d.price) || d.price <= 0) {
+          this.fastRetryAt.set(asset, Date.now() + FAST_RETRY_MS)
+          return
+        }
+        if (this.mode !== 'live') return
+        const now = Math.floor(Date.now() / 1000)
+        // same freshness rule as the slow poll: a closed market must not tick at its last price
+        const feedTs = asset === this.activeAsset ? Math.max(this.lastFeedBarTs, this.lastFeedBarByAsset.get(asset) ?? 0) : (this.lastFeedBarByAsset.get(asset) ?? 0)
+        if (!(feedTs > 0 && now - feedTs <= 150)) return
+        this.prices.set(asset, d.price)
+        for (const tf of ALL_TIMEFRAMES) {
+          const cur = this.candles.get(this.key(asset, tf))
+          if (cur && cur.close === d.price && now - cur.time < TIMEFRAME_SECONDS[tf]) continue // nothing new for this bar: no event storm
+          this.applyTick(asset, tf, { ts: now, price: d.price, vol: 0 })
+        }
+      }))
+    } finally {
+      this.fastBusy = false
+    }
+  }
+
+  private startFastPrices(): void {
+    if (this.fastTimer) clearInterval(this.fastTimer)
+    this.fastTimer = setInterval(() => void this.fastPrices().catch((err) => this.ctx.log('market-data', `fast prices skipped: ${(err as Error).message}`)), FAST_PRICE_MS)
+  }
+
+  /** the broker's newest bar replaces the forming one. It never goes backwards, and when it opens a new bar the finished one is announced (it used to be swallowed, so bots skipped that minute). */
+  private adoptForming(asset: string, tf: Timeframe, last: Candle): void {
+    const k = this.key(asset, tf)
+    const prev = this.candles.get(k)
+    if (prev && last.time < prev.time) return
+    this.candles.set(k, last)
+    if (prev && last.time > prev.time && last.time - prev.time <= TIMEFRAME_SECONDS[tf] * 2) {
+      const done = (this.closed.get(k) ?? []).find((c) => c.time === prev.time) ?? prev
+      this.ctx.bus.emit('candle', { asset, tf, candle: done, closed: true })
+    }
   }
 
   private async pollLive(): Promise<void> {
@@ -1137,7 +1198,7 @@ export class MarketDataService {
               for (const c of agg) byTime.set(c.time, c)
               const merged = [...byTime.values()].sort((a, b) => a.time - b.time)
               this.closed.set(k, merged.slice(-MEM_CAP))
-              this.candles.set(k, agg[agg.length - 1])
+              this.adoptForming(asset, tf, agg[agg.length - 1])
               // Task 59 (P2): archive the real broker bars. The only other
               // archive writer is applyTick's rollover, which in live mode
               // files 4s-sampled bars with volume 0 - the archive (and every
