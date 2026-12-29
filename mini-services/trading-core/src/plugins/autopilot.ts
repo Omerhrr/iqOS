@@ -279,8 +279,10 @@ interface RuntimeState {
    * the kernel restarted - the FIRST evaluation backfills this field WITHOUT
    * trading, because whatever the strategy reports then was already true
    * before the bot existed; acting on it would be trading a stale condition.
-   * Only a genuine lapse (none) or a fresh edge after that produces an entry. */
-  lastSignalDir: 'call' | 'put' | null | undefined
+   * Only a genuine lapse (none) or a fresh edge after that produces an entry.
+   * Keyed by ASSET: a bot watching several markets used to share one value, so a call on the second market was skipped as "still active"
+   * when the first had just traded a call, and a quiet market re-armed the signal of another. No entry = not evaluated yet. */
+  signalDir: Map<string, 'call' | 'put' | null>
   /** Streak-breaker bench (bot.streakBreaker): epoch seconds until which the
    * bot refuses to trade after 3+ consecutive losses. In-memory only (same
    * as the auto-trader's bench map) - a kernel restart clears it, and the
@@ -1199,7 +1201,7 @@ export class AutopilotService {
     }
     if (evalOut.direction === 'none') {
       // condition lapsed - re-arm the edge-trigger for whenever it next fires
-      rt.lastSignalDir = null
+      rt.signalDir.set(asset, null)
       // Task 59: keep the strategy's own reason ("ADX 12.3 too weak") visible
       // in stats so an armed-but-quiet bot is distinguishable from a broken one
       rt.quietNote = evalOut.notes || undefined
@@ -1226,8 +1228,8 @@ export class AutopilotService {
     // for a lapse (none) or a flip to see a genuinely fresh edge. A restart
     // used to re-fire every persisting condition as if fresh - the classic
     // stale-burst this backfill kills.
-    if (rt.lastSignalDir === undefined) {
-      rt.lastSignalDir = wanted
+    if (!rt.signalDir.has(asset)) {
+      rt.signalDir.set(asset, wanted)
       return this.reject(bot, `condition ${wanted} already true at arm (age ${evalOut.ageBars ?? '?'} bars) - waiting for a fresh edge`)
     }
 
@@ -1245,7 +1247,7 @@ export class AutopilotService {
     // signal to lapse and re-fire before it could ever take it. The stamp now
     // happens only on actual execution (below), so a transiently-blocked
     // signal retries on the next candle until it either executes or lapses.
-    if (rt.lastSignalDir === wanted) {
+    if (rt.signalDir.get(asset) === wanted) {
       return this.reject(bot, `signal ${wanted} still active - waiting for it to clear/flip before retriggering`)
     }
 
@@ -1334,7 +1336,7 @@ export class AutopilotService {
 
     // edge-trigger stamp happens HERE (execution actually happened) - see
     // the comment above for why the old pre-gate stamp ate blocked signals
-    rt.lastSignalDir = wanted
+    rt.signalDir.set(asset, wanted)
     rt.trades += 1
     rt.lastTradeTs = Math.floor(Date.now() / 1000)
     rt.lastRejection = undefined
@@ -1845,7 +1847,7 @@ export class AutopilotService {
       // undefined, not null: a fresh runtime hasn't evaluated anything yet,
       // so the first candle close backfills the edge-trigger (arm-time
       // backfill) instead of trading an already-true condition
-      lastSignalDir: undefined,
+      signalDir: new Map(),
       sweepDir: new Map(),
       sweepBackfilled: false,
       lastSweepTs: 0,
