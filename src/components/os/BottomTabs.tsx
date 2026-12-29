@@ -249,7 +249,7 @@ export default function BottomTabs(props: BottomTabsProps) {
     const strike = p.strike ?? p.entryPrice
     const refPrice = p.kind === 'digital' ? strike : p.entryPrice
     const movePct = ((now - refPrice) / refPrice) * 100 * dir
-    if (p.kind === 'binary' || p.kind === 'turbo' || p.kind === 'digital') return movePct > 0 ? p.amount * p.payout : movePct < 0 ? -p.amount : 0
+    if (p.kind === 'binary' || p.kind === 'turbo' || p.kind === 'blitz' || p.kind === 'digital') return movePct > 0 ? p.amount * p.payout : movePct < 0 ? -p.amount : 0
     if (p.kind === 'cfd' && p.leverage) return (movePct / 100) * p.amount * p.leverage
     return (movePct / 100) * p.amount
   }

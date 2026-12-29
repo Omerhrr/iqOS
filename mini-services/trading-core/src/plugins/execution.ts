@@ -1011,7 +1011,7 @@ export class ExecutionService {
       // figure (the 1s sweep keeps polling via the closingLive set - early
       // closes happen BEFORE settlesAt, so the expiry sweep alone would
       // never pick them up), and a rejected sell surfaces honestly.
-      if (pos.kind === 'binary' || pos.kind === 'turbo' || pos.kind === 'digital') {
+      if (pos.kind !== 'cfd') {
         // Operator override for the "awaiting IQ confirmation" state (a
         // zombie the poll loop can't resolve because the sidecar never sees
         // the row): force = one fresh broker lookup, then either IQ's own
@@ -1049,7 +1049,7 @@ export class ExecutionService {
     }
     const price = this.market.getPrice(pos.asset)
     const dir = pos.side === 'call' ? 1 : -1
-    if (pos.kind === 'binary' || pos.kind === 'turbo') {
+    if (pos.kind === 'binary' || pos.kind === 'turbo' || pos.kind === 'blitz') {
       // early close: settle at current diff (paper simplification)
       const diffPct = ((price - pos.entryPrice) / pos.entryPrice) * dir
       const pnl = diffPct >= 0 ? pos.amount * pos.payout * Math.min(1, diffPct * 200) : -pos.amount * Math.min(1, -diffPct * 200)
@@ -1220,7 +1220,7 @@ export class ExecutionService {
       .listPositions('open')
       .filter(
         (p) =>
-          (p.kind === 'binary' || p.kind === 'turbo' || p.kind === 'digital') &&
+          p.kind !== 'cfd' && // every option kind runs out at settlesAt; blitz was missing here, so a finished blitz stayed open for good
           p.settlesAt !== undefined &&
           now >= p.settlesAt
       )
