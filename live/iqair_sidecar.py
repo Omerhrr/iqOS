@@ -48,6 +48,7 @@ except ModuleNotFoundError:
         print(f"[sidecar] WARNING: auto-install of iqair failed: {_exc}")
 
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib.parse import unquote
 
 
 def _hard_exit(code: int) -> None:
@@ -2004,7 +2005,7 @@ class Handler(BaseHTTPRequestHandler):
     def do_GET(self):
         global _client
         path, _, query = self.path.partition("?")
-        params = dict(p.split("=", 1) for p in query.split("&") if "=" in p)
+        params = {k: unquote(v) for k, v in (p.split("=", 1) for p in query.split("&") if "=" in p)}  # "US30%3AN" -> "US30:N"
 
         if path == "/followers" and not FOLLOWER_ROLE:
             return self._send(_ok({"followers": _followers_listing()}))

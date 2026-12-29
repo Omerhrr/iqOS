@@ -71,6 +71,7 @@ export function summariseReplay(r: unknown, byHour = false): Obj {
   const day = (s?: number) => (s ? new Date(s * 1000).toISOString().slice(0, 16).replace('T', ' ') + ' UTC' : null)
   return {
     ok: true, asset: d.asset, tf: d.tf, strategy: d.label, from: day(candles[0]?.[0]), to: day(candles[candles.length - 1]?.[0]), candles: candles.length, payout, ...judge(trades, payout),
+    ...(d.hours ? { tradingHours: d.hours } : {}),
     lastTrades: trades.slice(-5).map((t) => ({ at: day(t.time), direction: t.direction, win: t.win, entry: t.entry, exit: t.exit })),
     ...(Array.isArray(d.unavailableSources) && d.unavailableSources.length ? { note: 'the script can only be judged on candle reads here; live-only sources read as none' } : {}),
     ...(byHour && candles.length ? { _h: hourTable(trades, candles[0][0], candles[candles.length - 1][0], Number(d.barSeconds ?? 60)) } : {}),
@@ -105,8 +106,8 @@ export const STRATEGY_TOOLS: ToolSpec[] = [
   },
   {
     name: 'replay_strategy',
-    description: 'THE way to test a strategy: replays an MSL script (script) or a saved strategy (id) on real recorded candles, on one or several pairs, settling every trade at its exact expiry. Returns per pair: trades, win rate, the break-even rate for that payout, the result when only one trade is open at a time with the likely range of the true win rate (95%), drawdown, losing streak, calls vs puts, first vs second half, and a plain verdict, plus all pairs combined. A tie (exit = entry) is refunded and left out of the win rate. byHour: true adds a table per UTC hour, split into the early 60% and late 40% of the period: pick hours on early, trust them only if late agrees. Scripts that read bid/ask (tick.bought, tick.chase ...) are replayed on recorded quotes. Rules for honest use: judge on 100+ trades; tune on one set of pairs or dates and confirm on another; the more variants you try, the more likely one looks good by luck, so say how many you tried.',
-    args: '{"script": "call when ind.rsi(14)[-1] < 30\\nput when ind.rsi(14)[-1] > 70\\nconfidence = 60\\nexpiry = 3", "id": "", "assets": ["EURUSD", "GBPUSD"], "tf": "1m", "candles": 3000, "expiryMin": 3, "payout": 0.85, "inputs": {"rsiLen": 14}, "fade": false, "byHour": false}',
+    description: 'THE way to test a strategy: replays an MSL script (script) or a saved strategy (id) on real recorded candles, on one or several pairs, settling every trade at its exact expiry. Returns per pair: trades, win rate, the break-even rate for that payout, the result when only one trade is open at a time with the likely range of the true win rate (95%), drawdown, losing streak, calls vs puts, first vs second half, and a plain verdict, plus all pairs combined. A tie (exit = entry) is refunded and left out of the win rate. byHour: true adds a table per UTC hour, split into the early 60% and late 40% of the period: pick hours on early, trust them only if late agrees. Scripts that read bid/ask (tick.bought, tick.chase ...) are replayed on recorded quotes. Trades IQ would not sell are dropped: the main forex pairs trade 03:00-20:30 UTC, US2000 / US30 / the dollar index 00:00-23:00 UTC (allHours: true keeps them; never judge a strategy on those). Rules for honest use: judge on 100+ trades; tune on one set of pairs or dates and confirm on another; the more variants you try, the more likely one looks good by luck, so say how many you tried.',
+    args: '{"script": "call when ind.rsi(14)[-1] < 30\\nput when ind.rsi(14)[-1] > 70\\nconfidence = 60\\nexpiry = 3", "id": "", "assets": ["EURUSD", "GBPUSD"], "tf": "1m", "candles": 3000, "expiryMin": 3, "payout": 0.85, "inputs": {"rsiLen": 14}, "fade": false, "byHour": false, "allHours": false}',
     run: async (a) => {
       const script = String(a.script ?? ''), id = String(a.id ?? '')
       if (!script.trim() && !id) return { ok: false, error: 'pass script (MSL text) or id (a saved strategy)' }
@@ -114,6 +115,7 @@ export const STRATEGY_TOOLS: ToolSpec[] = [
       const mode = a.fade === true ? { mode: 'fade' } : {}
       const body = {
         source: script.trim() ? { kind: 'script', script, ...mode } : { kind: 'saved', id, ...mode }, tf: String(a.tf ?? '1m'), candles: Math.max(200, Math.min(40_000, Number(a.candles) || 3000)),
+        tradingHours: a.allHours !== true,
         payout: Number(a.payout) > 0 && Number(a.payout) <= 1 ? Number(a.payout) : 0.85,
         ...(Number(a.expiryMin) > 0 ? { expiryMin: Number(a.expiryMin) } : {}), ...(a.inputs && typeof a.inputs === 'object' ? { inputs: a.inputs } : {}),
       }

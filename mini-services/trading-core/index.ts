@@ -92,6 +92,7 @@ import { copyTradePlugin, CopyTradeService } from './src/plugins/copytrade'
 import { combineRegimeScripts } from './src/analytics/fuzzlab-regime-combine'
 import { strategyToMsl } from './src/strategies/tomsl'
 import { pairsNeeded } from './src/analytics/pairlink'
+import { insideHours, tradingHours } from './src/analytics/tradinghours'
 import { resolveReplaySource, runNativeReplay, settleExact, type ReplaySource } from './src/analytics/replaysource'
 import { labPrepare } from './src/analytics/fuzzlab-lab'
 import { smtScanPlugin, SmtScanService } from './src/plugins/smtscan'
@@ -7004,13 +7005,19 @@ const httpServer = createServer(async (req, res) => {
             const ix = typeof t.index === 'number' ? t.index : candles.findIndex((c) => c.time === t.time)
             return ix >= 0 && rmask[ix] === 1
           }
-          const done = (r0: { ok: boolean; error?: string; trades: { expirySec?: number }[]; barsEvaluated?: number; unavailableSources?: string[] }, script2: string) => { const r = rmask ? { ...r0, trades: (r0.trades as { index?: number; time?: number; expirySec?: number }[]).filter(regimeKeep) } : r0; return json(200, {
+          const done = (r0: { ok: boolean; error?: string; trades: { expirySec?: number }[]; barsEvaluated?: number; unavailableSources?: string[] }, script2: string) => { const r = rmask ? { ...r0, trades: (r0.trades as { index?: number; time?: number; expirySec?: number }[]).filter(regimeKeep) } : r0
+            // tradingHours: true = drop the trades IQ would not have sold (outside the instrument's hours, or ending after them)
+            const hrs = body.tradingHours === true ? tradingHours(asset) : null
+            const all = r.trades as { time?: number; expirySec?: number }[]
+            const kept = hrs ? all.filter((t) => t.time === undefined || insideHours(hrs, t.time + barSec, t.time + barSec + (t.expirySec ?? maxExpMin * 60))) : all
+            return json(200, {
+            ...(hrs ? { hours: { open: hrs.text, dropped: all.length - kept.length } } : {}),
             ...(rf && rmask ? { regimeFilter: { wants: rf.wants, skipped: r0.trades.length - r.trades.length } } : {}),
             ok: r.ok, error: r.error, asset, tf: tfv, label: rs.label, script: script2, barSeconds: barSec,
             expiryMin: explicitMin ?? null, scriptExpiry: useScriptExpiry, fineBars: fine.length, warmupBars: warm, payout: pay,
             unavailableSources: r.unavailableSources ?? [], barsEvaluated: r.barsEvaluated,
             candles: candles.map((c) => [c.time, c.open, c.high, c.low, c.close]),
-            trades: r.trades, ts: Date.now(),
+            trades: kept, ts: Date.now(),
           }) }
           if (rs.native) {
             const nat = runNativeReplay(candles, fine, asset, tfv, rs.native, explicitMin ?? fallbackMin, pay, warm)
