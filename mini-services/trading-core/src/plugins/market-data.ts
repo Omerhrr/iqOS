@@ -151,7 +151,7 @@ export class MarketDataService {
   private sidecarAssets: Set<string> | null = null
   // REAL per-instrument payouts from the IQ account metadata (0-1 fractions;
   // binary + turbo groups report them, margin/digital groups do not).
-  private sidecarPayouts: Map<string, { binary: number | null; turbo: number | null }> = new Map()
+  private sidecarPayouts: Map<string, { binary: number | null; turbo: number | null; blitz?: number | null }> = new Map()
   private sidecarAssetsTs = 0
   private static SIDECAR_ASSETS_TTL = 10 * 60_000
   // Payout sample history per instrument (for the /iv_hv IV-proxy series):
@@ -222,7 +222,7 @@ export class MarketDataService {
       // commission-derived payout - binary wins the primary field, turbo is
       // kept per kind (null everywhere => payout genuinely unknown).
       const PRIORITY: Record<string, number> = { crypto: 4, forex: 3, cfd: 2 }
-      const byTicker = new Map<string, { ticker: string; category: string; open: boolean; score: number; binary: number | null; turbo: number | null }>()
+      const byTicker = new Map<string, { ticker: string; category: string; open: boolean; score: number; binary: number | null; turbo: number | null; blitz: number | null }>()
       for (const r of rows) {
         const t = r.ticker ?? r.asset
         if (!t) continue
@@ -231,20 +231,21 @@ export class MarketDataService {
         const open = Boolean(r.is_open)
         const pay = typeof r.payout === 'number' && Number.isFinite(r.payout) && r.payout > 0 && r.payout <= 1 ? r.payout : null
         const prev = byTicker.get(t)
-        if (!prev) byTicker.set(t, { ticker: t, category: rawCat, open, score, binary: rawCat === 'binary' ? pay : null, turbo: rawCat === 'turbo' ? pay : null })
+        if (!prev) byTicker.set(t, { ticker: t, category: rawCat, open, score, binary: rawCat === 'binary' ? pay : null, turbo: rawCat === 'turbo' ? pay : null, blitz: rawCat === 'blitz' ? pay : null })
         else {
           if (score > prev.score) prev.category = rawCat
           prev.open = prev.open || open
           prev.score = Math.max(prev.score, score)
           if (rawCat === 'binary' && pay !== null) prev.binary = prev.binary === null ? pay : Math.max(prev.binary, pay)
+          if (rawCat === 'blitz' && pay !== null) prev.blitz = prev.blitz === null ? pay : Math.max(prev.blitz, pay)
           if (rawCat === 'turbo' && pay !== null) prev.turbo = prev.turbo === null ? pay : Math.max(prev.turbo, pay)
         }
       }
-      const out = [...byTicker.values()].map((r) => ({ ticker: r.ticker, category: r.category, open: r.open, payout: r.binary ?? r.turbo, turbo: r.turbo }))
+      const out = [...byTicker.values()].map((r) => ({ ticker: r.ticker, category: r.category, open: r.open, payout: r.binary ?? r.turbo, turbo: r.turbo, blitz: r.blitz }))
       if (out.length) {
         this.sidecarRows = out.map((r) => ({ ticker: r.ticker, category: r.category, open: r.open, payout: r.payout }))
         this.sidecarAssets = new Set(out.map((r) => r.ticker))
-        this.sidecarPayouts = new Map(out.map((r) => [r.ticker, { binary: r.payout, turbo: r.turbo ?? r.payout }]))
+        this.sidecarPayouts = new Map(out.map((r) => [r.ticker, { binary: r.payout, turbo: r.turbo ?? r.payout, blitz: r.blitz }]))
         // Task 63: sample the payout curve for the IV-proxy series (dedup:
         // only when the quote actually moved since the last sample)
         const nowSec = Date.now() / 1000
@@ -1545,6 +1546,7 @@ export class MarketDataService {
       // no real blitz payout figure comes back from the sidecar (iqair never
       // reports one) - turbo is the closest real proxy, same reasoning as the
       // sim branch below
+      if (kind === 'blitz' && iq.blitz) return iq.blitz // the blitz table's own payout, when IQ sends one
       if (kind === 'turbo' || kind === 'blitz') return iq.turbo ?? base
       return base // binary + digital (no real digital figure available)
     }

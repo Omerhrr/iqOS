@@ -22,7 +22,7 @@ import {
   DialogTitle,
 } from '@/components/ui/dialog'
 import type { AssetRow, AutoTraderConfig, BotConfig, BotRow, MetaStakePlan, MetaStrategySpec, MetaTraderConfig, MetaTraderSource, MetaTraderStatus, OmniTraderConfig, OmniTraderStatus, OsModeStatus, OtcConfig, OtcPolicy, StrategyInfo, SweepDiag, Timeframe, TradeKind, ValidationRow } from '@/lib/os/client'
-import { BLITZ_EXPIRY_SECONDS, KIND_LABEL, META_TRADER_SOURCE_LABELS, TIMEFRAMES, fmtMoney, fmtTime, getMetaInputs, getMetaStrategies, getOtcConfig, osGet, osPost, setMetaInputs, setOtcConfig } from '@/lib/os/client'
+import { BLITZ_EXPIRY_SECONDS, fmtBlitz, KIND_LABEL, META_TRADER_SOURCE_LABELS, TIMEFRAMES, fmtMoney, fmtTime, getMetaInputs, getMetaStrategies, getOtcConfig, osGet, osPost, setMetaInputs, setOtcConfig } from '@/lib/os/client'
 
 const GATE_MAX_AGE_SEC = 14 * 24 * 60 * 60
 
@@ -1026,7 +1026,7 @@ export default function AutopilotPanel({ bots, assets, strategies, modeStatus, m
                           : 'border-[#1c2739] bg-[#101828] text-[#7c8aa5]'
                       }`}
                     >
-                      {s}s
+                      {fmtBlitz(s)}
                     </button>
                   ))}
                 </div>
@@ -2857,7 +2857,7 @@ function AutoTraderDialog({
                         : 'border-[#1c2739] bg-[#101828] text-[#7c8aa5]'
                     }`}
                   >
-                    {s}s
+                    {fmtBlitz(s)}
                   </button>
                 ))}
               </div>
@@ -3472,7 +3472,7 @@ function MetaTraderDialog({
                         : 'border-[#1c2739] bg-[#101828] text-[#7c8aa5]'
                     }`}
                   >
-                    {s}s
+                    {fmtBlitz(s)}
                   </button>
                 ))}
               </div>
@@ -3869,7 +3869,7 @@ function OmniTraderDialog({
                         : 'border-[#1c2739] bg-[#101828] text-[#7c8aa5]'
                     }`}
                   >
-                    {s}s
+                    {fmtBlitz(s)}
                   </button>
                 ))}
               </div>

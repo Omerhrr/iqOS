@@ -31,7 +31,9 @@ export const KIND_LABEL: Record<TradeKind, string> = { binary: 'Binary', turbo: 
 // captured trade (option_type_id 12, expiration_size in seconds). Confirm
 // against IQ Option's own blitz expiry dropdown before relying on the full
 // list; start with the smallest stake if you add/remove values here.
-export const BLITZ_EXPIRY_SECONDS: number[] = [5, 10, 15, 20, 30, 60]
+// 2-15 minutes added 29 Dec 2026 from the owner's IQ screen (offered on the currency indices, among others).
+export const BLITZ_EXPIRY_SECONDS: number[] = [5, 10, 15, 20, 30, 60, 120, 180, 300, 600, 900]
+export const fmtBlitz = (s: number): string => (s >= 60 ? `${s / 60}m` : `${s}s`)
 // Mirrors trading-core's types.ts BINARY_EXPIRY_MINUTES - every duration IQ
 // Option's real binary-option broker call actually accepts (wider than the
 // original 1/5m-only assumption). Used both by the manual ticket's expiry

@@ -5,7 +5,7 @@ import { useEffect, useRef, useState } from 'react'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
 import type { AccountState, AssetRow, Position, Timeframe, TradeKind } from '@/lib/os/client'
-import { BINARY_EXPIRY_MINUTES, BLITZ_EXPIRY_SECONDS, KIND_LABEL, TIMEFRAME_SECONDS, fmtExpiryMinutes, fmtMoney, fmtPrice, osGet, osPost } from '@/lib/os/client'
+import { BINARY_EXPIRY_MINUTES, BLITZ_EXPIRY_SECONDS, fmtBlitz, KIND_LABEL, TIMEFRAME_SECONDS, fmtExpiryMinutes, fmtMoney, fmtPrice, osGet, osPost } from '@/lib/os/client'
 
 // IQ Option's real broker only ever accepts these durations for binary/turbo
 // options - anything else is rejected with its own misleading "asset is not
@@ -284,7 +284,7 @@ export default function TradeTicket({ asset, tf, price, account, prefill, kinds,
                     blitzExpirySec === s ? 'border-violet-500/50 bg-violet-500/10 text-violet-300' : 'border-[#1c2739] bg-[#101828] text-[#7c8aa5]'
                   }`}
                 >
-                  {s}s
+                  {fmtBlitz(s)}
                 </button>
               ))}
             </div>

@@ -6,7 +6,7 @@
 // so kill switch / daily loss / max stake always outrank any bot.
 
 import type { Position, Timeframe, TradeKind } from '../types'
-import { TIMEFRAME_SECONDS } from '../types'
+import { BLITZ_MAX_SEC, TIMEFRAME_SECONDS } from '../types'
 
 const LIVE_BOT_CAP = 6 // pairs a live bot polls (it deploys on one pair or a few)
 const SUB_MINUTE_CAP = 6 // pairs a sub-minute strategy (story.sp/ssp, tick.*, timing.*) scans: it needs each pair's live 5s/tick path, and only live-polled pairs have one
@@ -819,7 +819,7 @@ export class AutopilotService {
     // range rather than the old one-size digital-only 60s floor, which would
     // have silently rounded every blitz bot's 5s/15s expiry up to a full
     // minute.
-    const expirySecBounds: [number, number] = kind === 'blitz' ? [1, 60] : [60, 86400]
+    const expirySecBounds: [number, number] = kind === 'blitz' ? [1, BLITZ_MAX_SEC] : [60, 86400]
     const bot: BotConfig = {
       id,
       name: (input.name ?? existing?.name ?? `Bot ${id.slice(-4)}`).trim().slice(0, 32) || 'Bot',

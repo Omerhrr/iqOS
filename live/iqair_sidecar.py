@@ -1095,6 +1095,25 @@ def _ws_health_monitor():
 threading.Thread(target=_ws_health_monitor, daemon=True).start()
 
 
+def _blitz_rows(init):
+    """/assets rows for IQ's blitz table: open flag and payout, read the same way as the turbo / binary ones. A missing payout stays None."""
+    out = []
+    table = init.get("blitz") if isinstance(init, dict) else None
+    for active in ((table or {}).get("actives") or {}).values():
+        if not isinstance(active, dict):
+            continue
+        t = active.get("ticker") or str(active.get("name", "")).split(".")[-1]
+        if not t:
+            continue
+        pay = None
+        try:
+            pay = (100.0 - float(active["option"]["profit"]["commission"])) / 100.0
+        except (KeyError, TypeError, ValueError):
+            pass
+        out.append({"ticker": t, "category": "blitz", "is_open": bool(active.get("enabled")) and not bool(active.get("is_suspended")), "payout": pay})
+    return out
+
+
 def _seed_ids_from_init():
     """Best-effort build of the ticker -> active_id map from the turbo/binary
     init table right after connect, so the first trade already resolves fast.
@@ -1956,6 +1975,8 @@ class Handler(BaseHTTPRequestHandler):
                             except (TypeError, ValueError):
                                 pass
                         rows.append({"ticker": ticker, "category": cat, "is_open": is_open, "payout": pay})
+                # blitz has its own table in the same init answer the library just read (it only returns turbo and binary from it)
+                rows.extend(_blitz_rows(getattr(_client.api, "api_option_init_all_result_v2", None)))
                 if rows:
                     # seed the library's stale 2018 static table with real ids:
                     # fixes /candles + /price validation for OTC/new tickers too
@@ -2578,7 +2599,7 @@ class Handler(BaseHTTPRequestHandler):
                             blitz_duration_sec = int(expiry_seconds_raw) if expiry_seconds_raw is not None else max(1, expiry) * 60
                         except (TypeError, ValueError):
                             blitz_duration_sec = max(1, expiry) * 60
-                        blitz_duration_sec = max(1, min(300, blitz_duration_sec))
+                        blitz_duration_sec = max(1, min(900, blitz_duration_sec))  # IQ sells blitz up to 15 minutes
                         try:
                             blitz_profit_percent = float(profit_percent_raw) if profit_percent_raw is not None else 80.0
                         except (TypeError, ValueError):
@@ -2637,6 +2658,9 @@ class Handler(BaseHTTPRequestHandler):
                                 # 2018 static table that lacks OTC/new tickers
                                 # -> active_id null -> server rejection
                                 # ("ActiveId is not nullable")
+                                # no blitz for this ticker: a turbo of at most 5 minutes can stand in for a short one, never for a longer one
+                                if requested_group == "blitz" and blitz_duration_sec > 300:
+                                    return self._send(_err(f"{asset} is not offered as a blitz option on this account, and nothing else runs exactly {blitz_duration_sec // 60} minutes - order NOT placed"), 400)
                                 fallback_expiry = max(1, min(5, round(blitz_duration_sec / 60))) if requested_group == "blitz" else expiry
                                 check, order_id, expired = _buy_fast(amount, int(tb_id), direction, fallback_expiry, symbol=asset, expired_epoch=(expired_epoch_raw if requested_group != "blitz" else None))
                                 mode = tb_group

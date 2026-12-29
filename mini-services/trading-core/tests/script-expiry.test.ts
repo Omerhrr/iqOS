@@ -102,8 +102,8 @@ for (const [label, Svc, tfOf] of [['meta', MetaTraderService, 'metaTrader'], ['o
     await svc.place(row(undefined))
     assert.equal(placed[0].expiryBars, 1)
   })
-  test(`${label}: on - blitz is capped at 60s, digital uses the minutes in seconds`, async () => {
-    const b = await make({ useScriptExpiry: true }, 'blitz'); await b.svc.place(row(5)); assert.equal(b.placed[0].expirySec, 60)
+  test(`${label}: on - blitz runs the script's minutes (15 at most), digital uses the minutes in seconds`, async () => {
+    const b = await make({ useScriptExpiry: true }, 'blitz'); await b.svc.place(row(5)); assert.equal(b.placed[0].expirySec, 300); await b.svc.place(row(30)); assert.equal(b.placed[1].expirySec, 900)
     const d = await make({ useScriptExpiry: true }, 'digital'); await d.svc.place(row(5)); assert.equal(d.placed[0].expirySec, 300)
   })
   void tfOf

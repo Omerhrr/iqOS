@@ -63,7 +63,7 @@ import { recordRiskOutcome } from '../analytics/mslrisk'
 import type { Plugin, KernelContext } from '../kernel'
 import type { Store } from '../store'
 import type { AssetCategory, Timeframe, TradeKind } from '../types'
-import { ALL_TIMEFRAMES, TIMEFRAME_SECONDS } from '../types'
+import { BLITZ_MAX_SEC, ALL_TIMEFRAMES, TIMEFRAME_SECONDS } from '../types'
 import type { MarketDataService } from './market-data'
 import type { NextCandleService } from './nextcandle'
 import type { NextExpiryService } from './nextexpiry'
@@ -464,7 +464,7 @@ export class MetaTraderService {
                 clamp(
                   saved.expirySec,
                   (saved as { kind?: unknown }).kind === 'blitz' ? 1 : 60,
-                  (saved as { kind?: unknown }).kind === 'blitz' ? 60 : 86400,
+                  (saved as { kind?: unknown }).kind === 'blitz' ? BLITZ_MAX_SEC : 86400,
                 ),
               )
             : undefined,
@@ -862,7 +862,7 @@ export class MetaTraderService {
     if (patch.expiryTf !== undefined)
       this.config.expiryTf = typeof patch.expiryTf === 'string' && (ALL_TIMEFRAMES as string[]).includes(patch.expiryTf) ? patch.expiryTf : undefined
     if (patch.expirySec !== undefined) {
-      const bounds: [number, number] = this.config.kind === 'blitz' ? [1, 60] : [60, 86400]
+      const bounds: [number, number] = this.config.kind === 'blitz' ? [1, BLITZ_MAX_SEC] : [60, 86400]
       this.config.expirySec =
         patch.expirySec === null
           ? undefined
@@ -1545,7 +1545,7 @@ export class MetaTraderService {
       const exactMin = (kind === 'binary' || kind === 'turbo') && scriptMin === undefined ? this.config.expiryMin : undefined // exact minutes (3m/4m...) beat the tf bar rounding
       const fixedBars = exactMin !== undefined ? Math.max(1, Math.round((exactMin * 60) / TIMEFRAME_SECONDS[this.config.tf])) : this.config.expiryTf ? Math.max(1, Math.round(TIMEFRAME_SECONDS[this.config.expiryTf] / TIMEFRAME_SECONDS[this.config.tf])) : 1
       const expiryBars = scriptMin !== undefined ? Math.max(1, Math.round((scriptMin * 60) / TIMEFRAME_SECONDS[this.config.tf])) : fixedBars
-      const expirySec = exactMin !== undefined ? exactMin * 60 : scriptMin !== undefined && (kind === 'blitz' || kind === 'digital') ? (kind === 'blitz' ? Math.min(60, scriptMin * 60) : scriptMin * 60) : kind === 'blitz' || kind === 'digital' ? this.config.expirySec : undefined
+      const expirySec = exactMin !== undefined ? exactMin * 60 : scriptMin !== undefined && (kind === 'blitz' || kind === 'digital') ? (kind === 'blitz' ? Math.min(BLITZ_MAX_SEC, scriptMin * 60) : scriptMin * 60) : kind === 'blitz' || kind === 'digital' ? this.config.expirySec : undefined
       const out = await exec.placeOrder({
         asset: row.asset,
         tf: this.config.tf,

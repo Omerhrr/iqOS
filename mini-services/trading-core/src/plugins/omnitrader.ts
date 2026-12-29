@@ -42,7 +42,7 @@
 import type { Plugin, KernelContext } from '../kernel'
 import type { Store } from '../store'
 import type { Timeframe, TradeKind } from '../types'
-import { ALL_TIMEFRAMES, TIMEFRAME_SECONDS } from '../types'
+import { BLITZ_MAX_SEC, ALL_TIMEFRAMES, TIMEFRAME_SECONDS } from '../types'
 import type { MarketDataService } from './market-data'
 import type { MetaStrategyService } from './metastrategy'
 import type { MslBarValue } from '../analytics/strategylang'
@@ -343,7 +343,7 @@ export class OmniTraderService {
     if (this.config.expiryTf !== undefined && !(ALL_TIMEFRAMES as string[]).includes(this.config.expiryTf as string)) this.config.expiryTf = undefined
     if (this.config.expirySec !== undefined) {
       const sec = finiteOr(this.config.expirySec, NaN)
-      this.config.expirySec = Number.isFinite(sec) ? Math.round(Math.min(this.config.kind === 'blitz' ? 60 : 86400, Math.max(this.config.kind === 'blitz' ? 1 : 60, sec))) : undefined
+      this.config.expirySec = Number.isFinite(sec) ? Math.round(Math.min(this.config.kind === 'blitz' ? BLITZ_MAX_SEC : 86400, Math.max(this.config.kind === 'blitz' ? 1 : 60, sec))) : undefined
     }
     this.config.cooldownSec = Math.max(0, Math.round(Number(this.config.cooldownSec) || 0))
     this.config.globalCooldownSec = Math.max(0, Math.round(Number(this.config.globalCooldownSec) || 0))
@@ -695,7 +695,7 @@ export class OmniTraderService {
       const exactMin = (kind === 'binary' || kind === 'turbo') && scriptMin === undefined ? this.config.expiryMin : undefined // exact minutes (3m/4m...) beat the tf bar rounding
       const fixedBars = exactMin !== undefined ? Math.max(1, Math.round((exactMin * 60) / TIMEFRAME_SECONDS[this.config.tf])) : this.config.expiryTf ? Math.max(1, Math.round(TIMEFRAME_SECONDS[this.config.expiryTf] / TIMEFRAME_SECONDS[this.config.tf])) : 1
       const expiryBars = scriptMin !== undefined ? Math.max(1, Math.round((scriptMin * 60) / TIMEFRAME_SECONDS[this.config.tf])) : fixedBars
-      const expirySec = exactMin !== undefined ? exactMin * 60 : kind === 'blitz' || kind === 'digital' ? (scriptMin !== undefined ? (kind === 'blitz' ? Math.min(60, scriptMin * 60) : scriptMin * 60) : this.config.expirySec) : undefined
+      const expirySec = exactMin !== undefined ? exactMin * 60 : kind === 'blitz' || kind === 'digital' ? (scriptMin !== undefined ? (kind === 'blitz' ? Math.min(BLITZ_MAX_SEC, scriptMin * 60) : scriptMin * 60) : this.config.expirySec) : undefined
       const out = await exec.placeOrder({
         asset: row.asset,
         tf: this.config.tf,

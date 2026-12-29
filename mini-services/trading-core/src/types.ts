@@ -80,6 +80,8 @@ export const TRADE_KIND_LABEL: Record<TradeKind, string> = {
  * is not available" message, so this is the clamp-and-validate source of
  * truth for both the manual ticket and the autopilot bot engine. */
 export const BINARY_EXPIRY_MINUTES: number[] = [1, 2, 3, 4, 5, 15, 30, 45, 60, 120]
+/** longest Blitz option in seconds: IQ sells 5 s up to 15 minutes, running exactly that long from the entry */
+export const BLITZ_MAX_SEC = 900
 export type TradeMode = 'paper' | 'live'
 // 'push' = at-the-money refund / broker-reported pnl 0 (Task 58): a neutral
 // third outcome. It is NOT a win (win-rate stats must not count it) and NOT a
