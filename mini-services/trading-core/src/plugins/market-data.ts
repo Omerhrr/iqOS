@@ -17,7 +17,7 @@ import { UNIVERSE, getInstrument, isInstrumentOpen, registerDynamicInstrument } 
 import type { Store } from '../store'
 import { dbWriterFor, type DbWriter } from '../lib/dbwriter'
 import { decimalsOf, realDecimals, simTimes } from '../analytics/simfilter'
-import { isOtcTicker, otcBase } from '../lib/otc'
+import { assetIsOtc, isOtcTicker, otcBase } from '../lib/otc'
 
 const HISTORY_CANDLES = 760
 const MAX_TICKS = 40000
@@ -35,6 +35,9 @@ const FAST_RETRY_MS = 20_000
 const BRAIN_ROTATE_PER_POLL = 5
 /** pairs of the Auto/Meta Trader universe refreshed per poll (about 4 s apart) */
 const UNIVERSE_ROTATE_PER_POLL = 6
+/** a rotated pair whose newest bar is older than this has a closed / dead market: it loses its turn for a while, so the live pairs come round more often */
+const ROTATE_DEAD_AFTER_SEC = 600
+const ROTATE_DEAD_RETRY_MS = 600_000
 const ARCHIVE_DEEP = 4000 // max bars hydrated/read from the sqlite archive per asset|tf
 const ARCHIVE_CAP = 4000 // archive trim cap per asset|tf (auto-prune)
 /** 1m is what strategies are tested on: 4000 bars were under 3 trading days, 40,000 are 4-6 weeks (about 3 MB per pair) */
@@ -159,6 +162,7 @@ export class MarketDataService {
   private sidecarAssets: Set<string> | null = null
   // REAL per-instrument payouts from the IQ account metadata (0-1 fractions;
   // binary + turbo groups report them, margin/digital groups do not).
+  private sidecarOptions = new Map<string, boolean>() // ticker -> open now, for everything IQ sells as an option (see fetchSidecarAssets)
   private sidecarPayouts: Map<string, { binary: number | null; turbo: number | null; blitz?: number | null }> = new Map()
   private sidecarAssetsTs = 0
   private static SIDECAR_ASSETS_TTL = 10 * 60_000
@@ -230,6 +234,7 @@ export class MarketDataService {
       // commission-derived payout - binary wins the primary field, turbo is
       // kept per kind (null everywhere => payout genuinely unknown).
       const PRIORITY: Record<string, number> = { crypto: 4, forex: 3, cfd: 2 }
+      const options = new Map<string, boolean>() // sold as a binary / turbo / blitz / digital option -> open in one of those groups (digital comes without a payout figure)
       const byTicker = new Map<string, { ticker: string; category: string; open: boolean; score: number; binary: number | null; turbo: number | null; blitz: number | null }>()
       for (const r of rows) {
         const t = r.ticker ?? r.asset
@@ -237,6 +242,7 @@ export class MarketDataService {
         const rawCat = String(r.category ?? '').toLowerCase()
         const score = PRIORITY[rawCat] ?? 1
         const open = Boolean(r.is_open)
+        if (rawCat === 'binary' || rawCat === 'turbo' || rawCat === 'blitz' || rawCat === 'digital') options.set(t, (options.get(t) ?? false) || open)
         const pay = typeof r.payout === 'number' && Number.isFinite(r.payout) && r.payout > 0 && r.payout <= 1 ? r.payout : null
         const prev = byTicker.get(t)
         if (!prev) byTicker.set(t, { ticker: t, category: rawCat, open, score, binary: rawCat === 'binary' ? pay : null, turbo: rawCat === 'turbo' ? pay : null, blitz: rawCat === 'blitz' ? pay : null })
@@ -253,6 +259,7 @@ export class MarketDataService {
       if (out.length) {
         this.sidecarRows = out.map((r) => ({ ticker: r.ticker, category: r.category, open: r.open, payout: r.payout }))
         this.sidecarAssets = new Set(out.map((r) => r.ticker))
+        this.sidecarOptions = options
         this.sidecarPayouts = new Map(out.map((r) => [r.ticker, { binary: r.payout, turbo: r.turbo ?? r.payout, blitz: r.blitz }]))
         // Task 63: sample the payout curve for the IV-proxy series (dedup:
         // only when the quote actually moved since the last sample)
@@ -268,7 +275,7 @@ export class MarketDataService {
         }
         this.sidecarAssetsTs = Date.now()
         const withPay = out.filter((r) => r.payout !== null).length
-        this.ctx.log('market-data', `IQ asset universe refreshed: ${out.length} instruments (${out.filter((r) => r.open).length} open, ${out.filter((r) => isOtcTicker(r.ticker)).length} OTC, ${withPay} with real payouts)`)
+        this.ctx.log('market-data', `IQ asset universe refreshed: ${out.length} instruments (${out.filter((r) => r.open).length} open, ${out.filter((r) => isOtcTicker(r.ticker)).length} OTC, ${withPay} with real payouts, ${options.size} sold as options of which ${[...options.values()].filter(Boolean).length} open)`)
         this.syncDynamicInstruments(out)
       }
     } catch {
@@ -965,7 +972,8 @@ export class MarketDataService {
       // Auto Trader / Meta Trader scan the whole open universe, but their pools only keep pairs with a FRESH feed - so a pair nobody warmed could never get in (only the charted pair did).
       // Rotate a slice of their unfiltered universe through a forced candle pull every poll so those pairs come alive.
       for (const asset of this.universeRotation([...assets])) {
-        await this.pollLiveAsset(url, asset, Date.now() - (this.extraCandlePull.get(asset) ?? 0) > 30_000)
+        // candles only: the /price read next to it armed a price stream per pair (the sidecar keeps 48), so a long rotation kept starting and stopping streams on the broker's one connection
+        if (Date.now() - (this.extraCandlePull.get(asset) ?? 0) > 30_000) await this.pollLiveAsset(url, asset, true, false)
       }
     } catch (err) {
       this.ctx.bus.emit('alert', { level: 'warn', message: `live feed hiccup: ${(err as Error).message}`, ts: Math.floor(Date.now() / 1000) })
@@ -1057,14 +1065,20 @@ export class MarketDataService {
   }
 
   private universeCursor = 0
+  private rotateDeadUntil = new Map<string, number>() // rotated pair -> when it may be tried again (its market was closed at the last pull)
   /** the next few pairs of the Auto/Meta Trader scan universe (their warmAssets(), freshness not applied) to refresh, round-robin, skipping pairs already polled this cycle */
   private universeRotation(already: string[]): string[] {
+    const seen = new Set<string>(already)
     const pool: string[] = []
-    for (const name of ['mode', 'metaTrader', 'omniTrader']) {
+    const now = Date.now()
+    // scriptpanel = the pairs of the scanner panels somebody is looking at right now
+    for (const name of ['mode', 'metaTrader', 'omniTrader', 'scriptpanel']) {
       try {
         for (const a of this.ctx.use<{ warmAssets?: () => string[] }>(name)?.warmAssets?.() ?? []) {
-          const t = String(a).trim().toUpperCase()
-          if (t && !already.includes(t) && !pool.includes(t)) pool.push(t)
+          const t = String(a).trim() // IQ's own spelling: upper-casing it filed "XAUUSD-op" under a name nobody reads
+          if (!t || seen.has(t)) continue
+          seen.add(t)
+          if (now >= (this.rotateDeadUntil.get(t) ?? 0)) pool.push(t)
         }
       } catch { /* engine not loaded */ }
     }
@@ -1094,7 +1108,7 @@ export class MarketDataService {
     return out
   }
 
-  private async pollLiveAsset(url: string, asset: string, wantCandles: boolean): Promise<void> {
+  private async pollLiveAsset(url: string, asset: string, wantCandles: boolean, wantPrice = true): Promise<void> {
     try {
       if (wantCandles) this.extraCandlePull.set(asset, Date.now())
       // fire both fetches in parallel, but CONSUME the price first so the
@@ -1103,18 +1117,27 @@ export class MarketDataService {
         ? fetch(`${url}/candles?asset=${asset}&size=240&tf=60`, { signal: AbortSignal.timeout(15_000) }).then((r) => r.json())
         : Promise.resolve(null)
       ).catch(() => null) as Promise<{ ok: boolean; candles?: Candle[] } | null>
-      const priceData = (await (
-        fetch(`${url}/price?asset=${asset}`, { signal: AbortSignal.timeout(12_000) })
-          .then((r) => r.json())
-          .catch(() => null)
-      )) as { ok: boolean; price?: number } | null
+      const priceData = (wantPrice
+        ? await fetch(`${url}/price?asset=${asset}`, { signal: AbortSignal.timeout(12_000) })
+            .then((r) => r.json())
+            .catch(() => null)
+        : null) as { ok: boolean; price?: number } | null
       // AUDIT FIX (Task 58, P2): both fetches swallowed EVERY error via
       // `.catch(() => null)` - a dead/busy sidecar silently froze ticks and
       // candles (the freshness gate then stopped all applyTick, starving the
       // live CFD margin monitor) and the "live feed hiccup" alert below
       // never fired because the outer catch only sees non-fetch errors.
       // Consecutive null polls now surface a throttled alert.
-      if (!priceData) {
+      if (!wantPrice) {
+        // candle-only refresh of a rotated pair: remember how new its newest bar is (freshness anchor) and rest a closed market. No answer at all (busy connection) proves nothing.
+        const j = await candleJson
+        if (j?.ok && Array.isArray(j.candles)) {
+          const t = j.candles[j.candles.length - 1]?.time ?? 0
+          if (t) this.lastFeedBarByAsset.set(asset, Math.max(this.lastFeedBarByAsset.get(asset) ?? 0, t))
+          if (Date.now() / 1000 - t > ROTATE_DEAD_AFTER_SEC) this.rotateDeadUntil.set(asset, Date.now() + ROTATE_DEAD_RETRY_MS)
+          else this.rotateDeadUntil.delete(asset)
+        }
+      } else if (!priceData) {
         this.pollFailStreak++
         if (this.pollFailStreak === 3 || (this.pollFailStreak > 0 && this.pollFailStreak % 30 === 0)) {
           this.ctx.bus.emit('alert', {
@@ -1578,6 +1601,24 @@ export class MarketDataService {
     }
     const candles = this.getCandles(asset, '5s', 1000)
     return { points: candles.map((c) => ({ time: c.time, price: c.close })), dataSource: 'candle' }
+  }
+
+  /** seconds since the newest 1m bar in memory opened (Infinity = none): a cheap map read, for sorting hundreds of pairs */
+  barAgeSec(asset: string): number {
+    const k = this.key(asset, '1m')
+    const arr = this.closed.get(k)
+    const t = Math.max(this.candles.get(k)?.time ?? 0, arr?.[arr.length - 1]?.time ?? 0)
+    return t > 0 ? Date.now() / 1000 - t : Infinity
+  }
+
+  /** IQ sells this pair as an option (binary, turbo, blitz or digital) and that option is open: most of the 1000+ listed stocks are chart / CFD only */
+  sellsOption(asset: string): boolean {
+    return this.sidecarOptions.get(this.iqairSymbol(asset)) ?? this.sidecarOptions.get(asset) ?? false
+  }
+
+  /** the pair is OTC by the OTC Map (mark, else its own flag, else its name) */
+  listedOtc(asset: string): boolean {
+    return assetIsOtc(this.assets.find((a) => a.ticker === asset) ?? { ticker: asset })
   }
 
   listAssets(): (AssetInfo & { price: number; iq: boolean })[] {

@@ -16,7 +16,7 @@ import type { MarketDataService } from './market-data'
 import type { MetaStrategyService } from './metastrategy'
 import type { SignalService } from './signal'
 import { listScriptInputs, sanitizeInputOverrides, type MslPanelCell, type MslPanelFmt, type MslPanelItem, type MslInputValue, type MslInputDecl } from '../analytics/strategylang'
-import { isOtcTicker } from '../lib/otc'
+import { assetIsOtc, isOtcTicker } from '../lib/otc'
 
 export type PanelSource = 'current' | 'open' | 'best' | 'list'
 
@@ -108,6 +108,11 @@ const RUN_BUDGET_MS = 8_000
 const HISTORY_CAP = 120
 const ALL_TFS_UI = ['30s', '1m', '2m', '5m', '15m', '30m', '1h']
 const CACHE_CAP = 4000
+/** a panel nobody has looked at for this long no longer keeps its pairs fresh */
+const VIEWED_MS = 180_000
+const WARM_CAP = 300
+/** a 1m bar at most this old = live prices (used only to put live pairs first) */
+const LIVE_BAR_SEC = 300
 
 type Evaluated = { ts: number; res: ReturnType<MetaStrategyService['testScript']> }
 
@@ -126,6 +131,19 @@ export class ScriptPanelService {
   private declRefresh = new Map<string, number>()
   /** cross-pair stat history: panel|tf|source|label -> samples (memory only, resets on restart) */
   private history = new Map<string, { ts: number; v: number[] }>()
+
+  /** pairs of the panels being looked at (panel|source|otc -> when, which): the live feed rotates through them so a scanner does not read dead candles */
+  private viewed = new Map<string, { ts: number; pairs: string[] }>()
+
+  /** read by market-data's rotation */
+  warmAssets(): string[] {
+    const out = new Set<string>()
+    for (const [k, v] of this.viewed) {
+      if (Date.now() - v.ts > VIEWED_MS) { this.viewed.delete(k); continue }
+      for (const a of v.pairs) if (out.size < WARM_CAP) out.add(a)
+    }
+    return [...out].sort() // a stable order: the rotation walks it by position
+  }
 
   async start(ctx: KernelContext): Promise<void> {
     this.ctx = ctx
@@ -252,6 +270,13 @@ export class ScriptPanelService {
     return { ok: true, hidden: !!pn?.hide, cols, cards, aggs, group: pn?.group?.name, sort: pn?.sort?.value, heat: pn?.heat?.value, direction: res.direction ?? 'none', confidence: res.confidence ?? 0 }
   }
 
+  /** sold as an option right now. "EURUSD-op" (the digital twin) does not count while plain EURUSD is sold too: the same market twice would cost two feed slots. */
+  private optionPair(market: MarketDataService, t: string): boolean {
+    if (!market.sellsOption?.(t)) return false
+    const base = t.endsWith('-op') ? t.slice(0, -3) : ''
+    return !(base && !market.listedOtc?.(base) && market.sellsOption(base))
+  }
+
   /** Resolve the tickers a panel scans (open pairs only). */
   private pairsFor(spec: ScriptPanelSpec, focus: string): { pairs: string[]; names: Map<string, string> } {
     const market = this.ctx.use<MarketDataService>('market')
@@ -260,7 +285,16 @@ export class ScriptPanelService {
     const otcOk = (t: string) => spec.includeOtc || !isOtcTicker(t)
     let pairs: string[] = []
     if (spec.source === 'current') pairs = [focus]
-    else if (spec.source === 'open') pairs = assets.filter((a) => (spec.category === 'all' || a.category === spec.category) && otcOk(a.ticker)).map((a) => a.ticker)
+    else if (spec.source === 'open') {
+      // real / OTC exactly as the OTC Map tab says (a mark, else the pair's own flag or name). Then the pairs worth a slot first: live prices, then sold as an option - the first
+      // `limit` of 1000+ open pairs used to be whatever came first in the list, most of them chart-only stocks with old candles.
+      const rank = (t: string) => ((market.barAgeSec?.(t) ?? 0) <= LIVE_BAR_SEC ? 2 : 0) + (this.optionPair(market, t) ? 1 : 0)
+      pairs = assets
+        .filter((a) => (spec.category === 'all' || a.category === spec.category) && (spec.includeOtc || !assetIsOtc(a)))
+        .map((a) => ({ t: a.ticker, r: rank(a.ticker) }))
+        .sort((x, y) => y.r - x.r)
+        .map((x) => x.t)
+    }
     else if (spec.source === 'best') {
       const b = this.ctx.use<SignalService>('signal').best(spec.tf)
       if (b.ok) pairs = b.leaderboard.map((r) => r.asset).filter(otcOk)
@@ -285,6 +319,12 @@ export class ScriptPanelService {
     spec.inputs = merged
     const sig = hashStr(spec.script + '|' + JSON.stringify(spec.inputs))
     const { pairs, names } = this.pairsFor(spec, focus)
+    if (spec.source === 'open' || spec.source === 'list') {
+      // pairs sold as options are kept fresh while the panel is open; a hand-picked list is kept as it is
+      const mk = this.ctx.use<MarketDataService>('market')
+      const warm = spec.source === 'list' ? pairs : pairs.filter((t) => this.optionPair(mk, t))
+      this.viewed.set(`${saved.id}|${spec.source}|${spec.includeOtc}`, { ts: t0, pairs: warm })
+    }
     if (!pairs.length) return { ok: false, error: spec.source === 'best' ? 'the Best pairs board is empty right now' : "no open pairs match this panel's source" }
     const order = [focus, ...pairs.filter((p) => p !== focus)]
     const minRefresh = spec.source === 'current' ? 1 : 3
