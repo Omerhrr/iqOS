@@ -17,7 +17,8 @@ import { join } from 'node:path'
 import type { Plugin } from '../kernel'
 import type { IqMinute } from '../analytics/binancereplay'
 import { BINANCE_BIN, BINANCE_SYMBOLS, TF_SEC, aggAt, binanceCandles, binanceSymbolFor, nowBar, overlayVolume, type BinanceMinute, type BinanceNow, type FootRow, type MinuteSource } from '../analytics/binancedata'
-import { setBinanceReader } from '../analytics/strategylang'
+import { setBinanceReader, type MslSeriesCtx } from '../analytics/strategylang'
+import { parseBinanceName } from './binancehistory'
 import type { Candle } from '../types'
 
 const MAX_MINUTES = 6000 // ~4 days of 1m per symbol
@@ -431,6 +432,22 @@ export async function binanceSettle(asset: string, tf: string, barTimeSec: numbe
     await new Promise((r) => setTimeout(r, 100))
   }
   return true
+}
+
+/**
+ * LIVE twin of the replay's "BINANCE:BTCUSD" partner: pair.close("BINANCE:BTCUSD", -1) in a running strategy reads this feed's closed minutes, so the script that was replayed is the script that trades.
+ * undefined (the script then fails closed) when the name is a window of the past (@90), the coin is not on the feed, the chart is shorter than a minute, or the feed is stale or disconnected.
+ */
+export function binanceLiveSeries(name: string, tf: string, limit: number): MslSeriesCtx | undefined {
+  const n = parseBinanceName(name), feed = active
+  if (!n || n.daysAgo > 0 || !feed || (TF_SEC[tf] ?? 0) < 60 || !feed.isFresh(n.symbol, (TF_SEC[tf] ?? 60) + 150)) return undefined
+  const c = binanceCandles(tf, n.symbol, feed, limit, true, Math.floor(Date.now() / 1000))
+  if (c.length < 40) return undefined
+  return {
+    asset: name, time: c.map((k) => k.time), open: c.map((k) => k.open), high: c.map((k) => k.high), low: c.map((k) => k.low), close: c.map((k) => k.close),
+    // ":BUY" = the taker-buy volume, exactly what the replay's history serves (never the ladder's split, which would differ slightly)
+    volume: n.buy ? c.map((k) => feed.range(n.symbol, k.time, k.time + (TF_SEC[tf] ?? 60)).reduce((s, m) => s + m.takerBuy, 0)) : c.map((k) => k.volume ?? 0),
+  }
 }
 
 /** test seam: point the module at a feed built in a test */

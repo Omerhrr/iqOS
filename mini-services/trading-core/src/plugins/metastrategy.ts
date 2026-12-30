@@ -76,7 +76,7 @@ import {
   type MetaStrategySpec,
 } from '../analytics/metastrategy'
 import { BUILTIN_TV_SPECS } from './builtinTvSpecs'
-import { binanceDataBlock, binanceReaderScope } from './binancefeed'
+import { binanceDataBlock, binanceLiveSeries, binanceReaderScope } from './binancefeed'
 import { setCnnHistory } from '../analytics/mslcnn'
 import { parseStrategyScript, evaluateStrategyScript, clearMslState, flattenStmts, listScriptInputs, sanitizeInputOverrides, type MslInputDecl, type MslInputValue, type MslEvalResult, type MslSourceRead, type MslSeriesCtx, type MslBarValue, type MslAst, setOtcFpReader, setRegimeBoardReader, setLlBoardReader, setPanelReader, getPanelReader, type RegimeBoardLookup, type MslPanelOut, type MslPlotOut } from '../analytics/strategylang'
 import type { LeadLagBoardService } from './leadlagboard'
@@ -1254,7 +1254,7 @@ export class MetaStrategyService {
   usesBinanceData(specId: string, slot?: string): boolean {
     const spec = this.get(specId)
     if (!spec?.script) return false
-    return this.dataSourceFor(spec.script, this.inputsFor(slot, spec.id, spec.script)) !== 'iq' || /\bbinance\./.test(spec.script)
+    return this.dataSourceFor(spec.script, this.inputsFor(slot, spec.id, spec.script)) !== 'iq' || /\bbinance\.|["']BINANCE:/.test(spec.script)
   }
 
   /** the script's NUMBER inputs as sweepable strategy params (Optimizer / Walk-Forward ranges). A declared min/max is the range; without one the range is a sensible band around the default. */
@@ -2929,7 +2929,7 @@ export class MetaStrategyService {
         time: candles.map((k) => k.time),
         asset,
         // `smt.*`: another pair's closed candles on the SAME timeframe, built on demand (and only for the one pair that was named)
-        partner: (other: string) => (other ? this.scriptSeries(other, tf) : undefined), // the evaluated pair itself is allowed (xp.* panels compare each row with a fixed list that may include it)
+        partner: (other: string) => (!other ? undefined : /^BINANCE:/i.test(other) ? binanceLiveSeries(other, tf, this.seriesBars) : this.scriptSeries(other, tf)), // the evaluated pair itself is allowed (xp.* panels compare each row with a fixed list that may include it)
       }
     } catch {
       return undefined
