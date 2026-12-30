@@ -402,6 +402,15 @@ function ConditionRow({
 
 export default function MetaStrategyPanel({ asset, tf, onError }: MetaStrategyPanelProps) {
   const [strategies, setStrategies] = useState<MetaStrategySpec[]>([])
+  // search over the saved strategies: every word must appear in the name, the id, the script (its comments too) or the sources it reads
+  const [query, setQuery] = useState('')
+  const words = query.toLowerCase().split(/\s+/).filter(Boolean)
+  const shown = words.length
+    ? strategies.filter((s) => {
+        const text = `${s.name} ${s.id} ${s.script ?? ''} ${s.conditions.map((c) => c.source).join(' ')}`.toLowerCase()
+        return words.every((w) => text.includes(w))
+      }).sort((a, b) => Number(words.every((w) => b.name.toLowerCase().includes(w))) - Number(words.every((w) => a.name.toLowerCase().includes(w)))) // name matches first
+    : strategies
   const [busy, setBusy] = useState(false)
 
   const [builderMode, setBuilderMode] = useState<'dropdown' | 'script'>('dropdown')
@@ -512,6 +521,7 @@ export default function MetaStrategyPanel({ asset, tf, onError }: MetaStrategyPa
   }
 
   const loadForEdit = (spec: MetaStrategySpec) => {
+    setQuery('') // the builder is hidden while searching
     setEditingId(spec.id)
     setName(spec.name)
     setMode(spec.mode)
@@ -616,11 +626,23 @@ export default function MetaStrategyPanel({ asset, tf, onError }: MetaStrategyPa
           {asset} · {tf}
         </span>
         <span className="font-mono text-[8.5px] text-[#4b5a72]">build a strategy out of the panels, not raw candles</span>
+        <div className="ml-auto flex min-w-[180px] flex-1 items-center gap-1 sm:max-w-[320px]">
+          <input
+            type="search"
+            value={query}
+            onChange={(e) => setQuery(e.target.value)}
+            onKeyDown={(e) => e.key === 'Escape' && setQuery('')}
+            placeholder={`search ${strategies.length} saved strategies...`}
+            aria-label="search saved strategies"
+            className="w-full rounded border border-[#1c2739] bg-[#070c15] px-1.5 py-1 font-mono text-[10px] text-[#dbe4f0] outline-none focus:border-cyan-500/50"
+          />
+          {words.length > 0 && <span className="shrink-0 font-mono text-[9px] text-cyan-300">{shown.length} of {strategies.length}</span>}
+        </div>
       </div>
 
       <div className="min-h-0 flex-1 overflow-auto p-2 space-y-3">
-        {/* ---------- builder ---------- */}
-        <div className="rounded border border-[#1c2739] bg-[#070c15] p-2">
+        {/* ---------- builder (out of the way while searching, so the results are the first thing on screen; what was typed in it stays) ---------- */}
+        <div className={`rounded border border-[#1c2739] bg-[#070c15] p-2 ${words.length ? 'hidden' : ''}`}>
           <div className="flex flex-wrap items-center gap-1.5">
             <input
               value={name}
@@ -850,7 +872,8 @@ export default function MetaStrategyPanel({ asset, tf, onError }: MetaStrategyPa
         {/* ---------- saved list ---------- */}
         <div className="space-y-1.5">
           {strategies.length === 0 && <div className="p-1 text-[10px] text-[#4b5a72]">No meta-strategies saved yet - build one above.</div>}
-          {strategies.map((s) => (
+          {words.length > 0 && strategies.length > 0 && shown.length === 0 && <div className="p-1 text-[10px] text-[#4b5a72]">No saved strategy matches &quot;{query.trim()}&quot;.</div>}
+          {shown.map((s) => (
             <div key={s.id} className="rounded border border-[#1c2739] bg-[#070c15] p-1.5">
               <div className="flex flex-wrap items-center gap-1.5">
                 <span className="font-mono text-[10px] font-bold text-[#dbe4f0]">{s.name}</span>

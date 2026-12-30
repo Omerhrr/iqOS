@@ -74,3 +74,24 @@ test('a pair is polled under IQ\'s own spelling, so a bot on XAUUSD-op sees its 
   })
   expect(m.livePollAssets()).toEqual(['EURUSD', 'XAUUSD-op', 'BTCUSD'])
 })
+
+test('a candle refresh in the middle of the minute never files the unfinished bar as closed', async () => {
+  const { m, events } = mk(); m.liveUrl = 'http://x'; m.dropSynthetic = () => {}
+  const bar = (i: number, close: number) => ({ time: MIN + i * 60, open: 100, high: 110, low: 90, close, volume: 5 })
+  const serve = (p: number, bars: any[]) => { globalThis.fetch = (async (u: any) => new Response(JSON.stringify(String(u).includes('candles') ? { ok: true, candles: bars } : { ok: true, price: p, src: 'stream' }))) as any }
+  const closed = () => m.getCandles('BTCUSD', '1m', 10, true).map((c: any) => [c.time, c.close])
+  m.seeded.add('BTCUSD')
+  serve(103, [bar(0, 101), bar(1, 102), bar(2, 103)])
+  await at(MIN + 150, () => m.pollLiveAsset('http://x', 'BTCUSD', true))
+  expect(closed()).toEqual([[MIN, 101], [MIN + 60, 102]])                                   // bar 2 is half made
+  expect(m.getCandles('BTCUSD', '1m', 10, false).length).toBe(3)                            // the chart still shows it
+  m.applyTick('BTCUSD', '1m', { ts: MIN + 181, price: 104, vol: 0 })                        // the minute ends
+  expect(closed()).toEqual([[MIN, 101], [MIN + 60, 102], [MIN + 120, 103]])
+  expect(events[events.length - 1]).toEqual(['BTCUSD', MIN + 120, 103])
+  serve(105, [bar(2, 103.5), bar(3, 105)])
+  await at(MIN + 200, () => m.pollLiveAsset('http://x', 'BTCUSD', true))
+  expect(closed()).toEqual([[MIN, 101], [MIN + 60, 102], [MIN + 120, 103.5]])               // the broker's final value wins, the new bar stays out
+  serve(105, [bar(2, 103.5), bar(3, 105)])
+  await at(MIN + 400, () => m.pollLiveAsset('http://x', 'BTCUSD', true))
+  expect(closed().length).toBe(4)                                                           // no newer bar came (market closed): it is finished now
+})

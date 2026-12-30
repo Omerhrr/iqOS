@@ -1220,7 +1220,10 @@ export class MarketDataService {
               this.dropSynthetic(k) // real bars are here: the simulated seed / gap-fill under them goes
               const byTime = new Map<number, Candle>()
               for (const c of this.closed.get(k) ?? []) byTime.set(c.time, c)
-              for (const c of agg) byTime.set(c.time, c)
+              // the broker's LAST bar is still forming until its end has passed: it belongs in `candles` (adoptForming below), never among the closed ones,
+              // or every "last closed candle" read (bots, panels, scripts) sees a half-made bar until the minute is over
+              const lastBar = agg[agg.length - 1], forming = lastBar.time + TIMEFRAME_SECONDS[tf] > Math.floor(Date.now() / 1000)
+              for (const c of forming ? agg.slice(0, -1) : agg) byTime.set(c.time, c)
               const merged = [...byTime.values()].sort((a, b) => a.time - b.time)
               this.closed.set(k, merged.slice(-MEM_CAP))
               this.adoptForming(asset, tf, agg[agg.length - 1])
