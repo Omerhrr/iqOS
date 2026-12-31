@@ -85,3 +85,35 @@ test('a 5 minute bar is rebuilt from its five final minutes', async () => {
   const c = m.closed.get(m.key('BTCUSD', '5m'))[0]
   expect([c.time, c.open, c.close, c.volume]).toEqual([t, 100, 105, 25])
 })
+
+// ---- names IQ sells both ways stay the real market ----
+test('EURUSD, sent to the OTC price by the first version, gets its real candles back; the OTC minutes go to EURUSD-OTC', async () => {
+  const { writeFileSync, readFileSync } = await import('node:fs')
+  const d = dir(), store = new Store(join(d, 'a.db')), { m } = mk(store), path = join(d, 'charts.json'), M0 = MIN - (MIN % 86400)
+  const row = (asset: string, tf: string, time: number, close: number) => ({ asset, tf, ...bar(time, close) })
+  store.saveCandles([row('EURUSD-REAL', '1m', M0 - 86400, 1.05), row('EURUSD-REAL', '1m', M0 + 60, 9.99), row('EURUSD', '1m', M0 + 60, 1.03), row('GBPUSD', '1m', M0 + 60, 1.2)])
+  writeFileSync(path, JSON.stringify({ done: ['EURUSD', 'USDSGD'] }))
+  m.closed.set(m.key('EURUSD', '1m'), [bar(M0 + 60, 1.03)])
+  const real = Array.from({ length: 600 }, (_, i) => bar(M0 + i * 60, 1.06, 1.06))
+  serve([real])
+  expect(await m.restoreRealCharts(['EURUSD', 'GBPUSD'], path)).toEqual(['EURUSD', 'GBPUSD'])
+  const c = store.getCandlesArchive('EURUSD', '1m', 40_000)
+  expect([c.length, c[0].close, c[2].time - c[1].time, new Set(c.slice(1).map((x) => x.close)).size]).toEqual([601, 1.05, 60, 1])
+  expect(store.getCandlesArchive('EURUSD', '1h', 100).length).toBe(10)
+  expect(store.getCandlesArchive('EURUSD-OTC', '1m', 10).map((x) => x.close)).toEqual([1.03])
+  expect(store.getCandlesArchive('EURUSD-REAL', '1m', 10).length).toBe(0)
+  expect(store.getCandlesArchive('GBPUSD', '1m', 40_000)[1].close).toBe(1.06)      // half-overwritten, never moved: just read again
+  expect(m.closed.get(m.key('EURUSD', '1m'))).toBeUndefined()
+  expect(JSON.parse(readFileSync(path, 'utf8'))).toEqual({ done: ['USDSGD'], restored: ['EURUSD', 'GBPUSD'] })
+  expect(await m.restoreRealCharts(['EURUSD'], path)).toEqual([])
+  await m.setAsideRealCharts(['USDCOP'], path)
+  expect(JSON.parse(readFileSync(path, 'utf8'))).toEqual({ done: ['USDCOP', 'USDSGD'], restored: ['EURUSD', 'GBPUSD'] })
+})
+test('no answer from IQ: nothing is moved, it is tried again; a fresh install has nothing to undo', async () => {
+  const { writeFileSync } = await import('node:fs')
+  const d = dir(), store = new Store(join(d, 'a.db')), { m } = mk(store), path = join(d, 'charts.json')
+  serve([[]]); expect(await m.restoreRealCharts(['EURUSD'], path)).toEqual([])
+  store.saveCandles([{ asset: 'EURUSD-REAL', tf: '1m', ...bar(MIN, 1.05) }]); writeFileSync(path, JSON.stringify({ done: ['EURUSD'] }))
+  expect(await m.restoreRealCharts(['EURUSD'], path)).toEqual([])
+  expect(store.getCandlesArchive('EURUSD-REAL', '1m', 10).length).toBe(1)
+})

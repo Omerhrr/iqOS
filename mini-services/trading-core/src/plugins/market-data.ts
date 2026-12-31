@@ -231,6 +231,66 @@ export class MarketDataService {
   private chartsDone: Set<string> | null = null
   private chartsBusy = new Set<string>() // names being moved: their polls wait
   private static CHARTS_PATH = join(process.cwd(), 'data', 'option_charts.json')
+  private optionNames: Record<string, string> = {}
+  private sorting = false
+  private async sortCharts(moved: string[], kept: string[]): Promise<void> {
+    if (this.sorting) return
+    this.sorting = true
+    try {
+      await this.restoreRealCharts(kept)
+      await this.setAsideRealCharts(moved)
+    } finally { this.sorting = false }
+  }
+
+  /**
+   * Names IQ sells both as the real market and as OTC are the REAL market here. Undo what the first version did to them (31 Dec 2026, a few hours): their real candles come back from "-REAL",
+   * what was stored in between goes to "<name>-OTC", and the last 1000 minutes are read from IQ again so no OTC minute is left among the real ones. Once per name.
+   */
+  async restoreRealCharts(names: string[], path = MarketDataService.CHARTS_PATH): Promise<string[]> {
+    let f: { done?: string[]; restored?: string[] } = {}
+    try { f = JSON.parse(readFileSync(path, 'utf8')) } catch { return [] } // the first version never ran here: nothing to undo
+    const restored = new Set(f.restored ?? []), done = new Set(f.done ?? []), out: string[] = []
+    const url = this.liveUrl.replace(/\/$/, '')
+    for (const t of names) {
+      if (restored.has(t)) continue
+      this.chartsBusy.add(t)
+      try {
+        const bars = ((await fetch(`${url}/candles?asset=${encodeURIComponent(t)}&size=1000&tf=60`, { signal: AbortSignal.timeout(20_000) }).then((r) => r.json()).catch(() => null)) as { ok?: boolean; candles?: Candle[] } | null)?.candles?.filter((c) => c && validCandle(c)) ?? []
+        if (bars.length < 100) { if (done.has(t)) this.ctx.log('market-data', `${t}: could not read its real candles yet - tried again at the next refresh`); continue }
+        this.dropMemory(t)
+        await this.dbw?.drain(5000).catch(() => {})
+        const before = Math.floor(Date.now() / 1000) + 60
+        if (done.has(t)) {
+          await this.moveAll(t, `${t}-OTC`, before)
+          await this.moveAll(`${t}-REAL`, t, before)
+        }
+        const now = Math.floor(Date.now() / 1000), rows: { asset: string; tf: string; time: number; open: number; high: number; low: number; close: number; volume: number }[] = []
+        for (const tf of ALL_TIMEFRAMES) {
+          const sec = TIMEFRAME_SECONDS[tf]
+          if (sec < 60) continue
+          for (const c of this.aggregate(bars, sec)) if (c.time >= bars[0].time && c.time + sec <= now) rows.push({ asset: t, tf, time: c.time, open: c.open, high: c.high, low: c.low, close: c.close, volume: c.volume })
+        }
+        this.store?.saveCandles(rows)
+        done.delete(t); this.chartsDone?.delete(t); restored.add(t); out.push(t)
+        try { writeFileSync(path, JSON.stringify({ done: [...done].sort(), restored: [...restored].sort() })) } catch { this.ctx.log('market-data', `could not write ${path}`) }
+        this.ctx.log('market-data', `${t}: back on the real market, last ${bars.length} minutes read again`)
+      } finally { this.chartsBusy.delete(t); this.extraCandlePull.delete(t) }
+      await new Promise((r) => setTimeout(r, 300))
+    }
+    return out
+  }
+  private dropMemory(t: string): void {
+    for (const tf of ALL_TIMEFRAMES) { const k = this.key(t, tf); this.closed.delete(k); this.candles.delete(k); this.archivedUpTo.delete(k) }
+    this.ticks.set(t, [])
+    this.lastFeedBarByAsset.delete(t)
+    this.archiveQueue = this.archiveQueue.filter((r) => r.asset !== t)
+  }
+  private async moveAll(from: string, to: string, before: number): Promise<number> {
+    let rows = 0
+    for (let n = 1; n > 0; await new Promise((r) => setTimeout(r, 5))) rows += n = this.store?.moveArchive(from, to, before) ?? 0
+    return rows
+  }
+
   async setAsideRealCharts(names: string[], path = MarketDataService.CHARTS_PATH): Promise<string[]> {
     if (!this.chartsDone) {
       this.chartsDone = new Set()
@@ -241,17 +301,12 @@ export class MarketDataService {
     const moved: string[] = []
     for (const t of todo) {
       try {
-        for (const tf of ALL_TIMEFRAMES) { const k = this.key(t, tf); this.closed.delete(k); this.candles.delete(k); this.archivedUpTo.delete(k) }
-        this.ticks.set(t, [])
-        this.lastFeedBarByAsset.delete(t)
-        this.archiveQueue = this.archiveQueue.filter((r) => r.asset !== t)
+        this.dropMemory(t)
         await this.dbw?.drain(5000).catch(() => {}) // rows already handed to the writer thread land first
-        const before = Math.floor(Date.now() / 1000) + 60
-        let rows = 0
-        for (let n = 1; n > 0; await new Promise((r) => setTimeout(r, 5))) rows += n = this.store?.moveArchive(t, `${t}-REAL`, before) ?? 0
+        const rows = await this.moveAll(t, `${t}-REAL`, Math.floor(Date.now() / 1000) + 60)
         this.chartsDone.add(t)
         moved.push(t)
-        try { mkdirSync(join(path, '..'), { recursive: true }); writeFileSync(path, JSON.stringify({ done: [...this.chartsDone].sort() })) } catch { this.ctx.log('market-data', `could not write ${path}: after a restart ${t} would be moved again`) }
+        try { mkdirSync(join(path, '..'), { recursive: true }); let restored: string[] = []; try { restored = JSON.parse(readFileSync(path, 'utf8')).restored ?? [] } catch { /* new file */ } writeFileSync(path, JSON.stringify({ done: [...this.chartsDone].sort(), restored })) } catch { this.ctx.log('market-data', `could not write ${path}: after a restart ${t} would be moved again`) }
         this.ctx.log('market-data', `${t}: now reads the OTC price its options are sold on; ${rows} stored rows of the real market kept as ${t}-REAL`)
       } finally { this.chartsBusy.delete(t); this.extraCandlePull.delete(t) }
     }
@@ -295,10 +350,12 @@ export class MarketDataService {
       // names the owner marked OTC go along: the connector then reads their chart from the instrument the option is sold on
       const otc = listExtraOtc().filter((t) => !nameLooksOtc(t)).join(',')
       const res = await fetch(`${this.liveUrl.replace(/\/$/, '')}/assets${otc ? `?otc=${encodeURIComponent(otc)}` : ''}`, { signal: AbortSignal.timeout(150_000) })
-      const data = (await res.json()) as { ok?: boolean; chart_moved?: string[]; assets?: { ticker?: string; asset?: string; category?: string; is_open?: boolean; payout?: number | null; schedule?: number[][] | null }[] }
+      const data = (await res.json()) as { ok?: boolean; chart_moved?: string[]; chart_kept?: string[]; option_names?: Record<string, string>; assets?: { ticker?: string; asset?: string; category?: string; is_open?: boolean; payout?: number | null; schedule?: number[][] | null }[] }
       const rows = data?.assets ?? []
       for (const r of rows) if (r.schedule?.length && (r.ticker ?? r.asset)) learnHours((r.ticker ?? r.asset)!, r.schedule)
-      if (data?.chart_moved?.length) void this.setAsideRealCharts(data.chart_moved).catch((err) => this.ctx.log('market-data', `old candles not set aside: ${(err as Error).message}`))
+      if (data?.option_names) this.optionNames = data.option_names
+      // only a connector that knows about double listings (chart_kept) may give the word: the first version sent EURUSD, sold both as the real pair and as OTC, over to the OTC price
+      if (data?.chart_kept) void this.sortCharts(data.chart_moved ?? [], data.chart_kept).catch((err) => this.ctx.log('market-data', `stored candles not sorted: ${(err as Error).message}`))
       // IQ returns the SAME ticker under several groups (binary/digital/
       // turbo/cfd/forex/crypto). Dedupe by ticker; resolve the category by
       // priority (explicit asset class beats option-type group) and open =
@@ -443,7 +500,7 @@ export class MarketDataService {
    * (the active one) - rows without a tick carry price 0 and the UI shows a
    * dash until the pair is opened.
    */
-  iqAssetRows(): { ticker: string; name: string; category: 'forex' | 'crypto' | 'commodity' | 'stock' | 'index'; otc: boolean; price: number; payout: number | null; turboPayout?: number | null; schedule: string | undefined; open: boolean; iq: boolean }[] {
+  iqAssetRows(): { ticker: string; name: string; category: 'forex' | 'crypto' | 'commodity' | 'stock' | 'index'; otc: boolean; price: number; payout: number | null; turboPayout?: number | null; schedule: string | undefined; soldAs: string | undefined; open: boolean; iq: boolean }[] {
     return this.sidecarRows.map((r) => {
       const otc = isOtcTicker(r.ticker)
       const pay = this.sidecarPayouts.get(r.ticker)
@@ -458,6 +515,7 @@ export class MarketDataService {
         payout: pay?.binary ?? null,
         turboPayout: pay?.turbo ?? null,
         schedule: tradingHours(r.ticker)?.text, // undefined = not known (never "24/7": IQ closes OTC pairs around their daily reset)
+        soldAs: this.optionNames[r.ticker], // IQ's own names of the options behind this ticker; * = the ones this OS buys
         open: r.open,
         iq: true,
       }

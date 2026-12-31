@@ -1115,24 +1115,66 @@ def _active_ticker(active):
     return active.get("ticker") or str(active.get("name", "")).split(".")[-1]
 
 
+_chart_kept = set()    # sold BOTH as the real market and as OTC under one name: the plain name is the real one, the OTC one is "<name>-OTC"
+_option_names = {}     # ticker -> what IQ calls its options, e.g. "turbo 76 front.EURUSD-OTC*; turbo 1861 front.EURUSD-op" (* = the one this OS uses)
+_MAJORS = ("USD", "EUR", "GBP", "JPY", "CHF", "CAD", "AUD", "NZD")
+
+
+def _is_major(t):
+    t = str(t or "").upper()
+    return len(t) == 6 and t[:3] in _MAJORS and t[3:] in _MAJORS
+
+
 def _use_option_charts(init):
-    """Point the chart lookup of every OTC option with a plain name at the option's own instrument. Safe to call again and again."""
+    """One name, one instrument - for the chart AND the order. IQ may list a ticker twice in the same table (EURUSD: the real market and front.EURUSD-OTC, id 76); "the last one read" used to
+    decide which was bought. Only OTC on sale -> the chart moves to the OTC instrument. Both on sale -> the plain name is the REAL market (unless the owner marked it OTC; a major pair never is)
+    and the OTC one is reachable as <name>-OTC. Safe to call again and again."""
     if OP_code is None or not isinstance(init, dict):
         return
-    done = set()
-    for _group, aid, active in _option_groups(init):
+    seen = {}
+    for group, aid, active in _option_groups(init):
         t = _active_ticker(active)
         try:
             aid = int(aid)
         except (TypeError, ValueError):
             continue
-        if not t or t in done or _is_otc_ticker(t):
-            continue
+        if t and not _is_otc_ticker(t):
+            seen.setdefault(t, []).append((group, aid, str(active.get("name", "")), bool(active.get("enabled"))))
+    for t, rows in seen.items():
         twin = OP_code.ACTIVES.get(t + "-OTC") or _digital_ids.get(t + "-OTC")
-        if not (_is_otc_ticker(active.get("name")) or t.upper() in _otc_marks or twin == aid):
-            continue
-        done.add(t)
+        marked = t.upper() in _otc_marks
+        otc = {aid for _g, aid, name, _e in rows if _is_otc_ticker(name) or aid == twin}
+        real = [r for r in rows if r[1] not in otc]
+        if marked and not otc:  # the owner says OTC and IQ's names do not contradict it
+            otc, real = {r[1] for r in rows}, []
+        use_otc = bool(otc) and not _is_major(t) and (marked or not any(r[3] for r in real))
+        for group in ("turbo", "binary", "blitz"):
+            table = _asset_ids_by_group[group]
+            mine = [r[1] for r in rows if r[0] == group and (r[1] in otc) == use_otc]
+            other = [r[1] for r in rows if r[0] == group and (r[1] in otc) != use_otc]
+            if mine:
+                table[t] = mine[-1]
+            elif other:
+                table.pop(t, None)  # this group only sells the other instrument: never buy that under this name
+            side = [r[1] for r in rows if r[0] == group and r[1] in otc]
+            if side and not use_otc:
+                table.setdefault(t + "-OTC", side[-1])
+        used = set(table_id for table_id in (_asset_ids_by_group[g].get(t) for g in ("turbo", "binary", "blitz")) if table_id is not None)
+        _option_names[t] = "; ".join(f"{g} {aid} {name}{'' if en else ' (off)'}{'*' if aid in used else ''}" for g, aid, name, en in rows)
         old = OP_code.ACTIVES.get(t)
+        if not use_otc:
+            if otc:
+                _chart_kept.add(t)
+                if old in otc and real:  # the table only knew the OTC id under this name
+                    OP_code.ACTIVES.setdefault(t + "-OTC", old)
+                    OP_code.ACTIVES[t] = old = real[-1][1]
+                if _asset_ids.get(t) in otc:
+                    if old is not None and old not in otc:
+                        _asset_ids[t] = old
+                    elif real:
+                        _asset_ids[t] = real[-1][1]
+            continue
+        aid = [r[1] for r in rows if r[1] in otc][-1]
         _asset_ids[t] = aid
         if old == aid:
             continue
@@ -1147,7 +1189,7 @@ def _use_option_charts(init):
             _prices_cache.pop(t, None)
             with _tick_lock:
                 _tick_buffers.pop(key, None)
-            print(f"[sidecar] chart of {t}: {old} -> {aid} (the instrument its options are sold on)")
+            print(f"[sidecar] chart of {t}: {old} -> {aid} ({_option_names[t]})")
 
 
 def _sched(active):
@@ -1224,12 +1266,15 @@ def _seed_ids_from_init():
             except (TypeError, ValueError):
                 continue
             _asset_ids_by_group["blitz"][t] = aidi
+        if OP_code is not None:
+            for t, aid in _asset_ids.items():
+                OP_code.ACTIVES.setdefault(t, aid)
+        _use_option_charts(data)
         print(f"[sidecar] blitz active_id map: {len(_asset_ids_by_group['blitz'])} tickers" + ("" if _asset_ids_by_group["blitz"] else " (none - init payload may not carry a separate blitz table; blitz orders will fall back to turbo/binary ids)"))
         if OP_code is not None:
             for t, aid in _asset_ids.items():
                 if t not in OP_code.ACTIVES:
                     OP_code.ACTIVES[t] = aid
-        _use_option_charts(data)
         print(f"[sidecar] active_id map ready: {len(_asset_ids)} tickers")
     except Exception as exc:  # noqa: BLE001
         print(f"[sidecar] active_id map deferred (will build lazily): {exc}")
@@ -1289,6 +1334,7 @@ def _resolve_active_id(ticker):
             except (TypeError, ValueError):
                 continue
             _asset_ids_by_group["blitz"][t] = aidi
+        _use_option_charts(data)
     except Exception:  # noqa: BLE001
         pass
     if ticker in _asset_ids:
@@ -1340,6 +1386,7 @@ def _rescan_option_ids(force=False):
                 _asset_ids_by_group[option][t] = aidi
                 if option != "blitz":
                     _asset_ids[t] = aidi
+        _use_option_charts(data)
         _reindex_norm()
     except Exception:  # noqa: BLE001
         pass
@@ -2022,7 +2069,7 @@ class Handler(BaseHTTPRequestHandler):
         global _assets_cache, _assets_fetching
         now = time.time()
         if _assets_cache and now - _assets_cache[1] < 1800:
-            return _ok({"assets": _assets_cache[0], "live": True, "cached": True, "chart_moved": sorted(_chart_moved)})
+            return _ok({"assets": _assets_cache[0], "live": True, "cached": True, "chart_moved": sorted(_chart_moved), "chart_kept": sorted(_chart_kept), "option_names": _option_names})
         if not _assets_fetching:
             _assets_fetching = True
             try:
@@ -2085,7 +2132,7 @@ class Handler(BaseHTTPRequestHandler):
             finally:
                 _assets_fetching = False
         if _assets_cache:
-            return _ok({"assets": _assets_cache[0], "live": True, "cached": True, "chart_moved": sorted(_chart_moved)})
+            return _ok({"assets": _assets_cache[0], "live": True, "cached": True, "chart_moved": sorted(_chart_moved), "chart_kept": sorted(_chart_kept), "option_names": _option_names})
         if OP_code is not None:
             # static universe from the library's symbol table (no payout info)
             return _ok({"assets": [{"ticker": k, "category": None, "is_open": None, "payout": None} for k in OP_code.ACTIVES.keys()], "live": False})
