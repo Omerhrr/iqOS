@@ -31,3 +31,20 @@ test('no recorded sentiment gives a clear error', async () => {
   setMoodResolver((a, s) => svc.resolve(a, s))
   expect(() => computeMslIndicator(bars as any, 'plot.title("m")\nplot.pane("sub")\nlet m = ind.mood("GBPUSD")\nplot.line("c", m.call)\n', {}, 'm2')).toThrow(/no sentiment/)
 })
+test('crowd record: the OTC list is sampled without anyone watching, one point a minute when it moves, one every ten when not', async () => {
+  const svc = new MoodService() as any
+  svc.market = { mode: 'live', liveUrl: 'http://x', activeAsset: 'EURUSD' }
+  svc.ctx = { use: () => { throw new Error('none') } }
+  svc.recorded = new Set(['USDCOP', 'CT=F'])
+  const f = globalThis.fetch; let asked = '', call = 60, ts = 1_700_000_000
+  globalThis.fetch = (async (u: any) => { asked = decodeURIComponent(String(u)); return new Response(JSON.stringify({ ok: true, moods: { USDCOP: { call, ts, history: [[ts - 30, call], [ts, call]] }, EURUSD: { call, ts, history: [] } } })) }) as any
+  try {
+    for (let i = 0; i <= 120; i++) { if (i === 60) call = 70; await svc.sweep(); ts += 10 }   // 20 minutes: 60 for ten, then 70
+    for (let i = 0; i < 12; i++) { call = 40 + i; await svc.sweep(); ts += 10 }                 // two minutes of constant change
+  } finally { globalThis.fetch = f }
+  expect(asked.endsWith('assets=EURUSD,USDCOP,CT=F')).toBe(true)
+  const h = svc.history('USDCOP')
+  expect(h.length).toBeGreaterThanOrEqual(5); expect(h.length).toBeLessThanOrEqual(7)
+  expect(h.every((x: any, i: number) => !i || x.t - h[i - 1].t >= 55)).toBe(true)
+  expect(svc.history('EURUSD').length).toBeGreaterThan(60)      // a watched real pair keeps its fine sampling
+})

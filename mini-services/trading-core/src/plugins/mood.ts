@@ -13,6 +13,11 @@ const HIST_MAX = 20_000
 const MIN_GAP_S = 20
 const WATCH_MS = 10 * 60_000
 const SAVE_MS = 60_000
+// THE CROWD RECORD: does an OTC price move against the majority? IQ keeps no history of its higher / lower bar, so these pairs (sold ONLY as OTC, all week) are sampled around the clock.
+// One point a minute when it changed, else one every ten: about two weeks fit in HIST_MAX. Another list: data/mood_record.json = ["USDSGD", ...], [] = off.
+const RECORD = ['USDSGD', 'USDINR', 'USDTRY', 'USDZAR', 'USDMXN', 'USDCOP', 'USDDOP', 'USDPHP', 'USDNGN', 'USDPLN', 'USDCLP', 'SOLUSD', 'XRPUSD', 'ETHUSD', 'DOTUSD', 'ATOMUSD', 'TRUMPUSD', 'PEPEUSD', 'CT=F', 'KC=F']
+const RECORD_GAP_S = 55
+const RECORD_SAME_S = 600
 
 export interface MoodPoint { t: number; call: number }
 
@@ -40,6 +45,7 @@ export class MoodService {
   private dirty = false
   private lastPull = new Map<string, number>()
   private serCache = new Map<string, { call: number[]; put: number[] }>()
+  private recorded = new Set<string>()
   private path = join(process.cwd(), 'data', 'mood_history.json')
   private fxPath = join(process.cwd(), 'data', 'mood_fx_history.json')
   private market!: { mode: string; liveUrl: string; activeAsset: string }
@@ -55,6 +61,9 @@ export class MoodService {
       const raw = JSON.parse(readFileSync(this.fxPath, 'utf8')) as Record<string, MoodPoint[]>
       for (const [a, h] of Object.entries(raw)) if (Array.isArray(h)) this.fxHist.set(a, h.filter((x) => x && Number.isFinite(x.t) && Number.isFinite(x.call)).slice(-HIST_MAX))
     } catch { /* first run */ }
+    let list: unknown = RECORD
+    try { list = JSON.parse(readFileSync(join(process.cwd(), 'data', 'mood_record.json'), 'utf8')) } catch { /* the built-in list */ }
+    this.recorded = new Set((Array.isArray(list) ? list : RECORD).map((a) => String(a).trim().toUpperCase()).filter(Boolean).slice(0, 40))
     setMoodResolver((asset, s) => this.resolve(asset, s))
     setMoodFxResolver((asset, s) => this.resolve(asset, s, true))
     this.timer = setInterval(() => void this.sweep(), SWEEP_MS)
@@ -95,6 +104,7 @@ export class MoodService {
     const last = h[h.length - 1]
     if (last && last.call === call && t - last.t < MIN_GAP_S) return
     if (last && t - last.t < 2) return
+    if (last && !fx && this.recorded.has(key) && t - last.t < (last.call === call ? RECORD_SAME_S : RECORD_GAP_S)) return
     h.push({ t, call })
     if (h.length > HIST_MAX) h.splice(0, h.length - HIST_MAX)
     this.dirty = true
@@ -124,6 +134,7 @@ export class MoodService {
     for (const name of ['metaTrader', 'omniTrader', 'mode', 'autopilot']) {
       try { for (const a of this.ctx.use<{ pinnedAssets?: () => string[] }>(name)?.pinnedAssets?.() ?? []) assets.add(a.toUpperCase()) } catch { /* engine not loaded */ }
     }
+    for (const a of this.recorded) assets.add(a)
     const list = [...assets].slice(0, PULL_CAP)
     if (!(await this.pullBatch(list))) for (const a of list.slice(0, 10)) await this.pull(a) // old sidecar without /mood_batch: fall back to one request per pair
   }

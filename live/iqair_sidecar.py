@@ -1127,7 +1127,7 @@ def _is_major(t):
 
 def _use_option_charts(init):
     """One name, one instrument - for the chart AND the order. IQ may list a ticker twice in the same table (EURUSD: the real market and front.EURUSD-OTC, id 76); "the last one read" used to
-    decide which was bought. Only OTC on sale -> the chart moves to the OTC instrument. Both on sale -> the plain name is the REAL market (unless the owner marked it OTC; a major pair never is)
+    decide which was bought. Only OTC listed -> the chart moves to the OTC instrument. Both listed -> the plain name is the REAL market (unless the owner marked it OTC; a major pair never is)
     and the OTC one is reachable as <name>-OTC. Safe to call again and again."""
     if OP_code is None or not isinstance(init, dict):
         return
@@ -1147,7 +1147,7 @@ def _use_option_charts(init):
         real = [r for r in rows if r[1] not in otc]
         if marked and not otc:  # the owner says OTC and IQ's names do not contradict it
             otc, real = {r[1] for r in rows}, []
-        use_otc = bool(otc) and not _is_major(t) and (marked or not any(r[3] for r in real))
+        use_otc = bool(otc) and not _is_major(t) and (marked or not real)  # a real one that is switched off right now (DAX in the evening) is still the real one
         for group in ("turbo", "binary", "blitz"):
             table = _asset_ids_by_group[group]
             mine = [r[1] for r in rows if r[0] == group and (r[1] in otc) == use_otc]
