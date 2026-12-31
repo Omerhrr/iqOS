@@ -1474,6 +1474,13 @@ export class Store {
     return (this.db.query('SELECT time, open, high, low, close, volume FROM candles_archive WHERE asset = ? AND tf = ? AND time <= ? ORDER BY time DESC LIMIT ?').all(asset, tf, end, limit) as Candle[]).reverse()
   }
 
+  /** File archived candles / ticks of one name under another, `chunk` rows at a time (call until it returns 0). Rows newer than `before` (epoch seconds) stay. */
+  moveArchive(from: string, to: string, before: number, chunk = 5000): number {
+    const c = this.db.prepare('UPDATE OR REPLACE candles_archive SET asset = ? WHERE rowid IN (SELECT rowid FROM candles_archive WHERE asset = ? AND time < ? LIMIT ?)').run(to, from, before, chunk).changes
+    if (c) return c
+    return this.db.prepare('UPDATE OR REPLACE ticks_archive SET asset = ? WHERE rowid IN (SELECT rowid FROM ticks_archive WHERE asset = ? AND ts < ? LIMIT ?)').run(to, from, before * 1000, chunk).changes
+  }
+
   /** Delete specific archived rows (the sim-bar cleaner). Returns how many rows were removed. */
   deleteCandleRows(asset: string, tf: string, times: number[]): number {
     if (!times.length) return 0

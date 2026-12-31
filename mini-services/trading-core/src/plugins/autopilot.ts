@@ -988,6 +988,11 @@ export class AutopilotService {
                 this.reject(bot, 'Binance data for the closed bar did not arrive in time - skipped, never traded on old data')
                 continue
               }
+              // ... and for IQ's own FINAL candle: comparing a close sampled a second early with Binance's true close shows gaps that never existed
+              if (barTime && bot.strategyId.startsWith('meta:') && this.metaStrategyService()?.usesBinanceData(bot.strategyId, `bot:${bot.id}`) && !(await this.market.settleBar(asset, tf, barTime))) {
+                this.reject(bot, "IQ's final candle for the closed bar did not arrive in time - skipped, a gap could be our own delay")
+                continue
+              }
               await this.tradeForBot(bot, asset, tf)
             } catch (err) {
               // strategy evaluation can throw on thin history - Task 59: surface

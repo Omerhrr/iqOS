@@ -1095,6 +1095,87 @@ def _ws_health_monitor():
 threading.Thread(target=_ws_health_monitor, daemon=True).start()
 
 
+# ---- the chart must be the instrument the option is sold on ----
+# IQ sells some options on a machine-made OTC price under the PLAIN name: ticker "USDSGD", instrument name "front.USDSGD-OTC". Orders already used that option id, but the
+# candles / prices came from the library's 2018 ACTIVES table, where USDSGD is the REAL market (id 892): the OS analysed one price and traded another. For those names the
+# option id now wins in ACTIVES too. A name the table never had (ATOMUSD, USDCOP) was right all along. Real pairs are left alone.
+_otc_marks = set()     # names the owner marked as OTC in the kernel's OTC map (sent along with GET /assets)
+_chart_moved = {}      # ticker -> [old id, option id], for the kernel (it sets the candles of the other instrument aside)
+
+
+def _option_groups(init):
+    for group in ("turbo", "binary", "blitz"):
+        table = init.get(group) if isinstance(init, dict) else None
+        for aid, active in ((table or {}).get("actives") or {}).items():
+            if isinstance(active, dict):
+                yield group, aid, active
+
+
+def _active_ticker(active):
+    return active.get("ticker") or str(active.get("name", "")).split(".")[-1]
+
+
+def _use_option_charts(init):
+    """Point the chart lookup of every OTC option with a plain name at the option's own instrument. Safe to call again and again."""
+    if OP_code is None or not isinstance(init, dict):
+        return
+    done = set()
+    for _group, aid, active in _option_groups(init):
+        t = _active_ticker(active)
+        try:
+            aid = int(aid)
+        except (TypeError, ValueError):
+            continue
+        if not t or t in done or _is_otc_ticker(t):
+            continue
+        twin = OP_code.ACTIVES.get(t + "-OTC") or _digital_ids.get(t + "-OTC")
+        if not (_is_otc_ticker(active.get("name")) or t.upper() in _otc_marks or twin == aid):
+            continue
+        done.add(t)
+        old = OP_code.ACTIVES.get(t)
+        _asset_ids[t] = aid
+        if old == aid:
+            continue
+        if old is not None:
+            OP_code.ACTIVES.setdefault(t + "-REAL", old)  # first: the library looks names up BY id and its message loop dies on an id without a name. The real chart stays readable as USDSGD-REAL.
+        OP_code.ACTIVES[t] = aid
+        if old is not None:
+            _chart_moved[t] = [old, aid]
+            key = _norm_key(t)
+            _streamed.discard(key)       # the running stream is the other instrument: the next price touch subscribes again
+            _stream_names.pop(key, None)
+            _prices_cache.pop(t, None)
+            with _tick_lock:
+                _tick_buffers.pop(key, None)
+            print(f"[sidecar] chart of {t}: {old} -> {aid} (the instrument its options are sold on)")
+
+
+def _sched(active):
+    """An option's opening windows as [[open, close], ...] in epoch seconds; None when IQ sends none. Both spellings IQ uses are read: [open, close] and {"open":, "close":}."""
+    out = []
+    for w in (active or {}).get("schedule") or []:
+        try:
+            a, b = (w["open"], w["close"]) if isinstance(w, dict) else (w[0], w[1])
+            a, b = int(a), int(b)
+        except (KeyError, IndexError, TypeError, ValueError):
+            continue
+        if b > a > 0:
+            out.append([a, b])
+    return sorted(out) or None
+
+
+def _option_schedules(init):
+    """ticker -> opening windows, from the first option group that has them"""
+    out = {}
+    for _group, _aid, active in _option_groups(init):
+        t = _active_ticker(active)
+        if t and t not in out:
+            w = _sched(active)
+            if w:
+                out[t] = w
+    return out
+
+
 def _blitz_rows(init):
     """/assets rows for IQ's blitz table: open flag and payout, read the same way as the turbo / binary ones. A missing payout stays None."""
     out = []
@@ -1148,6 +1229,7 @@ def _seed_ids_from_init():
             for t, aid in _asset_ids.items():
                 if t not in OP_code.ACTIVES:
                     OP_code.ACTIVES[t] = aid
+        _use_option_charts(data)
         print(f"[sidecar] active_id map ready: {len(_asset_ids)} tickers")
     except Exception as exc:  # noqa: BLE001
         print(f"[sidecar] active_id map deferred (will build lazily): {exc}")
@@ -1940,7 +2022,7 @@ class Handler(BaseHTTPRequestHandler):
         global _assets_cache, _assets_fetching
         now = time.time()
         if _assets_cache and now - _assets_cache[1] < 1800:
-            return _ok({"assets": _assets_cache[0], "live": True, "cached": True})
+            return _ok({"assets": _assets_cache[0], "live": True, "cached": True, "chart_moved": sorted(_chart_moved)})
         if not _assets_fetching:
             _assets_fetching = True
             try:
@@ -1974,9 +2056,14 @@ class Handler(BaseHTTPRequestHandler):
                                     _digital_ids[ticker] = int(info["id"])
                             except (TypeError, ValueError):
                                 pass
-                        rows.append({"ticker": ticker, "category": cat, "is_open": is_open, "payout": pay})
+                        rows.append({"ticker": ticker, "category": cat, "is_open": is_open, "payout": pay, "schedule": _sched(info) if cat == "digital" else None})
                 # blitz has its own table in the same init answer the library just read (it only returns turbo and binary from it)
-                rows.extend(_blitz_rows(getattr(_client.api, "api_option_init_all_result_v2", None)))
+                init = getattr(_client.api, "api_option_init_all_result_v2", None)
+                rows.extend(_blitz_rows(init))
+                hours = _option_schedules(init)
+                for r in rows:
+                    if r["category"] in ("turbo", "binary", "blitz") and r["ticker"] in hours:
+                        r["schedule"] = hours[r["ticker"]]
                 if rows:
                     # seed the library's stale 2018 static table with real ids:
                     # fixes /candles + /price validation for OTC/new tickers too
@@ -1984,6 +2071,7 @@ class Handler(BaseHTTPRequestHandler):
                         for t, aid in _asset_ids.items():
                             if t not in OP_code.ACTIVES:
                                 OP_code.ACTIVES[t] = aid
+                    _use_option_charts(init)
                     # non-fatal cache write: if the bus is stuck we still
                     # return the freshly fetched rows, just uncached
                     if _lock.acquire(timeout=LOCK_WAIT_TIMEOUT):
@@ -1997,7 +2085,7 @@ class Handler(BaseHTTPRequestHandler):
             finally:
                 _assets_fetching = False
         if _assets_cache:
-            return _ok({"assets": _assets_cache[0], "live": True, "cached": True})
+            return _ok({"assets": _assets_cache[0], "live": True, "cached": True, "chart_moved": sorted(_chart_moved)})
         if OP_code is not None:
             # static universe from the library's symbol table (no payout info)
             return _ok({"assets": [{"ticker": k, "category": None, "is_open": None, "payout": None} for k in OP_code.ACTIVES.keys()], "live": False})
@@ -2069,6 +2157,13 @@ class Handler(BaseHTTPRequestHandler):
             # served OUTSIDE the global lock on purpose: the metadata
             # round-trip can take IQ ~95s and must never block /trade,
             # /candles or /balance (lock queuing made orders feel dead)
+            marks = {t.strip().upper() for t in params.get("otc", "").split(",") if t.strip()}
+            if marks - _otc_marks:
+                _otc_marks.update(marks)
+                try:
+                    _use_option_charts(getattr(_client.api, "api_option_init_all_result_v2", None))
+                except Exception as exc:  # noqa: BLE001
+                    print(f"[sidecar] option charts not updated: {exc}")
             return self._send(self._assets_payload())
 
         if path == "/price":
