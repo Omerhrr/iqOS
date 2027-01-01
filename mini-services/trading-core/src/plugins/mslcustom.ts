@@ -36,6 +36,24 @@ const cache = new Map<string, IndicatorOutput>()
 
 /** makes ind.builtin("id", ...) work inside MSL: the library engine is computed ONCE over the bars of the running compute, each bar then reads its own prefix (same numbers a bar-by-bar run gives for every
  * causal engine; engines that repaint, like zigzag, show their final shape - exactly what the built-in does) */
+/** saved indicators that can not change their past: the script only ever sees the candles up to its own bar, so without the reads below (an engine that may repaint, a drawing, other feeds, an arrow placed on an EARLIER bar)
+ * every value is final. Anything else goes through the slower proof in isCausal(). */
+const SAFE_SPACES = new Set(['plot', 'draw', 'ind', 'clock', 'px', 'stat', 'ou'])
+export function neverRepaints(script: string): boolean {
+  const src = script.replace(/#(?![0-9a-fA-F]{3,8}").*$/gm, '').replace(/"[^"\n]*"/g, '""')
+  if (/\bind\s*\.\s*(?:builtin|chart|drawing|drawn|mood|moodFx)\b/.test(src)) return false
+  const own = new Set([...src.matchAll(/\b(?:let|var|input|for)\s+([A-Za-z_]\w*)/g)].map((m) => m[1]))
+  for (const m of src.matchAll(/(?<![\w.)\]])([A-Za-z_]\w*)\s*\.\s*[A-Za-z_]/g)) if (!SAFE_SPACES.has(m[1]) && !own.has(m[1])) return false
+  // plot.marker(cond, dir, text, color, barsAgo): the 5th argument draws into the past
+  for (const m of src.matchAll(/\bplot\s*\.\s*marker\s*\(/g)) {
+    let depth = 1, commas = 0
+    for (let i = m.index! + m[0].length; i < src.length && depth > 0; i++) { const c = src[i]; if (c === '(' || c === '[') depth++; else if (c === ')' || c === ']') depth--; else if (c === ',' && depth === 1) commas++ }
+    if (commas > 3) return false
+  }
+  return true
+}
+const finalDefs = new WeakSet<IndicatorDef>()
+
 const slug = (x: string): string => x.trim().toLowerCase().replace(/[^a-z0-9]+/g, '_').replace(/^_+|_+$/g, '')
 export function installBuiltinResolver(svc?: MslCustomService): void {
   const memo = new Map<string, IndicatorOutput>()
@@ -158,7 +176,7 @@ export function installBuiltinResolver(svc?: MslCustomService): void {
         whole = memo.get(key)
         if (ok === undefined || (ok && !whole)) {
           whole = def.compute(bt, p)
-          ok = ok ?? isCausal(def, p, bt, whole)
+          ok = ok ?? (finalDefs.has(def) || isCausal(def, p, bt, whole))
           causal.set(key, ok); if (causal.size > 200) causal.delete(causal.keys().next().value as string)
           if (ok) { memo.set(key, whole); if (memo.size > 24) memo.delete(memo.keys().next().value as string) }
         }
@@ -320,6 +338,7 @@ export class MslCustomService {
         return out
       },
     }
+    if (m.meta.mode !== 'live' && neverRepaints(script)) finalDefs.add(def)
     registerCustomIndicator(def)
     this.regIds.set(s.id, target)
   }

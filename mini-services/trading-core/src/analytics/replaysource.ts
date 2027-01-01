@@ -32,12 +32,17 @@ const withMode = (r: Resolved, mode?: string): Resolved => (r.ok && mode === 'fa
 /** MSL comments start with #; scripts pasted from elsewhere often use // - turn a leading // into # so they still parse */
 export const fixComments = (s: string): string => s.replace(/^(\s*)\/\/+/gm, '$1#')
 
+/** a chart indicator pasted / picked where a strategy is expected: it draws, it never says call or put, so the replay would just show no trades */
+const drawsOnly = (s: string): boolean => /^\s*plot\s*\.\s*(?:line|hist|marker|zone|level|candle)\s*\(/m.test(s) && !/^\s*(?:call|put)\s+when\b/m.test(s)
+const DRAWS_ONLY = "this script is a chart indicator: it draws, but has no 'call when' / 'put when', so there is nothing to trade. Save it in the Indicator Studio, then choose 'indicator rule' here, pick the indicator and the rule that should fire the trades"
+
 export function resolveReplaySource(src: ReplaySource | undefined, deps: ReplayDeps): Resolved {
   if (!src || typeof src !== 'object') return { ok: false, error: 'pick what to replay (a script, a saved strategy, a built-in strategy, an indicator rule or a candle pattern)' }
   switch (src.kind) {
     case 'script': {
       const s = String(src.script ?? '')
       if (!s.trim()) return { ok: false, error: 'the script is empty' }
+      if (drawsOnly(s)) return { ok: false, error: DRAWS_ONLY }
       return withMode({ ok: true, script: fixComments(s), label: src.name?.trim() || 'Script' }, src.mode)
     }
     case 'saved': {

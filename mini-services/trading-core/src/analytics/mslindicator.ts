@@ -3,6 +3,8 @@
 import { parseStrategyScript, evaluateStrategyScript, clearMslState, listScriptInputs, sanitizeInputOverrides, type MslInputValue, type MslPlotOut } from './strategylang'
 import { TIMEFRAME_SECONDS, type Candle, type IndicatorOutput, type IndicatorMarker, type IndicatorParamDef, type IndicatorCategory, type IndicatorLine, type Timeframe } from '../types'
 import type { MslSeriesCtx } from './strategylang'
+import { backtestBars } from './btbars'
+import { checkBudget } from '../lib/budget'
 
 
 /** what an indicator/chart-type script may read besides its own pair's candles */
@@ -51,10 +53,14 @@ const MAX_BARS = 3000
 const MAX_EVAL = 3000
 /** wall-clock cap for one compute: the kernel is a single process, a runaway script would freeze every chart */
 const MAX_MS = 6000
+/** inside a backtest / replay an indicator is computed once over the whole block (4,000-5,000 bars). Cutting that to the chart's last MAX_BARS gave other values than the bar-by-bar view, which looked like an indicator
+ * that changes its past - and the replay then recomputed it on every single candle and never finished. */
+const MAX_BARS_BACKTEST = 6000
+const MAX_MS_BACKTEST = 20000
 /** the bars of the compute in progress - ind.builtin() computes an engine once over all of them and hands each bar its own prefix */
 let activeFull: Candle[] | undefined
 export function activeFullCandles(): Candle[] | undefined { return activeFull }
-function guard(t0: number, i: number): void { if ((i & 15) === 0 && Date.now() - t0 > MAX_MS) throw new Error(`the script is too slow (> ${MAX_MS / 1000}s for ${MAX_EVAL} bars) - use fewer loops per bar or a higher timeframe`) }
+function guard(t0: number, i: number): void { if ((i & 15) !== 0) return; const ms = backtestBars() ? MAX_MS_BACKTEST : MAX_MS; if (backtestBars()) checkBudget('replay'); if (Date.now() - t0 > ms) throw new Error(`the script is too slow (> ${ms / 1000}s for ${MAX_EVAL} bars) - use fewer loops per bar or a higher timeframe`) }
 
 export interface MslIndicatorMeta {
   title: string
@@ -137,9 +143,10 @@ export function computeMslIndicator(candles: Candle[], src: string, params: Reco
   const li = listScriptInputs(src)
   const { values } = sanitizeInputOverrides(li.ok ? li.inputs : [], params)
   const inputs: Record<string, MslInputValue> = values
-  const cs = candles.length > MAX_BARS ? candles.slice(-MAX_BARS) : candles
+  const cap = backtestBars() ? MAX_BARS_BACKTEST : MAX_BARS
+  const cs = candles.length > cap ? candles.slice(-cap) : candles
   const n = cs.length
-  const first = Math.max(0, n - MAX_EVAL)
+  const first = Math.max(0, n - Math.max(cap, MAX_EVAL))
   const t0 = Date.now()
   const barCtx = makeBarCtx(cs, cs.length > 1 ? cs[1].time - cs[0].time : 60, ctx)
   const t = cs.map((x) => x.time), c = cs.map((x) => x.close)
