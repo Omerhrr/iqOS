@@ -117,3 +117,13 @@ test('no answer from IQ: nothing is moved, it is tried again; a fresh install ha
   expect(await m.restoreRealCharts(['EURUSD'], path)).toEqual([])
   expect(store.getCandlesArchive('EURUSD-REAL', '1m', 10).length).toBe(1)
 })
+
+// ---- the digital list's long names know their payout ----
+test('USDNGN-OTC / XAUUSD-op take the payout of the name IQ sells them under; a digital-only name stays a guess', () => {
+  const { m } = mk()
+  m.sidecarPayouts = new Map<string, any>([['USDNGN', { binary: 0.86, turbo: 0.79, blitz: 0.81 }], ['GC=F', { binary: 0.87, turbo: 0.84, blitz: null }], ...['USDNGN-OTC', 'XAUUSD-op', 'ONLYDIG-OTC'].map((t) => [t, { binary: null, turbo: null, blitz: null }] as [string, any])])
+  m.optionNames = { USDNGN: 'turbo 2435 front.USDNGN-OTC*; blitz 2435 front.USDNGN-OTC*', 'GC=F': 'turbo 1857 front.XAUUSD-OTC; turbo 1912 front.XAUUSD-op (off)*' }
+  expect([m.payoutFor('USDNGN-OTC', 'binary'), m.payoutFor('USDNGN-OTC', 'turbo'), m.payoutFor('USDNGN-OTC', 'blitz'), m.payoutFor('USDNGN', 'binary')]).toEqual([0.86, 0.79, 0.81, 0.86])
+  expect(m.payoutFor('XAUUSD-op', 'turbo')).toBe(0.84)
+  expect(m.payoutFor('ONLYDIG-OTC', 'binary')).not.toBe(0.86)
+})

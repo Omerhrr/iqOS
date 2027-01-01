@@ -1777,7 +1777,8 @@ export class MarketDataService {
     // live. isOptionInstrument/isIQAvailable map through iqairName first;
     // payoutFor now does too.
     const sym = this.iqairSymbol(ticker)
-    const iq = (sym !== ticker ? this.sidecarPayouts.get(sym) : undefined) ?? this.sidecarPayouts.get(ticker)
+    let iq = (sym !== ticker ? this.sidecarPayouts.get(sym) : undefined) ?? this.sidecarPayouts.get(ticker)
+    if (iq && iq.binary == null && iq.turbo == null && iq.blitz == null) iq = this.twinPayouts(sym) ?? iq
     const a = getInstrument(ticker)
     if (iq && (!a || this.mode === 'live')) {
       const base = iq.binary ?? (a ? a.payout : 0.85)
@@ -1792,6 +1793,16 @@ export class MarketDataService {
     if (kind === 'turbo' || kind === 'blitz') return a.turboPayout ?? a.payout - 0.02
     if (kind === 'digital') return a.digitalPayout ?? a.payout + 0.05
     return a.payout
+  }
+
+  /** IQ's digital list says "USDNGN-OTC", its binary / turbo / blitz tables sell the same market as USDNGN (named "front.USDNGN-OTC"): the payout sits under the short name */
+  private twinPayouts(longName: string): { binary: number | null; turbo: number | null; blitz?: number | null } | undefined {
+    if (!/-(otc|op)$/i.test(longName)) return undefined
+    const want = `.${longName.toUpperCase()}`
+    for (const [ticker, names] of Object.entries(this.optionNames)) {
+      if (names.split(';').some((n) => n.replace(/\(off\)|\*/g, '').trim().toUpperCase().endsWith(want))) return this.sidecarPayouts.get(ticker)
+    }
+    return undefined
   }
 
   /** Map an OS ticker to the live iqair instrument id. */

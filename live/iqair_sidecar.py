@@ -1190,6 +1190,20 @@ def _use_option_charts(init):
             with _tick_lock:
                 _tick_buffers.pop(key, None)
             print(f"[sidecar] chart of {t}: {old} -> {aid} ({_option_names[t]})")
+    _add_long_names(init)
+
+
+def _add_long_names(init):
+    """IQ's digital list calls a market "USDNGN-OTC" / "XAUUSD-op"; its binary, turbo and blitz tables call the same one USDNGN / GC=F and keep the long spelling in the instrument name ("front.USDNGN-OTC").
+    Without the long spelling in those tables a binary order on "USDNGN-OTC" was not found there and went out as a DIGITAL option."""
+    rows = [(g, aid, _active_ticker(a), str(a.get("name", "")).split(".", 1)[-1].strip()) for g, aid, a in _option_groups(init)]
+    tickers = {t for _g, _i, t, _n in rows}
+    for group, aid, _t, name in rows:
+        if name and name not in tickers and name.upper().endswith(("-OTC", "-OP")):
+            try:
+                _asset_ids_by_group[group][name] = int(aid)
+            except (TypeError, ValueError):
+                continue
 
 
 def _sched(active):
@@ -1207,11 +1221,12 @@ def _sched(active):
 
 
 def _option_schedules(init):
-    """ticker -> opening windows, from the first option group that has them"""
+    """ticker -> opening windows of the instrument this OS buys under that name (a doubled name has other hours for its OTC twin), from the first option group that has them"""
     out = {}
-    for _group, _aid, active in _option_groups(init):
+    for group, aid, active in _option_groups(init):
         t = _active_ticker(active)
-        if t and t not in out:
+        used = _asset_ids_by_group[group].get(t)
+        if t and t not in out and (used is None or str(used) == str(aid)):
             w = _sched(active)
             if w:
                 out[t] = w
@@ -1411,7 +1426,8 @@ def _resolve_active_id_for_group(ticker, group):
     if not any(ticker in _asset_ids_by_group.get(g, {}) for g in groups_to_try):
         _resolve_active_id(ticker)
     _have = lambda: any((ticker in _asset_ids_by_group.get(g, {})) or any(a in _asset_ids_by_group.get(g, {}) for a in _TICKER_ALTS.get(str(ticker or "").strip().upper(), ())) or (_alias_ticker(ticker, _asset_ids_by_group.get(g, {}), _asset_norm) in _asset_ids_by_group.get(g, {})) for g in groups_to_try)
-    if not _have():
+    _spelled = lambda: any(_norm_key(n) == _norm_key(ticker) for g in groups_to_try for n in _asset_ids_by_group.get(g, {}))
+    if not _have() and not _spelled():
         _rescan_option_ids()
     for g in groups_to_try:
         table = _asset_ids_by_group.get(g, {})
@@ -1424,6 +1440,10 @@ def _resolve_active_id_for_group(ticker, group):
         for alt in _TICKER_ALTS.get(str(ticker or "").strip().upper(), ()):
             if alt in table:
                 return table[alt], g
+        key = _norm_key(ticker)
+        for name, aid in table.items():  # other spellings of a long name: XAUUSD-OP, USDNGN_otc
+            if _norm_key(name) == key:
+                return aid, g
     return None, None
 
 
@@ -2107,6 +2127,7 @@ class Handler(BaseHTTPRequestHandler):
                 # blitz has its own table in the same init answer the library just read (it only returns turbo and binary from it)
                 init = getattr(_client.api, "api_option_init_all_result_v2", None)
                 rows.extend(_blitz_rows(init))
+                _use_option_charts(init)
                 hours = _option_schedules(init)
                 for r in rows:
                     if r["category"] in ("turbo", "binary", "blitz") and r["ticker"] in hours:
@@ -2757,10 +2778,9 @@ class Handler(BaseHTTPRequestHandler):
                         asset = _canonical_ticker(asset) or asset
                         _owner = None
                         if tb_id is not None:
-                            for _t, _v in _asset_ids_by_group.get(tb_group, {}).items():
-                                if _v == tb_id:
-                                    _owner = _t
-                                    break
+                            # one id can have two names (USDNGN and USDNGN-OTC): the one on the asked side of the real/OTC line counts
+                            _owners = [_t for _t, _v in _asset_ids_by_group.get(tb_group, {}).items() if _v == tb_id]
+                            _owner = next((_t for _t in _owners if _is_otc_ticker(_t) == _is_otc_ticker(_req_asset)), _owners[0] if _owners else None)
                         if _is_otc_ticker(_req_asset) != _is_otc_ticker(asset) or (_owner is not None and _is_otc_ticker(_owner) != _is_otc_ticker(_req_asset)):
                             return self._send(_err(f"feed-family mismatch: asked for {_req_asset} but the broker instrument resolved to {_owner or asset} - refusing so a real pair is never traded as OTC (or the reverse)"), 400)
                         if digital_req:
@@ -2807,14 +2827,8 @@ class Handler(BaseHTTPRequestHandler):
                                 check, order_id, expired = _buy_fast(amount, int(tb_id), direction, fallback_expiry, symbol=asset, expired_epoch=(expired_epoch_raw if requested_group != "blitz" else None))
                                 mode = tb_group
                             elif dig_id is not None:
-                                # requested turbo/binary, account only offers
-                                # this ticker as a digital option (common on
-                                # newer IQ accounts) - route to digital spot
-                                # digital spot picks the CLOSEST period it has, so a long option would quietly become a short one: refuse instead
-                                if expiry > 15:
-                                    return self._send(_err(f"{asset} is only offered as a digital option right now, which can not run {expiry} minutes - order NOT placed"), 400)
-                                check, order_id = _buy_digital_spot(amount, asset, direction, expiry)
-                                mode = "digital-option"
+                                # the owner's choice stands: this used to buy a digital option instead, without a word
+                                return self._send(_err(f"{asset} is not available at the moment as a {requested_group} option: IQ sells it only as digital on this account - order NOT placed. Choose Digital if you want to trade it."), 400)
                             else:
                                 return self._send(_err(f"{asset} is not a turbo/binary/digital instrument on this IQ account"), 400)
 
