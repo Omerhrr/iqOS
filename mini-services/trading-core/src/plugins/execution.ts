@@ -570,7 +570,7 @@ export class ExecutionService {
         mode: 'paper',
         amount: req.amount,
         expiryBars: 0,
-        entryPrice: price,
+        entryPrice: this.cfdFill(req.asset, req.side, price), // a buy pays the ask, a sell gets the bid
         leverage,
         payout: 1,
         status: 'open',
@@ -955,11 +955,43 @@ export class ExecutionService {
     return ok
   }
 
+  /** spread of a CFD in percent of the price: the last real bid / ask of the pair when it is fresh, else a plain assumption per asset class */
+  cfdSpreadPct(asset: string): { pct: number; source: 'quotes' | 'assumed' } {
+    try {
+      const ticks = this.ctx.use<{ warmTicksFor?: (a: string) => { ts: number; bid?: number; ask?: number }[] }>('otcFootprint').warmTicksFor?.(asset) ?? []
+      for (let i = ticks.length - 1; i >= 0 && i > ticks.length - 50; i--) {
+        const q = ticks[i]
+        if (this.now() - q.ts > 600) break
+        if (q.bid && q.ask && q.ask >= q.bid) return { pct: ((q.ask - q.bid) / ((q.ask + q.bid) / 2)) * 100, source: 'quotes' }
+      }
+    } catch { /* no tick collector: assume */ }
+    const cat = getInstrument(asset)?.category
+    return { pct: cat === 'forex' ? 0.01 : cat === 'crypto' ? 0.2 : cat === 'commodity' ? 0.05 : /^\^|NDAQ|SPX|US30|US100|US500|US2000|GERMANY|DX-Y|JP225|UK100|FRANCE|INDEX/i.test(asset) ? 0.03 : 0.1, source: 'assumed' }
+  }
+  private cfdFill(asset: string, side: Side, mid: number): number { return mid * (1 + ((side === 'call' ? 1 : -1) * this.cfdSpreadPct(asset).pct) / 200) }
+
+  /** IQ has three margin products; indices, stocks and commodities all sit in "cfd" */
+  private marginMode(asset: string): 'forex' | 'crypto' | 'cfd' { const c = getInstrument(asset)?.category; return c === 'forex' || c === 'crypto' ? c : 'cfd' }
+  private cfdCheckedAt = new Map<string, number>()
+  /** IQ may close a CFD on its own (stop-loss, margin): ask about every open live one once a minute and book IQ's own result */
+  private async syncLiveCfd(pos: Position): Promise<boolean> {
+    const r = await this.iqOrderResult(String(pos.liveOrderId), 'cfd', this.marginMode(pos.asset))
+    if (!r?.found || r.status !== 'closed') return false
+    const fresh = this.store.getPosition(pos.id)
+    if (!fresh || fresh.status !== 'open') return true
+    if (r.pnl === undefined) return false
+    const sane = r.closePrice && r.closePrice <= pos.entryPrice * 2 && r.closePrice >= pos.entryPrice * 0.5
+    this.cfdCheckedAt.delete(pos.id)
+    this.settle(pos.id, sane ? (r.closePrice as number) : pos.entryPrice, 'closed', r.pnl, 'iq result (broker-reported)')
+    return true
+  }
+
   private checkMargin(pos: Position, price: number, ts: number): void {
     // NOTE: only 'cfd' carries TP/SL/margin semantics - TradeKind has no
     // 'spot' member (binary/turbo/digital all settle by expiry), so the old
     // `pos.kind === 'spot'` branch here was unreachable dead code.
     if (pos.kind !== 'cfd') return
+    if (pos.mode === 'paper') price = this.cfdFill(pos.asset, pos.side === 'call' ? 'put' : 'call', price) // what closing it now would really pay
     const dir = pos.side === 'call' ? 1 : -1
     const movePct = ((price - pos.entryPrice) / pos.entryPrice) * 100 * dir
     const hitTP = pos.tp !== undefined && movePct >= pos.tp
@@ -1062,8 +1094,9 @@ export class ExecutionService {
     } else {
       // spot / cfd
       const notional = pos.kind === 'cfd' && pos.leverage ? pos.amount * pos.leverage : pos.amount
-      const pnl = ((price - pos.entryPrice) / pos.entryPrice) * notional * dir
-      this.settle(id, price, 'closed', pnl)
+      const out = pos.kind === 'cfd' ? this.cfdFill(pos.asset, pos.side === 'call' ? 'put' : 'call', price) : price
+      const pnl = ((out - pos.entryPrice) / pos.entryPrice) * notional * dir
+      this.settle(id, out, 'closed', pnl)
     }
     return { ok: true, position: this.store.getPosition(id) ?? undefined }
   }
@@ -1146,7 +1179,9 @@ export class ExecutionService {
    * a rejected/failed close leaves the position open with a loud alert. */
   private async requestLiveCfdClose(pos: Position): Promise<void> {
     try {
-      const res = await this.postLive('/close_trade', { mode: 'cfd', order_id: Number(pos.liveOrderId) }, 30_000)
+      const res = await this.postLive('/close_trade', { mode: this.marginMode(pos.asset), order_id: Number(pos.liveOrderId) }, 30_000)
+      // IQ books the close a moment later: take its own figure, also when it had already closed the trade itself (stop-loss) and so refused ours
+      for (let i = 0; i < 3; i++) { if (await this.syncLiveCfd(pos)) return; if (!res || res.ok === false || res.closed === false) break; await new Promise((r) => setTimeout(r, 2000)) }
       if (!res || res.ok === false || res.closed === false) {
         const why = typeof res?.error === 'string' ? res.error : 'broker did not accept the cfd close'
         this.ctx.bus.emit('alert', {
@@ -1162,7 +1197,7 @@ export class ExecutionService {
       const dir = pos.side === 'call' ? 1 : -1
       const notional = pos.leverage ? pos.amount * pos.leverage : pos.amount
       const pnl = price && price > 0 ? ((price - pos.entryPrice) / pos.entryPrice) * notional * dir : 0
-      this.settle(pos.id, price || pos.entryPrice, 'closed', pnl, 'iq cfd close accepted - exit priced from live feed')
+      this.settle(pos.id, price || pos.entryPrice, 'closed', pnl, 'closed on IQ - result estimated from the live price, IQ has not reported its own yet')
     } finally {
       this.closingCfdLive.delete(pos.id)
     }
@@ -1215,6 +1250,14 @@ export class ExecutionService {
       if (this.settlingLive.has(id)) continue
       this.settlingLive.add(id)
       void this.settleLiveExpiry(pos)
+    }
+    if (this.liveReady && this.accountSource === 'iq') {
+      for (const p of this.store.listPositions('open')) {
+        if (p.kind !== 'cfd' || p.mode !== 'live' || !p.liveOrderId || this.closingCfdLive.has(p.id) || now - (this.cfdCheckedAt.get(p.id) ?? p.tsOpen) < 60) continue
+        this.cfdCheckedAt.set(p.id, now)
+        void this.syncLiveCfd(p).catch(() => false)
+        break // one a second is plenty for the shared broker link
+      }
     }
     const due = this.store
       .listPositions('open')
@@ -1463,12 +1506,10 @@ export class ExecutionService {
    */
   private async iqOrderResult(
     liveOrderId: string,
-    kind: Position['kind']
+    kind: Position['kind'],
+    margin: 'forex' | 'crypto' | 'cfd' = 'cfd'
   ): Promise<BrokerLookupResult | null> {
-    // CFDs have no options-family history row to match - never mislabel a
-    // cfd lookup as turbo (the old map did exactly that)
-    if (kind === 'cfd') return null
-    const mode = kind === 'digital' ? 'digital' : kind === 'binary' ? 'binary' : kind === 'blitz' ? 'blitz' : 'turbo'
+    const mode = kind === 'cfd' ? margin : kind === 'digital' ? 'digital' : kind === 'binary' ? 'binary' : kind === 'blitz' ? 'blitz' : 'turbo'
     // 30s budget: the sidecar walks get_positions() + paged history across
     // 2-3 instrument types per lookup (tens of seconds worst case on its
     // serialized bus). The old 10s budget aborted COMPLETE lookups into

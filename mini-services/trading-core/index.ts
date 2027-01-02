@@ -56,6 +56,7 @@ import { smcScanPlugin, SmcScanService } from './src/plugins/smcscan'
 import { metaStrategyPlugin, MetaStrategyService } from './src/plugins/metastrategy'
 import { aiTraderPlugin, AiTraderService } from './src/plugins/aitrader'
 import { metaTraderPlugin, MetaTraderService } from './src/plugins/metatrader'
+import { backtestNoiseArea } from './src/analytics/noisearea'
 import { cfdTraderPlugin, CfdTraderService } from './src/plugins/cfdtrader'
 import { BUILTIN_TV_SPECS } from './src/plugins/builtinTvSpecs'
 import { readNextMove, combineNmPm } from './src/analytics/nextmove'
@@ -6151,6 +6152,14 @@ const httpServer = createServer(async (req, res) => {
       // POST /cfd_backtest {asset, tf?, bars?, script? (default: the built-in story.cfd() strategy), riskPct?=1, spreadAtr?=0.05, maxPositions?, startEquity?=10000}
       // Runs the MSL managed-trade simulator (stop before target on a double touch, gaps at the open, spread as ATR slippage on every fill), then converts R-multiples into a
       // risk-sized compounding equity curve. A SIMULATION on archived candles with synthetic spread; no swap/financing, no partial-fill or broker rejection modelling.
+      // {strategy: 'noise-area', asset, spreadPct?=0.03, stopPct?=1.5, longOnly?, lookback?=14} tests the noise-area rule on all stored 30m candles instead
+      if (path === '/cfd_backtest' && body.strategy === 'noise-area') {
+        const asset = String(body.asset ?? 'USNDAQ100:N')
+        const n = (v: unknown, d: number, lo: number, hi: number) => { const x = Number(v ?? d); return Number.isFinite(x) ? Math.min(hi, Math.max(lo, x)) : d }
+        const cs = kernel.context().use<{ getCandlesArchive: (a: string, t: string, n: number) => Candle[] }>('storeRaw').getCandlesArchive(asset, '30m', 40_000)
+        const { trades, ...r } = backtestNoiseArea(cs, { spreadPct: n(body.spreadPct, 0.03, 0, 2), stopPct: n(body.stopPct, 1.5, 0, 10), lookback: Math.round(n(body.lookback, 14, 5, 60)), longOnly: body.longOnly === true })
+        return json(200, { ok: true, asset, candles: cs.length, ...r, lastTrades: trades.slice(-40), note: r.all.trades < 100 ? 'Under 100 trades: proves nothing yet. Download 30m history first.' : 'Simulation on stored 30m candles, in percent of the price without leverage; fills at the half-hour close; no overnight fee (it never holds overnight).' })
+      }
       if (path === '/cfd_backtest') {
         try {
           const tfv = tfStrict(String(body.tf ?? '1m'))
@@ -7356,7 +7365,7 @@ const httpServer = createServer(async (req, res) => {
       // POST /history_fill {assets: ["EURUSD"], days?: 30} | {cancel: true} - downloads older 1m candles from IQ into the archive, in the background. GET /history_fill shows progress.
       if (path === '/history_fill') {
         if (body.cancel === true) { market.cancelHistory(); return json(200, { ok: true, ...market.historyStatus() }) }
-        const r = market.startHistory(Array.isArray(body.assets) ? body.assets.map(String) : [], Number(body.days ?? 30))
+        const r = market.startHistory(Array.isArray(body.assets) ? body.assets.map(String) : [], Number(body.days ?? 30), String(body.tf ?? '1m'))
         return json(200, r.ok ? { ok: true, ...market.historyStatus() } : r)
       }
     }

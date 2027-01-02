@@ -145,10 +145,22 @@ export const STRATEGY_TOOLS: ToolSpec[] = [
   },
   {
     name: 'history_download',
-    description: 'Download older 1-minute candles from IQ into the archive, so replays have weeks instead of days (up to 45 days, about 40 seconds per pair for a month, max 20 pairs, runs in the background). Pass assets to start; call it without assets to see progress; cancel: true stops it. Check first with archive_status {"asset": "EURUSD"} what is already there. Needs the live IQ feed.',
-    args: '{"assets": ["EURUSD", "GBPUSD"], "days": 30, "cancel": false}',
+    description: 'Download older 1-minute candles from IQ into the archive, so replays have weeks instead of days (up to 45 days, about 40 seconds per pair for a month, max 20 pairs, runs in the background). tf 30m goes back up to 1500 days (for the CFD index test). Pass assets to start; call it without assets to see progress; cancel: true stops it. Check first with archive_status {"asset": "EURUSD"} what is already there. Needs the live IQ feed.',
+    args: '{"assets": ["EURUSD", "GBPUSD"], "days": 30, "tf": "1m|30m", "cancel": false}',
     run: async (a) => a.cancel === true ? corePost('/history_fill', { cancel: true })
-      : Array.isArray(a.assets) && a.assets.length ? corePost('/history_fill', { assets: a.assets, days: Number(a.days) || 30 }) : coreGet('/history_fill'),
+      : Array.isArray(a.assets) && a.assets.length ? corePost('/history_fill', { assets: a.assets, days: Number(a.days) || 30, ...(a.tf ? { tf: String(a.tf) } : {}) }) : coreGet('/history_fill'),
+  },
+  {
+    name: 'cfd_backtest',
+    description: 'Test the noise-area rule (intraday momentum on US indices, in and out on the half hour, flat at the New York close) as a CFD on all stored 30m candles. Results are in percent of the price without leverage, after the spread. First: history_download {"assets": ["USNDAQ100:N"], "days": 1000, "tf": "30m"}. Judge on 100+ trades, on early against late and year by year; about 40% winners is normal for it.',
+    args: '{"asset": "USNDAQ100:N", "spreadPct": 0.03, "stopPct": 1.5, "lookback": 14, "longOnly": false}',
+    run: (a) => corePost('/cfd_backtest', { ...a, strategy: 'noise-area' }),
+  },
+  {
+    name: 'cfd_trader_status',
+    description: 'What the CFD Trader is set to and doing: on or off, paper or live, its source, open trades, and for the noise-area source the bands of each pair now plus the spread it sees. Read only.',
+    args: '{}',
+    run: () => coreGet('/cfd_trader_status'),
   },
   {
     name: 'job_result',

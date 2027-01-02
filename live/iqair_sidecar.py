@@ -109,6 +109,7 @@ _client = None  # iqair IQOptionClient, set by /connect
 _assets_cache = None  # (rows, ts) - the ~90s instrument table, 30 min TTL
 _assets_fetching = False  # dedupe concurrent metadata crunches (they run unlocked)
 _asset_ids = {}  # ticker -> numeric active_id, from the account's own metadata
+_margin_ids = {"forex": {}, "cfd": {}, "crypto": {}}  # the same for the margin (CFD) instruments, kept apart: a ticker sold as option and as CFD has two ids
 # THE BUG this fixed: _asset_ids above conflates the turbo and binary
 # active_id namespaces into ONE dict keyed only by ticker (binary is seeded
 # last in the loops below, so any ticker present in BOTH groups - most
@@ -1810,6 +1811,51 @@ def _num(v):
     return None
 
 
+MARGIN_MODES = ("forex", "crypto", "stock", "index", "commodity", "cfd")
+
+
+def _margin_family(mode):
+    """IQ has three margin products: forex, crypto, and cfd (indices, stocks and commodities all sit in cfd)."""
+    return mode if mode in ("forex", "crypto") else "cfd"
+
+
+def _buy_margin(asset, margin, direction, leverage, family, sl_pct=None):
+    """Market order on a margin instrument. IQ wants buy / sell (not call / put) and its stop-loss as a loss in dollars, so the stop given in percent of the
+    price becomes margin x leverage x percent. The dollar form is the only one seen in real IQ traffic. The take-profit is NOT sent (never confirmed for
+    CFDs): iqOS watches it itself. Returns (ok, order id or reason)."""
+    side = "buy" if direction in ("call", "buy", "long") else "sell"
+    leverage = int(float(leverage))
+    stop = None
+    try:
+        pct = float(sl_pct) if sl_pct is not None else 0.0
+    except (TypeError, ValueError):
+        pct = 0.0
+    if pct > 0:
+        loss = min(margin * leverage * pct / 100.0, margin * 0.95)  # IQ closes at the full margin anyway
+        stop = {"type": "pnl", "value": f"-{max(0.01, loss):.2f}"}
+    ids = _margin_ids.get(family, {})
+    active_id = ids.get(asset)
+    if active_id is None:
+        up = str(asset).upper()
+        active_id = next((v for k, v in ids.items() if k.upper() == up), None)
+    place = getattr(getattr(_client, "api", None), f"place_marginal_{family}_market_order", None)
+    if active_id is None or not callable(place):
+        # the instrument table is not read yet: the library's own call looks the ticker up first (slow)
+        fn = getattr(_client, f"buy_{family}_market", None)
+        if not callable(fn):
+            return False, f"iqair client has no {family} buy method"
+        return fn(asset, side, margin, leverage, stop_loss=stop)
+    _client.api.margin_order_placed_id = None
+    place(side=side, instrument_active_id=active_id, leverage=leverage, margin=margin, is_margin_isolated=True, stop_loss=stop, take_profit=None, keep_position_open=False)
+    start_t = time.time()
+    while _client.api.margin_order_placed_id is None:
+        if time.time() - start_t >= 20:
+            return False, "no answer from IQ within 20 s - CHECK the IQ trades page before sending again (the order may have landed)"
+        time.sleep(0.05)
+    got = _client.api.margin_order_placed_id
+    return (True, got) if isinstance(got, int) else (False, got)
+
+
 def _order_result_payload(body):
     """Authoritative broker-side outcome for a placed order - NOT a price
     quote compared against strike/entry ourselves. Walks the same unified
@@ -1833,6 +1879,8 @@ def _order_result_payload(body):
         if mode.startswith("blitz")
         else ["binary-option", "turbo-option"]
         if mode.startswith("binary")
+        else [f"marginal-{_margin_family(mode)}"]
+        if mode in MARGIN_MODES
         else ["turbo-option", "binary-option", "digital-option"]
     )
 
@@ -2121,6 +2169,8 @@ class Handler(BaseHTTPRequestHandler):
                                 _asset_ids[ticker] = int(info["id"])
                                 if cat == "digital":
                                     _digital_ids[ticker] = int(info["id"])
+                                if cat in _margin_ids:
+                                    _margin_ids[cat][ticker] = int(info["id"])
                             except (TypeError, ValueError):
                                 pass
                         rows.append({"ticker": ticker, "category": cat, "is_open": is_open, "payout": pay, "schedule": _sched(info) if cat == "digital" else None})
@@ -2834,21 +2884,7 @@ class Handler(BaseHTTPRequestHandler):
 
                     # ---- margin / CFD family ----
                     elif mode in ("forex", "crypto", "stock", "index", "commodity", "cfd"):
-                        if not leverage:
-                            leverage = 10
-                        # route to the most specific method iqair exposes, else generic CFD
-                        fn = None
-                        for fn_name in (f"buy_{mode}_market", "buy_cfd_market", "buy_margin_spot"):
-                            candidate = getattr(_client, fn_name, None)
-                            if callable(candidate):
-                                fn = candidate
-                                break
-                        if fn is None:
-                            return self._send(_err(f"iqair client has no {mode} buy method"), 502)
-                        try:
-                            check, order_id = fn(asset, amount, direction, leverage)
-                        except TypeError:
-                            check, order_id = fn(asset, amount, direction)
+                        check, order_id = _buy_margin(asset, amount, direction, leverage or 10, _margin_family(mode), body.get("sl"))
                     else:
                         return self._send(_err(f"unsupported mode {mode}"), 400)
 
@@ -2874,7 +2910,7 @@ class Handler(BaseHTTPRequestHandler):
                         fn = getattr(_client, "close_margin_position", None) or getattr(_client, "close_cfd", None)
                         if fn is None:
                             return self._send(_err("iqair client has no margin close method"), 502)
-                        raw = fn(order_id)
+                        raw = fn(order_id, instrument_type=f"marginal-{_margin_family(mode)}", max_wait_sec=8)
                     # tolerate both legacy (check, data) tuples and direct payloads
                     if isinstance(raw, tuple) and len(raw) == 2:
                         check, data = bool(raw[0]), raw[1]

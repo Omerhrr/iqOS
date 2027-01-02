@@ -43,11 +43,14 @@ const ROTATE_DEAD_RETRY_MS = 600_000
 const ARCHIVE_DEEP = 4000 // max bars hydrated/read from the sqlite archive per asset|tf
 const ARCHIVE_CAP = 4000 // archive trim cap per asset|tf (auto-prune)
 /** 1m is what strategies are tested on: 4000 bars were under 3 trading days, 40,000 are 4-6 weeks (about 3 MB per pair) */
-export const ARCHIVE_CAPS: Record<string, number> = { '1m': 40_000 }
+export const ARCHIVE_CAPS: Record<string, number> = { '1m': 40_000, '30m': 40_000 } // 30m: years of index history for the CFD work
 const HISTORY_CHUNK = 1000 // the most candles IQ hands out per request
 const HISTORY_BUSY_MS = 600_000
 const HISTORY_PAUSE_MS = 1000 // between requests, so live prices and trades keep their turn on the one broker connection
+/** timeframes the history download can fetch, and the most days it goes back on each */
+const HISTORY_TFS: Record<string, number> = { '1m': 45, '30m': 1500 }
 export interface HistoryFill {
+  tf?: string
   status: 'idle' | 'running' | 'done' | 'cancelled'; days: number; startedAt?: number; finishedAt?: number; current?: string
   pairs: { asset: string; state: 'waiting' | 'running' | 'done' | 'error'; bars: number; from?: string; note?: string }[]
 }
@@ -1181,6 +1184,12 @@ export class MarketDataService {
       /* meta-trader plugin absent */
     }
     try {
+      // CFD Trader's pairs, when it is on or still has a trade open
+      for (const a of this.ctx.use<{ watchedAssets?: () => string[] }>('cfdTrader')?.watchedAssets?.() ?? []) push(a)
+    } catch {
+      /* cfd-trader plugin absent */
+    }
+    try {
       // Omni Trader's scanned pairs (same frozen-candle fix - without it timing.hold saw a frozen price and always aborted "went nowhere")
       const omni = this.ctx.use<{ watchedAssets?: () => string[] }>('omniTrader')
       for (const a of omni?.watchedAssets?.() ?? []) push(a)
@@ -1584,13 +1593,14 @@ export class MarketDataService {
   private fill: HistoryFill = { status: 'idle', days: 0, pairs: [] }
   historyStatus(): HistoryFill { return this.fill }
   cancelHistory(): void { if (this.fill.status === 'running') this.fill.status = 'cancelled' }
-  startHistory(assets: string[], days: number): { ok: boolean; error?: string } {
+  startHistory(assets: string[], days: number, tf = '1m'): { ok: boolean; error?: string } {
     if (!this.store) return { ok: false, error: 'no archive attached' }
     if (this.mode !== 'live') return { ok: false, error: 'the IQ feed is not live - connect IQ first' }
     if (this.fill.status === 'running') return { ok: false, error: `a download is already running (${this.fill.current ?? 'starting'})` }
     const list = [...new Set(assets.map((a) => String(a).trim().toUpperCase()).filter(Boolean))].slice(0, 20)
     if (!list.length) return { ok: false, error: 'assets (one or more pairs) is required' }
-    const job: HistoryFill = { status: 'running', days: Math.max(1, Math.min(45, Math.round(days) || 30)), startedAt: Date.now(), pairs: list.map((asset) => ({ asset, state: 'waiting', bars: 0 })) }
+    if (!HISTORY_TFS[tf]) return { ok: false, error: `tf must be one of ${Object.keys(HISTORY_TFS).join(', ')}` }
+    const job: HistoryFill = { status: 'running', tf, days: Math.max(1, Math.min(HISTORY_TFS[tf], Math.round(days) || 30)), startedAt: Date.now(), pairs: list.map((asset) => ({ asset, state: 'waiting', bars: 0 })) }
     this.fill = job
     void this.runHistory(job).catch((err) => this.ctx.log('market-data', `history download stopped: ${(err as Error).message}`)).finally(() => { if (job.status === 'running') job.status = 'done'; job.current = undefined; job.finishedAt = Date.now() })
     return { ok: true }
@@ -1610,26 +1620,27 @@ export class MarketDataService {
 
   private async runHistory(job: HistoryFill, pauseMs = HISTORY_PAUSE_MS): Promise<void> {
     const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms))
+    const tf = job.tf ?? '1m', step = TIMEFRAME_SECONDS[tf as Timeframe]
     for (const p of job.pairs) {
       if (job.status !== 'running') return
       p.state = 'running'; job.current = p.asset
-      const bucket = this.bucketNow(60), since = bucket - job.days * 86_400, cap = ARCHIVE_CAPS['1m']
+      const bucket = this.bucketNow(step), since = bucket - job.days * 86_400, cap = ARCHIVE_CAPS[tf]
       let end = bucket - 1, oldest: Candle | null = null, fails = 0, busySince = 0
       while (job.status === 'running' && end > since && p.bars < cap) {
-        const have = this.storedChunk(p.asset, end)
+        const have = tf === '1m' ? this.storedChunk(p.asset, end) : null
         if (have) { p.bars += have.length; oldest = have[0]; end = oldest.time - 1; p.from = new Date(oldest.time * 1000).toISOString(); await sleep(0); continue }
         let got: Candle[] | null = null, why = 'no answer'
         try {
-          const url = `${this.liveUrl.replace(/\/$/, '')}/candles?asset=${encodeURIComponent(p.asset)}&tf=60&size=${HISTORY_CHUNK}&end=${end}`
+          const url = `${this.liveUrl.replace(/\/$/, '')}/candles?asset=${encodeURIComponent(p.asset)}&tf=${step}&size=${HISTORY_CHUNK}&end=${end}`
           const r = await fetch(url, { signal: AbortSignal.timeout(30_000) }).then((x) => x.json()) as { ok?: boolean; error?: string; candles?: Candle[] }
           if (r?.ok && Array.isArray(r.candles)) got = r.candles; else why = String(r?.error ?? why)
         } catch (err) { why = (err as Error).message }
         if (got) {
           // only closed bars older than what is already here; the newest one must join up with the next bar we hold - otherwise the broker answered for another pair
           const cut: number = oldest ? oldest.time : bucket
-          got = got.filter((c) => c && validCandle(c) && c.time < cut && c.time % 60 === 0)
+          got = got.filter((c) => c && validCandle(c) && c.time < cut && c.time % step === 0)
           const join: Candle | undefined = got[got.length - 1]
-          if (oldest && join && Math.abs(join.close / oldest.open - 1) > (oldest.time - join.time <= 600 ? 0.02 : 0.1)) { got = null; why = 'the prices did not join up with the newer candles' }
+          if (oldest && join && Math.abs(join.close / oldest.open - 1) > (oldest.time - join.time <= 10 * step ? 0.02 : 0.1)) { got = null; why = 'the prices did not join up with the newer candles' }
         }
         if (!got) {
           // the one broker connection is shared with live prices and scans: "busy" means wait, not give up (up to 10 minutes)
@@ -1642,7 +1653,7 @@ export class MarketDataService {
         }
         fails = 0; busySince = 0; p.note = undefined
         if (!got.length) { p.note = 'IQ has no older candles'; break }
-        const rows = got.filter((c) => c.time >= since).map((c) => ({ asset: p.asset, tf: '1m', time: c.time, open: c.open, high: c.high, low: c.low, close: c.close, volume: Math.round(c.volume || 0) }))
+        const rows = got.filter((c) => c.time >= since).map((c) => ({ asset: p.asset, tf, time: c.time, open: c.open, high: c.high, low: c.low, close: c.close, volume: Math.round(c.volume || 0) }))
         if (rows.length && !this.dbwOf()?.saveCandles(rows)) this.store?.saveCandles(rows)
         p.bars += rows.length
         oldest = got[0]; end = oldest.time - 1

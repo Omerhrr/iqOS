@@ -68,3 +68,13 @@ test('candles already stored are not asked for again; a hole is', async () => {
   expect(store.getCandlesArchive('EURUSD', '1m', 40_000).length).toBe(5000)
 })
 test('refuses without a live feed', () => { const m = new MarketDataService() as any; m.store = {}; expect(m.startHistory(['EURUSD'], 30).ok).toBe(false) })
+test('30m candles go back years and land under their own timeframe', async () => {
+  const at = Math.floor(Date.now() / 1_800_000) * 1800, sizes: string[] = []
+  const srv = Bun.serve({ port: 0, fetch(req) { const q = new URL(req.url).searchParams, end = Number(q.get('end')); sizes.push(q.get('tf')!); const out = []; for (let t = Math.floor(end / 1800) * 1800; out.length < 1000; t -= 1800) out.unshift(bar(t)); return Response.json({ ok: true, candles: out }) } })
+  const m = new MarketDataService() as any, store = new Store(join(tmpdir(), `h30-${Math.random().toString(36).slice(2)}.sqlite`))
+  Object.assign(m, { store, mode: 'live', liveUrl: `http://127.0.0.1:${srv.port}`, ctx: { log: () => {} }, dbwOf: () => null })
+  await m.runHistory({ status: 'running', tf: '30m', days: 100, pairs: [{ asset: 'USNDAQ100:N', state: 'waiting', bars: 0 }] }, 0); srv.stop(true)
+  const rows = store.getCandlesArchive('USNDAQ100:N', '30m', 40_000)
+  expect(new Set(sizes)).toEqual(new Set(['1800'])); expect(rows.length).toBe(4800); expect(rows[0].time).toBe(at - 100 * 86_400)
+  expect(m.startHistory(['EURUSD'], 30, '7m').ok).toBe(false)
+})

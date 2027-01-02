@@ -47,7 +47,7 @@ const TRADER_PATHS: Record<string, string> = {
 }
 const BOT_PATHS = new Set(['/bot_save', '/bot_toggle', '/bot_restart', '/bot_delete'])
 const RESEARCH_POST = new Set([
-  '/run_strategy', '/backtest', '/optimize', '/walkforward', '/asset_sweep', '/vsk_montecarlo', '/tsk_montecarlo', '/range_map_start', '/history_fill', '/lab_learn', '/lab_backtest',
+  '/run_strategy', '/backtest', '/optimize', '/walkforward', '/asset_sweep', '/vsk_montecarlo', '/tsk_montecarlo', '/range_map_start', '/history_fill', '/cfd_backtest', '/lab_learn', '/lab_backtest',
   '/meta_strategy_test_script', '/meta_strategy_backtest', '/meta_strategy_backtest_walkforward', '/meta_strategy_backtest_crossasset', '/replay_run', '/replay_rules', '/msl_indicator_test', '/script_panel_run', '/job_cancel',
 ])
 /** reads that show the owner's private things (accounts of other people, chats, login state) */
