@@ -1811,6 +1811,74 @@ def _num(v):
     return None
 
 
+_FX_CODES = set("USD EUR GBP JPY CHF AUD NZD CAD SEK NOK DKK PLN CZK HUF TRY ZAR MXN SGD HKD CNH THB INR BRL COP CLP PEN IDR PHP MYR KRW NGN EGP PKR BDT ILS RUB ARS UAH".split())
+_margin_last = {}  # family -> its last good list
+_margin_tried = {}  # family -> when its list was last asked for on its own
+
+
+def _margin_list_ok(family, tickers):
+    """The library keeps every "underlying-list" answer in ONE slot, so a late answer to another question can end up as the CFD list. Tell them apart by
+    their names: only the CFD list has exchange tickers (USNDAQ100:N, AAPL:US); forex is pairs of six letters."""
+    tickers = [str(t) for t in tickers]
+    if not tickers:
+        return False
+    colon = sum(":" in t for t in tickers)
+    fx = sum(t[:3].upper() in _FX_CODES and t[3:6].upper() in _FX_CODES for t in tickers)
+    if family == "cfd":
+        return colon > 0
+    if family == "forex":
+        return fx * 2 > len(tickers)
+    return colon == 0 and fx * 2 <= len(tickers)
+
+
+def _load_margin(family, wait=10.0, tries=2, every=60.0):
+    """Ask IQ for one margin list (forex / cfd / crypto) on its own. Call with the lock held. Returns {ticker: info} or None."""
+    now = time.time()
+    if now - _margin_tried.get(family, 0) < every:
+        return None
+    _margin_tried[family] = now
+    api = getattr(_client, "api", None)
+    ask = getattr(api, "get_marginal_underlying_list", None)
+    if not callable(ask):
+        return None
+    for _ in range(tries):
+        api.underlying_list_data = None
+        ask(f"marginal-{family}-instruments")
+        end = time.time() + wait
+        while time.time() < end:
+            data = api.underlying_list_data
+            if data is None:
+                time.sleep(0.05)
+                continue
+            items = [i for i in (data.get("items") or []) if isinstance(i, dict) and (i.get("ticker") or i.get("name"))] if isinstance(data, dict) else []
+            if not _margin_list_ok(family, [i.get("ticker") or i.get("name") for i in items]):
+                api.underlying_list_data = None  # the answer to another question: keep waiting for ours
+                continue
+            t = time.time()
+            out = {}
+            for i in items:
+                sched = [x for x in (i.get("schedule") or []) if isinstance(x, dict)]
+                is_open = any((x.get("open") or 0) < t < (x.get("close") or 0) for x in sched) and not i.get("is_suspended", False)
+                out[i.get("ticker") or i.get("name")] = {"id": i.get("active_id"), "is_open": is_open, "schedule": sched, "payout": None}
+            _keep_margin_ids(family, out)
+            print(f"[sidecar] {family} list read on its own: {len(out)} instruments")
+            return out
+    print(f"[sidecar] IQ did not send its {family} list")
+    return None
+
+
+def _keep_margin_ids(family, entries):
+    for t, info in entries.items():
+        try:
+            aid = int(info["id"])
+        except (TypeError, ValueError, KeyError):
+            continue
+        _margin_ids[family][t] = aid
+        _asset_ids.setdefault(t, aid)
+        if OP_code is not None:
+            OP_code.ACTIVES.setdefault(t, aid)
+
+
 MARGIN_MODES = ("forex", "crypto", "stock", "index", "commodity", "cfd")
 
 
@@ -2151,7 +2219,14 @@ class Handler(BaseHTTPRequestHandler):
                 # standard timeout and the caller's own 1800s cache keeps it
                 # rare.
                 with lock_guard():
-                    meta = _client.get_asset_metadata()
+                    meta = dict(_client.get_asset_metadata() or {})
+                    # a margin list that did not come, or came under the wrong name, is asked for again; failing that the last good one stays
+                    for fam in ("forex", "cfd", "crypto"):
+                        if not _margin_list_ok(fam, meta.get(fam) or {}):
+                            got = _load_margin(fam, every=0.0)
+                            meta[fam] = got or _margin_last.get(fam) or {}
+                        if meta.get(fam):
+                            _margin_last[fam] = meta[fam]
                 rows = []
                 for cat, entries in (meta or {}).items():
                     if not isinstance(entries, dict):
@@ -2434,7 +2509,13 @@ class Handler(BaseHTTPRequestHandler):
                     end = int(params.get("end", 0))
                     endtime = end if end > 0 else int(time.time())
                     canon = _canonical_ticker(asset) or asset
+                    if OP_code is not None and canon not in OP_code.ACTIVES and ":" in asset:
+                        # an exchange ticker lives only in the CFD list, which sometimes is missing from the instrument table
+                        _load_margin("cfd")
+                        canon = _canonical_ticker(asset) or asset
                     if OP_code is not None and canon not in OP_code.ACTIVES:
+                        if ":" in asset and not _margin_ids["cfd"]:
+                            return self._send(_err(f"IQ has not sent its CFD list yet, so {asset} is not known - try again in a minute"), 400)
                         return self._send(_err(f"unknown asset {asset}"), 400)
                     # iqair 1.0.0: get_candles(ACTIVES, interval, count, endtime)
                     # returns the candle list directly (no ok-wrapper).
